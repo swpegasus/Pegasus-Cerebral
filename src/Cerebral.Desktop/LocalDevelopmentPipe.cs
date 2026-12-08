@@ -43,7 +43,10 @@ public static partial class LocalDevelopment
         return await ProbePipeAsync(record, token).ConfigureAwait(false);
     }
 
-    public static CerebralClient CreateInstalledUserClient()
+    public static CerebralClient CreateInstalledUserClient() => CreateInstalledUserClient(out _);
+
+    // Returns the owner from THIS client construction, never from a later discovery read.
+    internal static CerebralClient CreateInstalledUserClient(out LocalWorkerExpectedOwner selectedOwner)
     {
         var enrollment = RequireInstalledUserEnrollment();
         var record = LocalWorkerDiscovery.Read(enrollment.DataDirectory)
@@ -51,7 +54,52 @@ public static partial class LocalDevelopment
         RequireInstalledUserRecord(enrollment, record);
         using var process = LocalWorkerDiscovery.FindProcess(record)
             ?? throw new InvalidOperationException("The installed user Worker generation is no longer running.");
-        return CerebralClient.ForInstalledUserWorker(ExpectedInstalledUserOwner(enrollment, record));
+        selectedOwner = ExpectedInstalledUserOwner(enrollment, record);
+        return CerebralClient.ForInstalledUserWorker(selectedOwner);
+    }
+
+    /// <summary>Captures the already selected installed-user generation once, before grace.
+    /// Enrollment/discovery may confirm this target, but cannot replace it.</summary>
+    public static Task<LocalWorkerExitSession> CaptureInstalledUserExitSessionAsync(
+        SelectedLocalWorkerExitTarget selection, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(selection);
+        return Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            var enrollment = RequireInstalledUserEnrollment();
+            var record = LocalWorkerDiscovery.Read(enrollment.DataDirectory)
+                ?? throw new InvalidOperationException("The selected Worker discovery is unavailable.");
+            RequireInstalledUserRecord(enrollment, record);
+            var expected = ExpectedInstalledUserOwner(enrollment, record);
+            RequireSameSelectedOwner(selection.Owner, expected);
+            if (selection.Version != 1) throw new ArgumentException("Unsupported selected Worker exit target.");
+            if (selection.Host is { } host)
+            {
+                ValidateHost(host);
+                if (!host.LocalRun || !InstalledWorkerBinding.PathEquals(host.DataDirectory, expected.DataDirectory, true))
+                    throw new UnauthorizedAccessException("The selected Worker health belongs to another owner.");
+            }
+            token.ThrowIfCancellationRequested();
+            return new LocalWorkerExitSession(selection, record);
+        }, token);
+    }
+
+    internal static void RequireSameSelectedOwner(LocalWorkerExpectedOwner selected, LocalWorkerExpectedOwner current)
+    {
+        if (selected.Endpoint != current.Endpoint || selected.ProcessId != current.ProcessId ||
+            selected.ProcessStartUtcTicks != current.ProcessStartUtcTicks ||
+            selected.AccountSid != current.AccountSid || selected.SessionId != current.SessionId ||
+            !InstalledWorkerBinding.PathEquals(selected.Executable, current.Executable, false) ||
+            !InstalledWorkerBinding.PathEquals(selected.DataDirectory, current.DataDirectory, true) ||
+            !selected.NativeArgv.SequenceEqual(current.NativeArgv, StringComparer.Ordinal))
+            throw new UnauthorizedAccessException("The selected Worker generation changed. No process was stopped.");
+    }
+
+    internal static void RequireCleanWorkerExit(int exitCode)
+    {
+        if (exitCode != 0)
+            throw new InvalidOperationException("The original Worker exited unsuccessfully. Recovery evidence was retained.");
     }
 
     public static void RequireInstalledServiceToUserTransition()
@@ -310,6 +358,7 @@ public static partial class LocalDevelopment
             UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
             WorkingDirectory = Path.GetDirectoryName(qualified?.ManagedEntryPointPath ?? executable)!
         };
+        DevelopmentMode.PropagateToChild(start);
         if (qualified is { UsesManagedHost: true }) start.ArgumentList.Add(qualified.ManagedEntryPointPath);
         foreach (var argument in new[] { installedUserEnrollment is null ? "--local-run" : "--installed-user-pipe",
             "--data", data, "--pipe-name", endpoint.PipeName, "--pipe-instance", endpoint.InstanceId })
@@ -439,24 +488,27 @@ public static partial class LocalDevelopment
         await using var launchLock = await AcquireLaunchLockAsync(data, token).ConfigureAwait(false);
         var record = LocalWorkerDiscovery.Read(data) ?? throw new InvalidOperationException("The selected local Worker has no discovery record.");
         if (record.Endpoint != endpoint) throw new InvalidOperationException("The selected pipe is an older or different Worker generation. Reconnect before stopping it.");
-        using var process = LocalWorkerDiscovery.FindProcess(record);
-        if (process is null)
-        {
-            LocalWorkerDiscovery.AssertDataAvailable(data);
-            LocalWorkerDiscovery.RemoveIfCurrent(record);
-            return;
-        }
+        // Minimal query/synchronize retention, never the broad Process.SafeHandle getter.
+        // Legacy private argv is unchanged; the existing probe/client/RPC gates below remain.
+        using var original = NativeWorkerTermination.CaptureForGracefulStop(record);
         _ = await ProbePipeAsync(record, token).ConfigureAwait(false);
+        original.RequireOriginal();
         using var client = CreateClientForRecord(record);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         var result = await client.CommandAsync("service.stop-local", cancellationToken: timeout.Token).ConfigureAwait(false);
         if (!result.Success) throw new InvalidOperationException(result.Error ?? "The local Worker refused shutdown.");
-        try { await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false); }
+        uint? exitCode;
+        try
+        {
+            while ((exitCode = original.ObserveExit()) is null)
+                await Task.Delay(25, timeout.Token).ConfigureAwait(false);
+        }
         catch (OperationCanceledException error)
         {
             throw new InvalidOperationException("Shutdown was requested but exit is not yet confirmed. The Worker and discovery record were retained; inspect this generation before another action.", error);
         }
+        RequireCleanWorkerExit(unchecked((int)exitCode.Value));
         LocalWorkerDiscovery.AssertDataAvailable(data);
         LocalWorkerDiscovery.RemoveIfCurrent(record);
     }

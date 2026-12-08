@@ -16,6 +16,7 @@ public sealed partial class ConversationAgentHarness
             ? new HarnessState { ContextContributions = new(1, []),
                 ToolContextProjections = useToolContextProjections ? new(1, snapshot.Run.Id, []) : null } : new HarnessState();
         if (useToolCatalogPages) state = state with { ToolCatalogPage = new(2, snapshot.Run.Id) };
+        if (useStructuredRejectionRepair) state = state with { StructuredRejectionRepair = new(1, snapshot.Run.Id) };
         if (useLocalGeneration && snapshot.Submission.LocalGeneration is { } localChoice)
             state = state with { LocalGenerationV2 = new(1, snapshot.Run.Id, localChoice with { }) };
         state = state with { ReadRecovery = new(1, snapshot.Run.Id, MaximumActionCorrections),
@@ -40,7 +41,9 @@ public sealed partial class ConversationAgentHarness
             ValidateToolCatalogPageState(restored, snapshot.Run.Id, useToolCatalogPages);
             ValidateLocalGenerationState(restored, snapshot, useLocalGeneration);
             ValidateReasoningAdjustmentState(restored, snapshot);
+            ValidateStructuredRejectionRepairState(restored, snapshot, useStructuredRejectionRepair);
             ValidateTaskBudgetState(restored, snapshot);
+            ValidateOwnerReplyState(restored, snapshot);
             ValidateBoundState(restored);
             ValidateAnsweredFormProvenance(restored, snapshot.Run.Id);
             ValidateActionCorrections(restored);
@@ -91,6 +94,8 @@ public sealed partial class ConversationAgentHarness
                 HostPluginTestMountIds = HostPluginTestMounts(snapshot, input, automaticPresentation)
             };
             ValidateMainConversationState(input, state);
+            if (AdvanceInitialHostOperation(snapshot, input, state) is { } initialOperation)
+                return initialOperation;
             if (snapshot.Run.CancelRequested || snapshot.Run.Status is WorkflowStatus.Cancelled or WorkflowStatus.Cancelling)
                 return AdvanceCore(snapshot, input, state);
             if (state.SteeringCount < 0 || state.SteeringCount > snapshot.Run.Steering.Count ||
@@ -100,6 +105,12 @@ public sealed partial class ConversationAgentHarness
             if (snapshot.Signal.Kind == WorkflowSignalKind.PreparedRejected)
                 return ReceivePreparedRejection(snapshot, input, state, pending);
             if (pending.Length == 0) return AdvanceCore(snapshot, input, state);
+
+            // An owner reply is a reply-only subturn on the same Main run. New steering is
+            // retained for the original work and cannot rebase this bounded reply generation.
+            if (snapshot.Signal.Kind == WorkflowSignalKind.OwnerMessage ||
+                state.PendingOwnerReplyRequestId is not null)
+                return AdvanceCore(snapshot, input, state);
 
             // A raw payload generated for superseded input has no authority to reach its sink.
             if (state.Phase == "generated-model" && snapshot.Signal.Kind == WorkflowSignalKind.EffectResult &&

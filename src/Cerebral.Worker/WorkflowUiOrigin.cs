@@ -290,7 +290,7 @@ internal static class WorkflowUiOrigin
 
     private static EventJournal Journal(StateStore store)
     {
-        var path = Path.Combine(store.DirectoryPath, "engine.db");
+        var path = store.EngineDatabasePath;
         if (!File.Exists(path)) throw new UnauthorizedAccessException("No durable workflow admission exists for UI access.");
         return new(path);
     }

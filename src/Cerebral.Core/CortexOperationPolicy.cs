@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace Cerebral.Core;
 
-public static class CortexOperationPolicy
+public static partial class CortexOperationPolicy
 {
     public static bool IsDurableWrite(string tool, JsonElement arguments)
     {
@@ -24,8 +24,8 @@ public static class CortexOperationPolicy
         if (arguments.ValueKind != JsonValueKind.Object) throw new ArgumentException("Cortex arguments must be an object.");
         return tool.Split('.').Last() switch
         {
-            "cortex_task" => Choice(arguments, "action", "create", "list", "get", "assign", "claim", "update", "block", "complete", "reopen", "archive", "dependencyAdd", "dependencyRemove", "history") is not ("list" or "get" or "history"),
-            "cortex_knowledge" => Choice(arguments, "action", "create", "read", "revise", "supersede", "archive", "analyze") is not ("read" or "analyze"),
+            "cortex_task" => Choice(arguments, "action", "create", "list", "get", "assign", "claim", "claimNext", "update", "block", "complete", "reopen", "archive", "dependencyAdd", "dependencyRemove", "history", "configureWorkflow", "submit", "reviewAccept", "reviewChanges", "recover", "authorizeIndependent", "move", "captureCheckpoint", "progressSince", "retainJobEvidence") is not ("list" or "get" or "history" or "progressSince"),
+            "cortex_knowledge" => Choice(arguments, "action", "create", "read", "revise", "supersede", "archive", "analyze", "releaseJobEvidence") is not ("read" or "analyze"),
             "cortex_finish" => true,
             "cortex_start" or "cortex_search" or "cortex_read" or "cortex_status" or "cortex_namespaces" => false,
             _ => throw new UnauthorizedAccessException("This Cortex operation needs an explicit policy mapping before agent access.")
@@ -34,12 +34,49 @@ public static class CortexOperationPolicy
 
     // Mutations remain exactly the payload that was reviewed or constructed by the service.
     // A missing identity, revision, or retry key must be corrected before approval, never filled in afterwards.
-    public static void ValidateExplicitMutation(string tool, JsonElement arguments, string sessionId)
+    public static void ValidateExplicitMutation(string tool, JsonElement arguments, string sessionId) =>
+        ValidateMutationCore(tool, arguments, sessionId, workflowScoped: false);
+
+    public static void ValidateWorkflowMutation(string tool, JsonElement arguments, ToolExecutionContext context)
     {
+        (context.TaskWorkflowAuthority ?? throw new UnauthorizedAccessException("A host workflow scope is required."))
+            .Require(tool, arguments, context);
+        if (context.TaskWorkflowAuthority.IsRetainedCopyRelease)
+        {
+            ValidateRetainedPurpose(tool, arguments, CortexTaskWorkflowPurpose.RetainedCopyRelease);
+            // Keep ordinary knowledge revision/provenance validation and dispatcher consent.
+            ValidateExplicitMutation(tool, arguments, context.SessionId);
+            return;
+        }
+        ValidateMutationCore(tool, arguments, context.SessionId, workflowScoped: true);
+    }
+
+    private static void ValidateMutationCore(string tool, JsonElement arguments, string sessionId, bool workflowScoped)
+    {
+        if (workflowScoped && tool.Split('.').Last() != "cortex_task")
+            throw new UnauthorizedAccessException("Task workflow scope cannot widen another Cortex operation.");
         if (!IsMutation(tool, arguments)) return;
         var name = tool.Split('.').Last();
         Required(arguments, "namespace");
         Required(arguments, "idempotencyKey");
+        if (name == "cortex_task" && Required(arguments, "action") == "retainJobEvidence")
+        {
+            if (!workflowScoped) throw new UnauthorizedAccessException("Safe evidence capture requires the exact owned workflow route.");
+            ValidateRetainedCaptureArguments(arguments);
+            return;
+        }
+        if (name == "cortex_task" && Required(arguments, "action") == "captureCheckpoint")
+        {
+            if (!workflowScoped) throw new UnauthorizedAccessException("Progress capture requires the exact owned workflow route.");
+            ValidateProgressArguments(arguments, capture: true);
+            return;
+        }
+        if (name == "cortex_task" && Required(arguments, "action") == "claimNext")
+        {
+            if (!workflowScoped) throw new UnauthorizedAccessException("Atomic selection requires the exact owned workflow route.");
+            ValidateNextSelection(arguments);
+            return;
+        }
         if (name == "cortex_knowledge")
         {
             Required(arguments, "recordId");
@@ -53,7 +90,10 @@ public static class CortexOperationPolicy
         }
         else
         {
-            if (Required(arguments, "taskId") != sessionId) throw new UnauthorizedAccessException("Cortex taskId must match the current Cerebral session.");
+            if (Required(arguments, "taskId") != sessionId && !workflowScoped)
+                throw new UnauthorizedAccessException("Cortex taskId must match the current Cerebral session.");
+            if (workflowScoped && name != "cortex_task")
+                throw new UnauthorizedAccessException("Task workflow scope cannot widen another Cortex operation.");
             if (name == "cortex_task")
             {
                 var action = Required(arguments, "action");
@@ -64,6 +104,22 @@ public static class CortexOperationPolicy
                 if (action == "claim") Required(arguments, "claimedBy");
                 if (action == "block") Required(arguments, "reason");
                 if (action is "dependencyAdd" or "dependencyRemove") Required(arguments, "dependencyId");
+                if (action is "configureWorkflow" or "submit" or "reviewAccept" or "reviewChanges" or
+                    "recover" or "authorizeIndependent" or "move")
+                {
+                    if (!workflowScoped) throw new UnauthorizedAccessException("This action requires the exact owned workflow route.");
+                    Required(arguments, "participantTaskId");
+                    if (action == "configureWorkflow" && !arguments.TryGetProperty("workflow", out _))
+                        throw new ArgumentException("Workflow configuration is required.");
+                    if (action == "submit" && !arguments.TryGetProperty("submission", out _))
+                        throw new ArgumentException("Exact task submission is required.");
+                    if (action is "reviewAccept" or "reviewChanges" && !arguments.TryGetProperty("review", out _))
+                        throw new ArgumentException("Exact attempt review is required.");
+                    if (action is "recover" or "authorizeIndependent") Required(arguments, "reason");
+                    if (action == "move" && arguments.TryGetProperty("beforeTaskId", out _) ==
+                        arguments.TryGetProperty("afterSiblingTaskId", out _))
+                        throw new ArgumentException("Select one exact sibling placement.");
+                }
             }
             else
             {
@@ -112,13 +168,37 @@ public static class CortexOperationPolicy
             if (!receipt.TryGetProperty("effectiveNamespaces", out var spaces) || spaces.ValueKind != JsonValueKind.Array ||
                 spaces.GetArrayLength() != 1 || spaces[0].ValueKind != JsonValueKind.String || spaces[0].GetString() != expectedNamespace)
                 throw new InvalidDataException("The mutation receipt did not match its exact namespace.");
+            if (tool.Split('.').Last() == "cortex_task" && Required(arguments, "action") == "retainJobEvidence")
+            {
+                VerifyRetainedCapture(envelope, receipt, arguments, result.Content);
+                return disposition is "stale-revision" or "conflict" ? result with { Success = false } : result;
+            }
             if (disposition is not ("appended" or "idempotent"))
                 throw new InvalidDataException($"Cortex did not confirm a committed write; disposition={disposition}.");
             var name = tool.Split('.').Last();
-            if (name == "cortex_knowledge") VerifyRecord(receipt.GetProperty("record"), arguments, "recordId", expectedNamespace);
+            if (name == "cortex_knowledge")
+            {
+                if (Required(arguments, "action") == "releaseJobEvidence")
+                {
+                    ValidateRetainedEnvelope(envelope, arguments, result.Content);
+                    VerifyRetainedRelease(receipt, arguments);
+                }
+                VerifyRecord(receipt.GetProperty("record"), arguments, "recordId", expectedNamespace);
+            }
             else
             {
-                VerifyRecord(receipt.GetProperty("task"), arguments, "taskId", expectedNamespace);
+                if (name == "cortex_task" && Required(arguments, "action") == "captureCheckpoint")
+                {
+                    ProgressObject(envelope, ["content", "structuredContent", "isError"]);
+                    if (envelope.GetProperty("isError").ValueKind != JsonValueKind.False ||
+                        envelope.GetProperty("content").ValueKind != JsonValueKind.Array ||
+                        Encoding.UTF8.GetByteCount(result.Content) > arguments.GetProperty("maxUtf8Bytes").GetInt32())
+                        throw new InvalidDataException("The complete capture envelope is ambiguous, failed or over budget.");
+                    VerifyProgressCapture(receipt, arguments, expectedNamespace);
+                }
+                else if (name == "cortex_task" && Required(arguments, "action") == "claimNext")
+                    VerifyNextClaim(receipt.GetProperty("task"), arguments, expectedNamespace);
+                else VerifyRecord(receipt.GetProperty("task"), arguments, "taskId", expectedNamespace);
                 if (name == "cortex_finish")
                 {
                     var expected = arguments.GetProperty("knowledge");
@@ -153,9 +233,44 @@ public static class CortexOperationPolicy
             using var document = JsonDocument.Parse(result.Content[offset..]);
             return document.RootElement.TryGetProperty("structuredContent", out var receipt) &&
                 receipt.TryGetProperty("disposition", out var disposition) &&
-                disposition.ValueKind == JsonValueKind.String && disposition.GetString() is "conflict" or "stale-revision" or "not-found" or "rejected";
+                disposition.ValueKind == JsonValueKind.String && disposition.GetString() is "conflict" or "stale-revision" or "not-found" or "rejected" or "no-eligible-work";
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return false; }
+    }
+
+    private static void ValidateNextSelection(JsonElement arguments)
+    {
+        foreach (var forbidden in new[] { "taskId", "expectedRevision" })
+            if (arguments.TryGetProperty(forbidden, out var value) && value.ValueKind != JsonValueKind.Null)
+                throw new ArgumentException("Atomic selection cannot invent a selected task or prior revision.");
+        Required(arguments, "participantTaskId"); Required(arguments, "claimedBy"); Required(arguments, "attemptId");
+        var selection = arguments.GetProperty("selection");
+        Required(selection, "projectId");
+        var plan = selection.GetProperty("plan");
+        if (Required(plan, "namespace") != Required(arguments, "namespace") || Required(plan, "recordType") != "task" ||
+            string.IsNullOrWhiteSpace(Required(plan, "recordId")) || !plan.TryGetProperty("revision", out var revision) ||
+            !revision.TryGetInt64(out var valueRevision) || valueRevision < 1)
+            throw new ArgumentException("Atomic selection requires the exact positive plan coordinate in the same namespace.");
+        if (selection.TryGetProperty("parentTaskId", out var parent) && parent.ValueKind != JsonValueKind.Null)
+            Required(selection, "parentTaskId");
+    }
+
+    private static void VerifyNextClaim(JsonElement receipt, JsonElement arguments, string expectedNamespace)
+    {
+        ValidateNextSelection(arguments);
+        var workflow = receipt.GetProperty("workflow");
+        var selection = arguments.GetProperty("selection");
+        if (Required(receipt, "namespace") != expectedNamespace ||
+            string.IsNullOrWhiteSpace(Required(receipt, "taskId")) ||
+            !receipt.TryGetProperty("revision", out var revision) || !revision.TryGetInt64(out var actualRevision) || actualRevision < 1 ||
+            Required(receipt, "status") != "claimed" || Required(workflow, "state") != "active" ||
+            Required(workflow, "projectId") != Required(selection, "projectId") ||
+            Required(workflow, "planTaskId") != Required(selection.GetProperty("plan"), "recordId") ||
+            Required(workflow, "participantTaskId") != Required(arguments, "participantTaskId") ||
+            Required(workflow, "attemptId") != Required(arguments, "attemptId"))
+            throw new InvalidDataException("Atomic selection did not confirm its exact original selected claim.");
+        // Idempotent receipts may describe an attempt that has since advanced. The owner must
+        // reconcile its saved mapping and exact-read this revision before admitting any work.
     }
 
     private static void VerifyRecord(JsonElement receipt, JsonElement arguments, string idName, string expectedNamespace)

@@ -14,7 +14,8 @@ public sealed partial class IntegratorWindow
         public bool Ready { get; set; }
         public string Owner { get; set; } = "";
         public string OwnerSid { get; set; } = "";
-        public string Service { get; set; } = "";
+        public string Transport { get; set; } = "";
+        public bool ServiceChanged { get; set; }
         public string Worker { get; set; } = "";
         public string Data { get; set; } = "";
         public bool PreservesBindingId { get; set; }
@@ -26,36 +27,30 @@ public sealed partial class IntegratorWindow
         RequireWorkerManagementAllowed("enroll an installed Worker");
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Installed Worker setup requires Windows.");
         if (!ManagementProcess.UsesRegisteredInstallation)
-            throw new InvalidOperationException("Installed Worker setup requires the registered installation. A copied application can use its configured data without registering itself as the Windows service.");
+                throw new InvalidOperationException("Desktop Worker setup requires the registered installation. Use the full installer for an unregistered copied application.");
 
         using var identity = WindowsIdentity.GetCurrent();
         var ownerSid = identity.User?.Value
             ?? throw new UnauthorizedAccessException("The signed-in Windows user could not be identified.");
-        var existing = InstalledWorkerBindingStore.ReadRegistered();
-        var defaultData = existing?.DataDirectory ?? Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Pegasus", "Cerebral");
-        var form = new FieldsDialog(this, "Set up installed Worker",
-            "Choose the installed data folder. The next screen resolves and displays the signed-in Windows owner and exact service paths before Windows asks for elevation.", "Preview")
-            .Add("data", "Installed data folder", defaultData);
-        if (form.ShowDialog() != true) return;
-        var data = Path.GetFullPath(form.Value("data"));
+        var existing = InstalledWorkerBindingStore.ReadRegisteredUser();
+        var data = existing?.DataDirectory ?? DesktopInstancePaths.Current.DataDirectory;
         var previewText = await ManagementProcess.RunAsync(
-            ["inspect-owner-pipe", "--owner-sid", ownerSid, "--data", data], Lifetime.Token);
+            ["inspect-user-worker", "--owner-sid", ownerSid, "--data", data], Lifetime.Token);
         var preview = Ui.Parse<OwnerPipePreview>(previewText);
-        if (!preview.Ready || preview.ChangesMachine || preview.OwnerSid != ownerSid ||
+        if (!preview.Ready || preview.ChangesMachine || preview.ServiceChanged || preview.Transport != "installed-user-pipe" || preview.OwnerSid != ownerSid ||
             !string.Equals(preview.Data, data, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("The installed Worker preview did not match the requested owner and data folder.");
 
         var action = preview.PreservesBindingId ? "update" : "register";
-        if (!Confirm($"Review the installed Worker {action}:\n\n" +
+        if (!Confirm($"Review the desktop Worker {action}:\n\n" +
                      $"Windows owner: {preview.Owner}\nOwner SID: {preview.OwnerSid}\n" +
-                     $"Service: {preview.Service}\nWorker: {preview.Worker}\nData: {preview.Data}\n\n" +
-                     "The Worker service must already be stopped. Continue to the Windows elevation prompt?")) return;
+                      $"Worker: {preview.Worker}\nData: {preview.Data}\n\n" +
+                      "Close Main and any existing Worker normally first. Any legacy service must already be stopped; this action does not control Windows services. Continue to the same-owner Windows elevation prompt?")) return;
 
         SetStatus("Waiting for Windows to apply the reviewed installed Worker configuration…");
         await ManagementProcess.RunElevatedAsync(
-            ["register-owner-pipe", "--owner-sid", ownerSid, "--confirmed-owner-sid", ownerSid, "--data", data], Lifetime.Token);
-        var enrolled = InstalledWorkerBindingStore.ReadRegistered()
+            ["register-user-worker", "--owner-sid", ownerSid, "--confirmed-owner-sid", ownerSid, "--data", data], Lifetime.Token);
+        var enrolled = InstalledWorkerBindingStore.ReadRegisteredUser()
             ?? throw new IOException("Windows management returned without an installed Worker binding.");
         if (enrolled.OwnerSid != ownerSid || !InstalledWorkerBinding.PathEquals(enrolled.DataDirectory, data, true) ||
             !InstalledWorkerBinding.PathEquals(enrolled.WorkerExecutable, preview.Worker, false))
@@ -63,10 +58,10 @@ public sealed partial class IntegratorWindow
 
         var saved = ConnectionStore.Read();
         saved = ConnectionStore.SaveFromIntegrator(
-            ConnectionPreferences.ForInstalledPipe(saved.Preferences?.AutoStartLocalServices ?? true), saved.Revision);
-        SetStatus("Installed Worker registered. Starting and verifying its owner pipe…");
-        await LocalServiceStartup.EnsureInstalledPipeAsync(saved, Lifetime.Token);
+            ConnectionPreferences.ForInstalledUserPipe(saved.Preferences?.AutoStartLocalServices ?? true), saved.Revision);
+        SetStatus("Desktop Worker registered. Checking its ordinary user pipe…");
+        await LocalServiceStartup.EnsureInstalledUserPipeAsync(saved, Lifetime.Token);
         await ConnectAsync();
-        SetStatus("Installed Worker is connected through its protected owner pipe.");
+        SetStatus("Desktop Worker is connected through its protected ordinary user pipe.");
     }
 }

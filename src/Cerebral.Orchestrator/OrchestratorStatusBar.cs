@@ -193,6 +193,7 @@ public sealed partial class OrchestratorWindow
         { if (args.Key == Key.Escape) { popup.IsOpen = false; args.Handled = true; } };
         var detailsButton = ShellButton("Status ▴", "SystemStatusDetails", "Resource, slot and remote details, and work controls", () =>
         {
+            CollapseAttentionForStatusDetails();
             ((FrameworkElement)popup.Child).Width = Math.Clamp(ActualWidth - 32, 280, 720);
             scroll.MaxHeight = Math.Clamp(ActualHeight - 96, 120, 420);
             popup.IsOpen = true;

@@ -10,7 +10,7 @@ using Cerebral.Engine.Persistence;
 namespace Cerebral.Worker;
 
 /// <summary>Owner-only chat path rules. The effective working path is a separately revisioned owner preference.</summary>
-internal sealed class ConversationPathGrants(StateStore store, WorkerWorkflows workflows, EventHub events)
+internal sealed partial class ConversationPathGrants(StateStore store, WorkerWorkflows workflows, EventHub events)
 {
     internal const string RecordKind = "conversation-path-grants";
     internal const int MaximumExternalGrants = 32;
@@ -18,13 +18,21 @@ internal sealed class ConversationPathGrants(StateStore store, WorkerWorkflows w
     private static readonly StringComparer Paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     public sealed record Initial(string FirstRequestId, string ProfileId, int ExpectedProfileRevision,
         string? ProjectId, string? WorkingDirectory);
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record Preparation(Initial Initial, long Revision, DateTimeOffset UpdatedAt,
-        IReadOnlyList<ScopedPathGrant> Grants, string ProfileFingerprint);
+        IReadOnlyList<ScopedPathGrant> Grants, string ProfileFingerprint)
+    {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public LocalWorkerFeatureCaptureEntryRefV1? CaptureEntry { get; init; }
+    }
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     internal sealed record Stored(int SchemaVersion, string ProfileId, string? ProjectId, long Revision,
         DateTimeOffset UpdatedAt, IReadOnlyList<ScopedPathGrant> Grants)
     {
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public Preparation? InitialPreparation { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public RecoveryHistory? Recovery { get; init; }
     }
     public sealed record Grant(string Path, string Access);
     public sealed record Snapshot(string Id, string ProfileId, string? ProjectId, string RootState, string? Root,
@@ -68,7 +76,7 @@ internal sealed class ConversationPathGrants(StateStore store, WorkerWorkflows w
             var conversation = EnsureConversation(id);
             var current = ReadStored(store, id);
             ValidateStoredIdentity(current, conversation.ProfileId, conversation.ProjectId);
-            if ((current?.Revision ?? 0) != expectedRevision)
+            if (PathRevision(current) != expectedRevision)
                 throw new WorkflowConflictException("Chat path rules changed. Refresh them before saving.");
             var root = Root(store, workflows.Store, conversation.Id, conversation.ProfileId, conversation.ProjectId);
             var shared = Configuration.RegisteredProjectsRoot(store);
@@ -79,6 +87,7 @@ internal sealed class ConversationPathGrants(StateStore store, WorkerWorkflows w
             var next = new Stored(current?.SchemaVersion ?? ScopedPathAccessPolicy.Version, conversation.ProfileId, conversation.ProjectId,
                 checked(expectedRevision + 1), DateTimeOffset.UtcNow, normalized.Grants)
             { InitialPreparation = current?.InitialPreparation };
+            next = PreserveHistoryForPathChange(next, current);
             var projection = Project(conversation, next);
             RequireStoredBound(next);
             store.Put(RecordKind, id, next);
@@ -159,7 +168,7 @@ internal sealed class ConversationPathGrants(StateStore store, WorkerWorkflows w
             scope = store.Get<AgentProfile>("agent", profileId) is { WorkerId: "local" } profile
                 ? ConversationPathAuthority.Intersect(scope, ProfileScope(profile, shared)) : Normalize([]);
         var result = new Snapshot(id, profileId, projectId, prepared ? "prepared" : root is null ? "unbound" : "bound", root,
-            value?.Revision ?? 0, value?.UpdatedAt, Wire(value?.Grants ?? []), Wire(scope.Grants))
+            PathRevision(value), PathUpdatedAt(value), Wire(value?.Grants ?? []), Wire(scope.Grants))
         {
             Initial = value?.InitialPreparation?.Initial,
             InitialState = value?.InitialPreparation is null ? null : prepared ? "prepared" : "accepted",
@@ -228,24 +237,27 @@ internal sealed class ConversationPathGrants(StateStore store, WorkerWorkflows w
         ValidateId(id);
         var value = store.Get<Stored>(RecordKind, id);
         if (value is null) return null;
-        if (value.SchemaVersion is not (ScopedPathAccessPolicy.Version or PreparedSchemaVersion) ||
+        if (value.SchemaVersion is not (ScopedPathAccessPolicy.Version or PreparedSchemaVersion or RecoverySchemaVersion) ||
             value.Revision < 1 || value.UpdatedAt == default || value.Grants is null || value.Grants.Count > MaximumExternalGrants ||
-            (value.SchemaVersion == PreparedSchemaVersion) != (value.InitialPreparation is not null))
+            value.SchemaVersion != RecoverySchemaVersion && (value.SchemaVersion == PreparedSchemaVersion) != (value.InitialPreparation is not null))
             throw new InvalidDataException("Stored chat path rules have invalid metadata or size.");
-        ValidateId(value.ProfileId);
+        if (!IsCapturedOnly(value)) ValidateId(value.ProfileId);
         if (value.ProjectId is not null) ValidateId(value.ProjectId);
         var normalized = value with { Grants = Normalize(value.Grants).Grants };
         if (value.InitialPreparation is { } preparation)
         {
             var initial = NormalizeInitial(preparation.Initial);
-            if (initial.ProfileId != value.ProfileId || initial.ProjectId != value.ProjectId || preparation.Revision != 1 ||
+            if (initial.ProfileId != value.ProfileId || initial.ProjectId != value.ProjectId || (value.Recovery is null ? preparation.Revision != 1 : preparation.Revision < 1) ||
                 preparation.UpdatedAt == default || preparation.Revision > value.Revision || preparation.Grants is null ||
                 preparation.Grants.Count > MaximumExternalGrants || preparation.ProfileFingerprint is not { Length: 64 } ||
                 preparation.ProfileFingerprint.Any(character => character is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
                 throw new InvalidDataException("Stored initial chat preparation has invalid identity or bounds.");
             normalized = normalized with { InitialPreparation = preparation with { Initial = initial, Grants = Normalize(preparation.Grants).Grants } };
         }
-        if (normalized.InitialPreparation is not null) RequireStoredBound(normalized);
+        if (value.SchemaVersion == RecoverySchemaVersion) ValidateHistory(value);
+        else if (value.Recovery is not null || value.InitialPreparation?.CaptureEntry is not null)
+            throw new InvalidDataException("Legacy path rules cannot carry captured history.");
+        RequireStoredBound(normalized);
         return normalized;
     }
 
@@ -263,11 +275,12 @@ internal sealed class ConversationPathGrants(StateStore store, WorkerWorkflows w
         var current = ReadStored(store, conversationId);
         ValidateStoredIdentity(current, profileId, projectId);
         var next = new Stored(current?.SchemaVersion ?? ScopedPathAccessPolicy.Version, profileId, projectId,
-            checked((current?.Revision ?? 0) + 1), DateTimeOffset.UtcNow, current?.Grants ?? [])
+            checked((ConversationPathGrants.PathRevision(current)) + 1), DateTimeOffset.UtcNow, current?.Grants ?? [])
         { InitialPreparation = current?.InitialPreparation };
+        next = PreserveHistoryForPathChange(next, current);
         RequireStoredBound(next);
         store.Put(RecordKind, conversationId, next);
-        return next.Revision;
+        return PathRevision(next);
     }
 
     internal static string? Root(StateStore store, WorkflowStore engine, string conversationId, string profileId, string? projectId)
@@ -337,11 +350,11 @@ internal static class ConversationPathAuthority
             var inheritedScope = Resolve(store, engine, parent, snapshot, fullAccess);
             var source = AuthoritySource(store, engine, parent);
             var current = ConversationPathGrants.ReadStored(store, source.ConversationId);
-            if (inheritedScope is null) return new(null, source.ConversationId, current?.Revision ?? 0);
+            if (inheritedScope is null) return new(null, source.ConversationId, ConversationPathGrants.PathRevision(current));
             var binding = snapshot.ConversationPaths is { } accepted
-                ? Read(accepted) with { Scope = inheritedScope, Revision = current?.Revision ?? 0 }
+                ? Read(accepted) with { Scope = inheritedScope, Revision = ConversationPathGrants.PathRevision(current) }
                 : new Binding(ScopedPathAccessPolicy.Version, source.RequestId, source.ConversationId, source.ProfileId,
-                    source.ProjectId, current?.Revision ?? 0, inheritedScope, LegacySource: true);
+                    source.ProjectId, ConversationPathGrants.PathRevision(current), inheritedScope, LegacySource: true);
             binding = Validate(binding);
             if (binding.Initial is not null)
             {
@@ -362,6 +375,8 @@ internal static class ConversationPathAuthority
             ? caller.Kind == EventActorKind.User ? ConversationRootPolicy.ReadDirectory(input.Input) : null
             : ConversationPathGrants.Root(store, engine, input.ConversationId, input.ProfileId, original.ProjectId);
         var currentRules = ConversationPathGrants.ReadStored(store, input.ConversationId);
+        if (ConversationPathGrants.IsCapturedOnly(currentRules))
+            throw new UnauthorizedAccessException("Captured-only data requires explicit owner path preparation before admission.");
         var boundProject = conversation?.ProjectId ?? original?.ProjectId ?? projectId;
         if (original is not null && original.ProfileId != input.ProfileId)
             throw new UnauthorizedAccessException("The original chat path owner does not match this profile.");
@@ -397,7 +412,7 @@ internal static class ConversationPathAuthority
             scope = Intersect(scope, ConversationPathGrants.ProfileScope(selected, shared));
         }
         var captured = new Binding(ScopedPathAccessPolicy.Version, input.RequestId, input.ConversationId, input.ProfileId,
-            boundProject, currentRules?.Revision ?? 0, scope) { Initial = initial };
+            boundProject, ConversationPathGrants.PathRevision(currentRules), scope) { Initial = initial };
         return new(Validate(captured), input.ConversationId, captured.Revision)
         { FreshInitial = original is null ? initial : null, PreparationFingerprint = preparationFingerprint };
     }
@@ -405,7 +420,7 @@ internal static class ConversationPathAuthority
     internal static void Recheck(StateStore store, Admission? admission)
     {
         if (admission?.SourceConversationId is { } id && admission.Revision is { } expected &&
-            (ConversationPathGrants.ReadStored(store, id)?.Revision ?? 0) != expected)
+            ConversationPathGrants.PathRevision(ConversationPathGrants.ReadStored(store, id)) != expected)
             throw new WorkflowConflictException("Chat path rules changed during admission. Retry the new request with current rules.");
         if (admission?.FreshInitial is { } initial && admission.SourceConversationId is { } preparedId)
         {
@@ -420,7 +435,7 @@ internal static class ConversationPathAuthority
 
     private static bool SamePath(string? left, string? right) => left is null || right is null ? left == right : Paths.Equals(left, right);
     private static string StoredFingerprint(ConversationPathGrants.Stored value) =>
-        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value, CerebralJson.Options))).ToLowerInvariant();
+        ConversationPathGrants.PathFingerprint(value) ?? throw new UnauthorizedAccessException("Captured-only data is not path authority.");
 
     internal static JsonElement Bind(JsonElement snapshot, Binding? binding)
     {

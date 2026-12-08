@@ -72,7 +72,7 @@ public sealed partial class DesktopPluginCatalog
             relative.Equals(record.CandidateDirectory, StringComparison.OrdinalIgnoreCase);
     }
 
-    private string ActivationSelectionState(string id)
+    internal string ActivationSelectionState(string id)
     {
         var item = ReadManagementItem(id);
         if (item.Error is not null || item.PackageFingerprint is null)

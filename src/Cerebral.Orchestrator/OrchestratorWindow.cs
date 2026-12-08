@@ -408,6 +408,7 @@ public sealed partial class OrchestratorWindow : ConnectedWindow
         if (TryConversationProfile() is not AgentProfile profile)
         {
             agentSummary.Text = ConversationProfileError;
+            RecordDisplayedOwnerChatProfile(null);
             if (session is null) sessionState.Text = ConversationProfileError;
             return;
         }
@@ -416,6 +417,7 @@ public sealed partial class OrchestratorWindow : ConnectedWindow
         agentSummary.Text = $"{profile.Name} · {helpers} helper{(helpers == 1 ? "" : "s")} available · {model?.Name ?? profile.ModelId}" +
             (model is not null ? $" ({model.State})" : "");
         agentSummary.ToolTip = $"Context {profile.ContextTokens:N0} tokens · execution {profile.WorkerId} · inference {profile.ModelWorkerId}";
+        RecordDisplayedOwnerChatProfile(profile);
         if (IsNativeChat) UpdateNativeChatState();
         else if (session is null) sessionState.Text = "Describe what you would like to do. Cerebral coordinates the work.";
     }
@@ -852,6 +854,21 @@ public sealed partial class OrchestratorWindow : ConnectedWindow
             CheckRetainedMainDefinitionInput(retained);
             return await SubmitNativeDesktopInput(new(PluginBinding(), retained.RequestId, retained.UserText),
                 retained.AssignmentText, Lifetime.Token);
+        }
+        if (NativeWorkActive)
+        {
+            if (attachmentDrafts.Count != 0 || mainDefinitionInput.Value is not null)
+                throw new InvalidOperationException("Send a plain text message while Main waits. Attachments and changed workflow input require a new admitted turn.");
+            if (ControlUncertain || NativeMutationUncertain)
+                return new(DesktopOperationState.Uncertain, "Resolve the retained request with Retry pending action before sending another message.");
+            await ReconcileInterruptedNativeWorkAsync(Lifetime.Token);
+            if (NativeWorkActive)
+            {
+                var text = prompt.Text;
+                if (string.IsNullOrWhiteSpace(text)) throw new ArgumentException("Enter a message for Main.");
+                return await OwnerMessageNativeDesktopInput(new(PluginBinding(),
+                    requestId ?? Guid.NewGuid().ToString("N"), text), Lifetime.Token);
+            }
         }
         var workflowIntent = CaptureMainChatWorkflowIntent();
         if (workflowIntent is { } exactIntent && exactIntent.DefinitionId != ConversationControlClient.ChatDefinitionId &&

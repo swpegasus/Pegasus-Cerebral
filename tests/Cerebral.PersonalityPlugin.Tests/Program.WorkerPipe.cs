@@ -39,10 +39,10 @@ internal static partial class Program
     }
     private sealed partial class WorkerPipeRun
     {
-        private const string Workspace = @"C:\Development\Pegasus-Cerebral";
+        private const string Workspace = @"C:\CodexProjects\Pegasus Cerebral";
         private const string Dotnet = @"C:\Program Files\dotnet\dotnet.exe";
         private const string DotnetHash = "abce6623a6729059cf39bb0f728c4a7804f625895099c88c17e6e704661e09eb";
-        private const string PipeName = "pegasus.cerebral.personality.sample-source.fixture";
+        private const string PipeName = "pegasus.cerebral.personality.01a12d70.fixture";
         private const string FirstInstance = "01a12d70255479f1958dfb1e59fda62e";
         private const string SecondInstance = "01a12d70255479f1958dfb1e59fda620";
         private const string PluginId = "pegasus.personality";
@@ -433,7 +433,7 @@ internal static partial class Program
                     }
                     if(Remaining(cleanupEnd)<=TimeSpan.Zero)throw new TimeoutException("Cleanup shared budget exhausted before report.");
                     using var reportToken=Deadline(cleanupEnd,Remaining(cleanupEnd).TotalSeconds);
-                    var report=new {schemaVersion=1,taskId="10000000-0000-4000-8000-000000000002",status=passed&&cleanupConfirmed&&failure is null?"passed-private-fixture":"failed-or-cleanup-unconfirmed",
+                    var report=new {schemaVersion=1,taskId="01a12d3b-47fb-77c2-873d-d2a3671757c8",status=passed&&cleanupConfirmed&&failure is null?"passed-private-fixture":"failed-or-cleanup-unconfirmed",
                         assertions,labels,launches,elapsedSeconds=elapsed.Elapsed.TotalSeconds,maximumSerializedCommandResultBytes=maximumFrame,cleanupConfirmed,fixtureRemoved=!Directory.Exists(Fixture),
                         acceptedRuntimePins=RuntimePins,servicePins=ServicePins,nativePins=PreservedPins,restoreReceipts,restoreCounterObservations,wrongInstanceRefusal,environmentObservations,
                         contextFixture=new{profileId="personality-fixture-lead",modelId="personality-fixture-unregistered-model",ContextProfileRevision,ContextProfileUtf8Sha256,ContextProfileUtf8Bytes,runIds=ContextRunIds.ToArray(),

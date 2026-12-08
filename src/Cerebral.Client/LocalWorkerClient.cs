@@ -2,6 +2,7 @@ using System.IO.Pipes;
 using System.Runtime.CompilerServices;
 using System.Security.Principal;
 using Cerebral.Core;
+using Cerebral.Contracts.Plugins;
 
 namespace Cerebral.Client;
 
@@ -71,6 +72,112 @@ public sealed class LocalWorkerClient : IDisposable
     public static LocalWorkerClient ForInstalledWorker() => new(installed: true);
     public static LocalWorkerClient ForInstalledUserWorker(LocalWorkerExpectedOwner expectedOwner) =>
         new(expectedOwner, installedUser: true);
+
+    /// <summary>Separate exact-owner feature ingress. Never falls back to a generic command or
+    /// another transport. A failed response after writing preserves the original intent for inspection.</summary>
+    public async Task<LocalWorkerFeatureReplyV1> FeatureAsync(LocalWorkerFeatureRequestV1 request,
+        Action<LocalWorkerFeatureDispatchAcknowledgment>? providerBoundary = null, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed(); LocalWorkerProtocol.ValidateFeatureRequest(request);
+        if (expectedOwner is null && !installed)
+            throw new NotSupportedException("Features require an exact captured local Worker owner.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
+        linked.CancelAfter(TimeSpan.FromSeconds(30));
+        using var pipe = await ConnectAsync(linked.Token).ConfigureAwait(false);
+        using var abort = linked.Token.Register(static value => Close((NamedPipeClientStream)value!), pipe);
+        var writing = false; var acknowledged = false;
+        try
+        {
+            var write = LocalWorkerProtocol.WriteAsync(pipe, new LocalWorkerRequest("feature") { Feature = request }, linked.Token);
+            writing = true;
+            await write.ConfigureAwait(false);
+            for (var frame = 0; frame < 3; frame++)
+            {
+                var reply = await LocalWorkerProtocol.ReadAsync<LocalWorkerFeatureReplyV1>(pipe, linked.Token).ConfigureAwait(false);
+                if (reply.Kind == "dispatch")
+                {
+                    if (request.Action is not ("propose" or "recommit") ||
+                        request.Action == "recommit" && request.Origin?.OwnerChatSelection is null || acknowledged || reply.Dispatch is not { } boundary ||
+                        reply.Receipt is not null || reply.Requirements is not null || reply.Code is not null ||
+                        new[] { boundary.RequestId, boundary.RunId, boundary.EffectId }.Any(x =>
+                            string.IsNullOrEmpty(x) || x.Length > 160 || x.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-' or '_' or ':' or '/'))))
+                        throw new InvalidDataException("Invalid feature provider-boundary reply.");
+                    acknowledged = true; providerBoundary?.Invoke(boundary); continue;
+                }
+                if (reply.Kind is "capture" or "capture-list" or "capture-read")
+                {
+                    LocalWorkerFeatureRecoveryProtocol.ValidateReply(reply);
+                    if (acknowledged ||
+                        reply.Kind == "capture" && request.Action != "capture" &&
+                            !(request.Action == "recommit" && request.Origin?.OwnerChatSelection is null) ||
+                        reply.Kind == "capture-list" && request.Action != "capture-list" ||
+                        reply.Kind == "capture-read" && request.Action != "capture-read")
+                        throw new InvalidDataException("Private recovery response does not match its fixed phase.");
+                    var entry = reply.Capture?.Entry ?? reply.CaptureRead?.Entry;
+                    if (entry is not null && (request.Action is "capture" or "recommit" or "capture-read") &&
+                        (entry.IntentKey != request.Payload.GetProperty("intentKey").GetString() ||
+                         entry.ProposalSha256 != request.Payload.GetProperty("proposalSha256").GetString()))
+                        throw new InvalidDataException("The private recovery response names another original.");
+                    if (request.Action is "capture-read" or "recommit" && entry is not null &&
+                        (entry.ConsumerId != request.Payload.GetProperty("consumerId").GetString() ||
+                         entry.ConversationId != request.Payload.GetProperty("conversationId").GetString() ||
+                         entry.EntrySha256 != request.Payload.GetProperty("entrySha256").GetString()))
+                        throw new InvalidDataException("The exact private entry reference changed.");
+                    return reply;
+                }
+                if (reply.Capture is not null || reply.CaptureList is not null || reply.CaptureRead is not null)
+                    throw new InvalidDataException("An SDK reply cannot contain private recovery data.");
+                if (reply.Kind == "unavailable" && reply.Code is "unsupported" or "unavailable" or "owner-unavailable" &&
+                    reply.Receipt is null && reply.Requirements is null && reply.Dispatch is null) return reply;
+                if (reply.Kind == "requirements" && request.Action == "requirements" && reply.Requirements is { } requirements &&
+                    reply.Receipt is null && reply.Dispatch is null && reply.Code is null)
+                {
+                    var expected = PluginFeatureRequirementsPolicy.Read(request.Payload);
+                    if (requirements.Count != expected.Count || requirements.Select(x => x.Key).Distinct(StringComparer.Ordinal).Count() != requirements.Count ||
+                        requirements.Any(x => !expected.Any(item => item.Key == x.Key) ||
+                            x.Code is not ("available" or "missing" or "disabled" or "incompatible" or "failed" or "blocked" or "unknown" or "unsupported") ||
+                            x.Available != (x.Code == "available") || x.ProviderVersion is not null && !PluginVersion.TryParse(x.ProviderVersion, out _) ||
+                            x.ProviderGeneration is not null && (x.ProviderGeneration.Length > 160 || x.ProviderGeneration.Any(char.IsControl))))
+                        throw new InvalidDataException("Invalid feature compatibility observation.");
+                    return reply with { Requirements = Array.AsReadOnly(requirements.ToArray()) };
+                }
+                if ((reply.Kind is "result" or "stored") && (request.Action is "propose" or "inspect" or "cancel" or "capture" or "recommit") && reply.Receipt is { } receipt &&
+                    reply.Code is null && reply.Requirements is null && reply.Dispatch is null)
+                {
+                    if (reply.Kind != "stored" && (request.Action == "capture" ||
+                        request.Action == "recommit" && request.Origin?.OwnerChatSelection is null))
+                        throw new InvalidDataException("A DATA-only phase cannot produce a new execution receipt.");
+                    var frozen = PluginFeatureContractV1.ReadReceipt(PluginFeatureContractV1.Serialize(receipt));
+                    var intent = request.Payload.GetProperty("intentKey").GetString();
+                    var digest = request.Payload.GetProperty("proposalSha256").GetString();
+                    if (frozen.IntentKey != intent || frozen.ProposalSha256 != digest || reply.Kind != "stored" && (request.Action is "propose" or "recommit") &&
+                        !acknowledged && frozen.Status is "queued-for-dispatch" or "prepared" or "dispatched")
+                        throw new InvalidDataException("Feature reply does not retain its original request or dispatch boundary.");
+                    return reply with { Receipt = frozen };
+                }
+                throw new InvalidDataException("Invalid feature response kind.");
+            }
+            throw new InvalidDataException("Too many feature response frames.");
+        }
+        catch (Exception error) when (writing && (IsTransportFailure(error) || error is TimeoutException))
+        { throw new LocalWorkerFeatureUncertainException(error); }
+    }
+
+    public Task<LocalWorkerFeatureReplyV1> CaptureFeatureAsync(LocalWorkerFeatureRequestV1 request,
+        CancellationToken cancellationToken = default) => PrivateFeatureAsync("capture", request, null, cancellationToken);
+    public Task<LocalWorkerFeatureReplyV1> RecommitFeatureAsync(LocalWorkerFeatureRequestV1 request,
+        Action<LocalWorkerFeatureDispatchAcknowledgment>? providerBoundary = null, CancellationToken cancellationToken = default) =>
+        PrivateFeatureAsync("recommit", request, providerBoundary, cancellationToken);
+    public Task<LocalWorkerFeatureReplyV1> ListCapturedFeaturesAsync(LocalWorkerFeatureRequestV1 request,
+        CancellationToken cancellationToken = default) => PrivateFeatureAsync("capture-list", request, null, cancellationToken);
+    public Task<LocalWorkerFeatureReplyV1> ReadCapturedFeatureAsync(LocalWorkerFeatureRequestV1 request,
+        CancellationToken cancellationToken = default) => PrivateFeatureAsync("capture-read", request, null, cancellationToken);
+    private Task<LocalWorkerFeatureReplyV1> PrivateFeatureAsync(string action, LocalWorkerFeatureRequestV1 request,
+        Action<LocalWorkerFeatureDispatchAcknowledgment>? boundary, CancellationToken token)
+    {
+        if (request.Action != action) throw new ArgumentException("The fixed private action differs from its request.");
+        return FeatureAsync(request, boundary, token);
+    }
 
     public async Task<CommandResult> CommandAsync(CommandRequest request, CancellationToken cancellationToken = default)
     {
@@ -284,3 +391,7 @@ public sealed class LocalWorkerClient : IDisposable
         lifetime.Dispose();
     }
 }
+
+/// <summary>Transport loss is not evidence of no dispatch; inspect the same original intent.</summary>
+public sealed class LocalWorkerFeatureUncertainException(Exception inner) : IOException(
+    "The original feature outcome is unconfirmed. Inspect the same intent; do not replay it or create a new request.", inner);

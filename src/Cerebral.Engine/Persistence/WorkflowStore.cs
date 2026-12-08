@@ -48,21 +48,37 @@ public sealed partial class WorkflowStore(EventJournal journal)
     {
         ValidateSubmission(submission);
         var accepted = Freeze(submission);
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
+            GuardMutation(connection, transaction, accepted.RequestId);
             var existing = Read(connection, transaction, accepted.RequestId);
             if (existing is not null)
             {
                 RequireEquivalentRetainedSubmission(existing.Submission, accepted);
                 return new WorkflowSubmissionCommitResult(existing, null);
             }
-            using var active = EventJournal.Command(connection, transaction, """
+            using var active = EventJournal.Command(connection, transaction, $"""
                 SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE conversation_id=$conversation
+                    AND ({EpochEligibility(Admission, "workflow_runs")})
                     AND status NOT IN ('Completed','Failed','Cancelled'));
                 """);
             active.Parameters.AddWithValue("$conversation", accepted.ConversationId);
             if ((long)active.ExecuteScalar()! != 0)
                 throw Conflict("Conversation already has active work. Answer, cancel or finish its current run before submitting another.");
+            if (!Admission.IsLegacy)
+            {
+                var preview = PreviewFreshBinding(connection, transaction, accepted);
+                ValidateCollaborationAdmission(connection, transaction, preview);
+                ValidateParent(connection, transaction, preview);
+                if (accepted.ConversationCompactionRequestId is { } compaction)
+                {
+                    GuardResource(connection, transaction, accepted.ConversationId, WorkflowRetainedResourceKind.CompactionRequest, compaction);
+                    if (ReadAdmissionResourceSha(connection, transaction, new(accepted.ConversationId, WorkflowRetainedResourceKind.CompactionRequest, compaction),
+                        Mutation(transaction).ReadBudget) is null) throw EpochDenied(Admission.Snapshot!.Binding);
+                }
+                BeginFreshAdmission(connection, transaction, accepted);
+                GuardFreshBinding(transaction, accepted);
+            }
             var boundProjectId = BindConversation(connection, transaction, accepted.ConversationId,
                 accepted.ProfileId, accepted.ProjectId);
             accepted = accepted with { ProjectId = boundProjectId };
@@ -73,6 +89,7 @@ public sealed partial class WorkflowStore(EventJournal journal)
             var now = DateTimeOffset.UtcNow;
             ValidateParent(connection, transaction, accepted);
             var run = new WorkflowRun { Id = accepted.RequestId, Submission = accepted, Revision = 1, CreatedAt = now, UpdatedAt = now };
+            FinalizeFreshAdmission(transaction, accepted);
             var actor = accepted.Caller ?? new(EventActorKind.User);
             // The immediate journal transaction serializes this absence check with both the
             // message append and run insert. A nonzero sequence may contain only Service/system history.
@@ -241,13 +258,13 @@ public sealed partial class WorkflowStore(EventJournal journal)
         }
     }
 
-    public IReadOnlyList<WorkflowRun> ListReady(int limit = 100) => ReadPage("status='Queued'", limit, 0).Runs;
+    public IReadOnlyList<WorkflowRun> ListReady(int limit = 100) => ReadPage("status='Queued'", limit, 0, eligible: true).Runs;
 
     /// <summary>Partitions serialized candidates only; the host must validate every present marker.</summary>
     public WorkflowRunPage ListReadyPage(bool sourceBoundBackgroundCandidate, int limit = 100, long afterRow = 0) =>
         ReadPage(sourceBoundBackgroundCandidate
             ? "status='Queued' AND json_type(submission,'$.settingsSnapshot.sourceBoundBackground') IS NOT NULL"
-            : "status='Queued' AND json_type(submission,'$.settingsSnapshot.sourceBoundBackground') IS NULL", limit, afterRow);
+            : "status='Queued' AND json_type(submission,'$.settingsSnapshot.sourceBoundBackground') IS NULL", limit, afterRow, eligible: true);
     public IReadOnlyList<WorkflowRun> ListActive(int limit = 200) => ListActivePage(limit).Runs;
     public WorkflowRunPage ListActivePage(int limit = 100, long afterRow = 0) =>
         ReadPage("status NOT IN ('Completed','Failed','Cancelled')", limit, afterRow);
@@ -332,14 +349,20 @@ public sealed partial class WorkflowStore(EventJournal journal)
     }
     public bool HasReady()
     {
+        Admission.Execute(new(WorkflowAdmissionOperation.Mutation), _ => true).RequireValue();
         using var connection = journal.Open();
-        using var command = EventJournal.Command(connection, null, "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE status='Queued');");
+        ConfigureAdmissionQueries(connection, Admission);
+        using var read = Admission.IsLegacy ? null : connection.BeginTransaction(deferred: true);
+        if (read is not null) RequireAdmissionEpochFormat(connection, read, Admission.Snapshot!.Binding, new(), default);
+        using var command = EventJournal.Command(connection, read,
+            "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE status='Queued' AND (" + EpochEligibility(Admission, "workflow_runs") + "));");
         return (long)command.ExecuteScalar()! != 0;
     }
 
-    public WorkflowRun? TryClaim(string id) => journal.Transact((connection, transaction) =>
+    public WorkflowRun? TryClaim(string id) => AdmissionTransact((connection, transaction) =>
     {
         var run = Required(connection, transaction, id);
+        GuardMutation(connection, transaction, run);
         if (run.Status != WorkflowStatus.Queued || run.CancelRequested) return null;
         return Save(connection, transaction, run with { Status = WorkflowStatus.Running, WaitingReason = null }, "claimed");
     });
@@ -348,13 +371,33 @@ public sealed partial class WorkflowStore(EventJournal journal)
         ApplyStepWithOutput(id, expectedRevision, step, command, null).Run;
 
     internal WorkflowStepCommit ApplyStepWithOutput(string id, long expectedRevision, WorkflowStep step,
-        WorkflowCommandDescriptor? command, ResponseOutputOutcome? response, WorkflowAuditCommit? audit = null)
+        WorkflowCommandDescriptor? command, ResponseOutputOutcome? response, WorkflowAuditCommit? audit = null) =>
+        ApplyStepWithOutput(id, expectedRevision, step, command, response, audit, prepared: null);
+
+    internal WorkflowStepCommit ApplyStepWithOutput(string id, long expectedRevision, WorkflowStep step,
+        WorkflowCommandDescriptor? command, ResponseOutputOutcome? response, WorkflowAuditCommit? audit,
+        WorkflowPreparedCommandCommit? prepared)
     {
         ArgumentNullException.ThrowIfNull(step);
         BoundedJson(step.State, nameof(step.State));
-        return journal.Transact((connection, transaction) =>
+        if (prepared is not null)
         {
+            if (step.Next is not InvokeWorkflowCommand || command is null)
+                throw new ArgumentException("A serial preparation requires its actual registered command.", nameof(step));
+            var original = prepared.Request;
+            BoundedJson(original.Arguments, nameof(original.Arguments));
+            prepared = prepared with { Request = original with
+                { Arguments = original.Arguments.Clone(), HostProvenance = FreezeHostProvenance(original.HostProvenance) } };
+        }
+        return AdmissionTransact((connection, transaction) =>
+        {
+            if (prepared is not null)
+            {
+                RequirePreparedCommandFormat(connection, transaction);
+                CheckOriginalPreparedIntent(connection, transaction, id, expectedRevision, prepared);
+            }
             var run = Expected(connection, transaction, id, expectedRevision);
+            GuardMutation(connection, transaction, run);
             if (run.Status != WorkflowStatus.Running || run.CancelRequested) throw Conflict("Workflow is not running.");
             if (run.Effect?.State is WorkflowEffectState.Prepared or WorkflowEffectState.Dispatched or WorkflowEffectState.Unknown)
                 throw Conflict("The existing effect must finish before another transition.");
@@ -370,8 +413,18 @@ public sealed partial class WorkflowStore(EventJournal journal)
                     Element(new { audit.Request.Purpose, audit.Request.RequestId, audit.Request.EngineEpoch,
                         audit.Request.InputSha256, audit.Request.ProposalSha256, audit.Result, held = audit.Hold }));
                 if (audit.Hold)
-                    return new WorkflowStepCommit(Save(connection, transaction, run with { Status = WorkflowStatus.Waiting,
-                        WaitingReason = "Required audit held this checkpoint: " + audit.Result.Summary }, "audit.held"), null);
+                {
+                    if (step.Next is ReplyWhileWaiting ownerReply)
+                    {
+                        // A confirmed audit hold refuses this reply only; the original child barrier survives.
+                        step = step with { Next = new ReplyWhileWaiting(ownerReply.RequestId, null,
+                            "Required audit held this owner reply before delivery.") };
+                        response = null;
+                    }
+                    else
+                        return new WorkflowStepCommit(Save(connection, transaction, run with { Status = WorkflowStatus.Waiting,
+                            WaitingReason = "Required audit held this checkpoint: " + audit.Result.Summary }, "audit.held"), null);
+                }
             }
             run = run with { State = step.State.Clone(), Steps = run.Steps + 1, Questions = null, Effect = null, Error = null };
             CommittedOutputContext? committedOutput = null;
@@ -390,15 +443,20 @@ public sealed partial class WorkflowStore(EventJournal journal)
                     Identifier(invoke.CommandId, nameof(invoke.CommandId), maximum: 256);
                     if (!Enum.IsDefined(command.ReplayPolicy)) throw new ArgumentException("Unsupported replay policy.");
                     BoundedJson(invoke.Arguments, nameof(invoke.Arguments));
-                    run = run with { Effect = new(Guid.NewGuid().ToString("N"), invoke.CommandId, invoke.CommandVersion,
-                        invoke.Arguments.Clone(), command.ReplayPolicy, WorkflowEffectState.Prepared) };
-                    Append(connection, transaction, run, CerebralEventTypes.ToolCall, FrozenSubmissionAgent(run.Submission),
-                        [], new(ModelInclusion.Required, HumanVisibility.Activity), new(EventSourceKind.Service, "cerebral.engine"),
-                        Element(new
-                        {
-                            callId = run.Effect.Id, toolName = invoke.CommandId, arguments = invoke.Arguments,
-                            commandVersion = invoke.CommandVersion
-                        }));
+                    if (prepared is not null)
+                        run = PrepareRegisteredCommand(connection, transaction, run, invoke, command, prepared);
+                    else
+                    {
+                        run = run with { Effect = new(Guid.NewGuid().ToString("N"), invoke.CommandId, invoke.CommandVersion,
+                            invoke.Arguments.Clone(), command.ReplayPolicy, WorkflowEffectState.Prepared) };
+                        Append(connection, transaction, run, CerebralEventTypes.ToolCall, FrozenSubmissionAgent(run.Submission),
+                            [], new(ModelInclusion.Required, HumanVisibility.Activity), new(EventSourceKind.Service, "cerebral.engine"),
+                            Element(new
+                            {
+                                callId = run.Effect.Id, toolName = invoke.CommandId, arguments = invoke.Arguments,
+                                commandVersion = invoke.CommandVersion
+                            }));
+                    }
                     break;
                 case CompleteWorkflow complete:
                     BoundedJson(complete.Result, nameof(complete.Result));
@@ -443,20 +501,95 @@ public sealed partial class WorkflowStore(EventJournal journal)
                     run = run with { Status = WorkflowStatus.Waiting, WaitingForRunIds = Freeze(wait.RunIds),
                         WaitingReason = "Waiting for child agents." };
                     break;
+                case ReplyWhileWaiting reply:
+                    (run, committedOutput) = ApplyOwnerReply(connection, transaction, run, reply, response);
+                    break;
                 default: throw new ArgumentException("Unsupported workflow action.", nameof(step));
             }
-            return new WorkflowStepCommit(Save(connection, transaction, run, "advanced"), committedOutput);
+            if (run.ContinuationWaiters is { Count: > 0 } && ParentContinuationSafe(run))
+                run = run with { Status = WorkflowStatus.Queued,
+                    ContinuationReviewRequested = true };
+            var committedRun = Save(connection, transaction, run, "advanced");
+            if (prepared is not null) InsertPreparedIntentIndex(connection, transaction, committedRun);
+            return new WorkflowStepCommit(committedRun, committedOutput);
         });
     }
 
     public WorkflowRun DispatchEffect(string id, long expectedRevision, int? executionMilliseconds = null,
-        string? failureBudgetKey = null) => journal.Transact((connection, transaction) =>
+        string? failureBudgetKey = null) =>
+        DispatchEffect(id, expectedRevision, executionMilliseconds, failureBudgetKey, hostAdmission: null);
+
+    public WorkflowRun DispatchEffect(string id, long expectedRevision, int? executionMilliseconds,
+        string? failureBudgetKey, Func<WorkflowRun, bool>? hostAdmission) =>
+        DispatchEffectCore(id, expectedRevision, executionMilliseconds, failureBudgetKey,
+            hostAdmission, originalBinding: null, continuationAdmission: null);
+
+    internal WorkflowRun DispatchResumableEffect(string id, long expectedRevision, int executionMilliseconds,
+        string? failureBudgetKey, WorkflowCommandOriginalBinding originalBinding,
+        Func<WorkflowRun, bool> continuationAdmission,
+        Func<WorkflowRun, bool>? originalHostAdmission = null) =>
+        DispatchEffectCore(id, expectedRevision, executionMilliseconds, failureBudgetKey,
+            originalHostAdmission, originalBinding, continuationAdmission);
+
+    private WorkflowRun DispatchEffectCore(string id, long expectedRevision, int? executionMilliseconds,
+        string? failureBudgetKey, Func<WorkflowRun, bool>? hostAdmission,
+        WorkflowCommandOriginalBinding? originalBinding,
+        Func<WorkflowRun, bool>? continuationAdmission)
+    {
+        originalBinding = FreezeContinuationBinding(originalBinding);
+        if (originalBinding is not null && continuationAdmission is null)
+            throw new ArgumentException("A resumable command requires its captured original binding.");
+        return AdmissionTransact((connection, transaction) =>
     {
         var run = Expected(connection, transaction, id, expectedRevision);
+        GuardMutation(connection, transaction, run);
         if (run.Status != WorkflowStatus.Running || run.CancelRequested || run.Effect?.State != WorkflowEffectState.Prepared)
             throw Conflict("The prepared effect is no longer eligible for dispatch.");
+        if (originalBinding is not null)
+        {
+            if (run.Effect.ContinuationBinding is not null || !continuationAdmission!(run))
+                throw Conflict("The original resumable handler or its captured source changed before dispatch.");
+            RequireContinuationFormat(connection, transaction);
+        }
         var remaining = run.Submission.ActiveTimeLimitSeconds * 1000L - run.ActiveMilliseconds;
         var reservation = executionMilliseconds ?? (int)Math.Min(60_000, remaining);
+        if (run.PendingHostCommand is { } pending)
+        {
+            if (pending.EffectId != run.Effect.Id || pending.CancellationRequested ||
+                !run.WaitingForRunIds.SequenceEqual(pending.WaitingForRunIds) ||
+                hostAdmission is null || !hostAdmission(run))
+                throw Conflict("The original host command binding or child barrier changed before dispatch.");
+            if (remaining - reservation < HostContinuationMilliseconds)
+                throw Conflict("The host command cannot reserve the original continuation's time window.");
+        }
+        if (run.Submission.InitialHostOperation is { } initial && initial.EffectId == run.Effect.Id)
+        {
+            var first = HostEntries(run).FirstOrDefault(x => x.EffectId == initial.EffectId);
+            if (first is null) throw Conflict("The original initial host command identity is unavailable.");
+            if (initial.EffectId != run.Effect.Id || initial.HostRequestId != first.RequestId ||
+                first.Outcome is not null || hostAdmission is null || !hostAdmission(run) ||
+                remaining - reservation < HostContinuationMilliseconds)
+                throw Conflict("The original initial host command changed before dispatch.");
+        }
+        if (run.PendingPreparedCommand is { } prepared)
+        {
+            var entry = ValidatePendingPreparedCommand(run);
+            if (prepared.CancellationRequested || entry.CancellationRequested ||
+                prepared.EffectId != run.Effect.Id || hostAdmission is null ||
+                !hostAdmission(run) || reservation > prepared.MaximumExecutionMilliseconds ||
+                remaining - reservation < HostContinuationMilliseconds)
+                throw Conflict("The original serial command binding, cancellation, or continuation changed before dispatch.");
+        }
+        if (run.OwnerMessages.LastOrDefault() is { Outcome: null } ownerMessage)
+        {
+            if (run.WaitingForRunIds.Count != 1 || run.WaitingForRunIds[0] != ownerMessage.WaitingForRunId)
+                throw Conflict("The owner reply lost its exact child wait before effect dispatch.");
+            // A reply is optional work on the same run. Its effect cannot reserve the
+            // continuation's last generation window, even when the handler allows longer.
+            reservation = Math.Min(reservation, 60_000);
+            if (remaining - reservation < 60_000)
+                throw Conflict("The owner reply would exhaust the original work's active time window.");
+        }
         if (reservation < 1 || reservation > remaining || reservation > 3_600_000)
             throw Conflict("The workflow's active execution time budget is exhausted or invalid.");
         WorkflowPreparedInterventionRecord? consumedPermit = null;
@@ -482,13 +615,15 @@ public sealed partial class WorkflowStore(EventJournal journal)
         {
             ActiveMilliseconds = checked(run.ActiveMilliseconds + reservation),
             Effect = run.Effect with { State = WorkflowEffectState.Dispatched,
-                ReservedExecutionMilliseconds = reservation, FailureBudgetKey = failureBudgetKey },
+                ReservedExecutionMilliseconds = reservation, FailureBudgetKey = failureBudgetKey,
+                ContinuationBinding = originalBinding },
             PreparedInterventions = consumedPermit is null ? run.PreparedInterventions :
                 run.PreparedInterventions!.Select(x => x.RequestId == consumedPermit.RequestId
                     ? x with { Consumed = true } : x).ToArray()
         };
         if (Encoding.UTF8.GetByteCount(Serialize(dispatched)) > MaximumRunBytes - MaximumOutcomeExpansionBytes)
             throw new ArgumentException("Workflow context and state leave insufficient space to retain the execution receipt. No command was dispatched. Reduce the accepted context or continuation state before starting a new request.");
+        if (originalBinding is not null) CheckContinuationTurnHeadroom(dispatched);
         if (consumedPermit is not null)
             Append(connection, transaction, dispatched, "workflow.effect.permit-consumed",
                 new(EventActorKind.Service, "cerebral.engine"), [],
@@ -497,7 +632,8 @@ public sealed partial class WorkflowStore(EventJournal journal)
                 Element(new { runId = dispatched.Id, effectId = dispatched.Effect!.Id,
                     permitRequestId = consumedPermit.RequestId, budgetKey = failureBudgetKey }));
         return Save(connection, transaction, dispatched, "effect.dispatched");
-    });
+        });
+    }
 
     public WorkflowRun CompleteEffect(string id, string effectId, WorkflowCommandResult result, long? elapsedMilliseconds = null) =>
         CompleteEffectCore(id, effectId, result, elapsedMilliseconds, expectedRevision: null);
@@ -517,15 +653,31 @@ public sealed partial class WorkflowStore(EventJournal journal)
         return CompleteEffectCore(id, effectId, result, elapsedMilliseconds, expectedRevision);
     }
 
+    /// <summary>Reconciles a linked continuation target. Receipt lookup is separately charged
+    /// to its saved recovery allowance and never replaces the uncertain primary charge.</summary>
+    public WorkflowRun CompleteContinuationReconciledEffect(string id, long expectedRevision,
+        string effectId, WorkflowCommandResult result, long recoveryElapsedMilliseconds)
+    {
+        if (recoveryElapsedMilliseconds < 0)
+            throw new ArgumentOutOfRangeException(nameof(recoveryElapsedMilliseconds));
+        if (result.State is not (WorkflowEffectState.Succeeded or WorkflowEffectState.Failed or WorkflowEffectState.Cancelled))
+            throw new ArgumentException("Reconciliation requires a confirmed original outcome.", nameof(result));
+        return CompleteEffectCore(id, effectId, result, null, expectedRevision,
+            recoveryElapsedMilliseconds);
+    }
+
     private WorkflowRun CompleteEffectCore(string id, string effectId, WorkflowCommandResult result,
-        long? elapsedMilliseconds, long? expectedRevision)
+        long? elapsedMilliseconds, long? expectedRevision, long recoveryElapsedMilliseconds = 0)
     {
         Identifier(effectId, nameof(effectId));
         ValidateResult(result);
+        if (result.State == WorkflowEffectState.RejectedBeforeDispatch)
+            throw new ArgumentException("A no-dispatch rejection requires the exact Prepared admission path.", nameof(result));
         if (elapsedMilliseconds is < 0) throw new ArgumentOutOfRangeException(nameof(elapsedMilliseconds));
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
             var run = Required(connection, transaction, id);
+            GuardMutation(connection, transaction, run);
             using var receipt = EventJournal.Command(connection, transaction, "SELECT run_id,result FROM workflow_effect_results WHERE effect_id=$id;");
             receipt.Parameters.AddWithValue("$id", effectId);
             using (var reader = receipt.ExecuteReader())
@@ -553,6 +705,124 @@ public sealed partial class WorkflowStore(EventJournal journal)
                 throw Conflict("The expected inactive uncertain run/effect revision changed.");
             if (run.Effect?.Id != effectId || run.Effect.State is not (WorkflowEffectState.Dispatched or WorkflowEffectState.Unknown))
                 throw Conflict("Effect is not dispatched or awaiting reconciliation.");
+            if (recoveryElapsedMilliseconds > 0 && run.Effect.State == WorkflowEffectState.Unknown &&
+                run.ContinuationFrames?.LastOrDefault() is
+                    { Phase: WorkflowCommandFramePhase.Resuming } recoveringTurn &&
+                recoveringTurn.Invocation.Effect.Id == effectId)
+            {
+                var account = run.ContinuationAccounting ??
+                    throw Conflict("The original uncertain Resume lost its recovery account.");
+                if (recoveringTurn.RecoveryUsedMilliseconds + recoveryElapsedMilliseconds >
+                        recoveringTurn.Yield.RecoveryMaximumMilliseconds ||
+                    account.AllowanceMilliseconds < recoveryElapsedMilliseconds)
+                    throw Conflict("The original phase receipt exceeded its saved recovery allowance.");
+                var frames = run.ContinuationFrames.ToArray();
+                frames[^1] = recoveringTurn with
+                { RecoveryUsedMilliseconds = checked(recoveringTurn.RecoveryUsedMilliseconds +
+                    recoveryElapsedMilliseconds) };
+                run = run with
+                {
+                    ContinuationFrames = frames,
+                    ContinuationAccounting = account with
+                    {
+                        SpentMilliseconds = checked(account.SpentMilliseconds + recoveryElapsedMilliseconds),
+                        AllowanceMilliseconds = account.AllowanceMilliseconds - recoveryElapsedMilliseconds,
+                        ChargeSequence = checked(account.ChargeSequence + 1)
+                    }
+                };
+                if (run.PendingContinuationTarget?.Route == WorkflowContinuationRoute.SameRun)
+                    recoveryElapsedMilliseconds = 0;
+            }
+            var unknownResumedTargetAlreadyCharged = false;
+            if (result.State == WorkflowEffectState.Unknown &&
+                run.ContinuationFrames?.LastOrDefault() is { Phase: WorkflowCommandFramePhase.Resuming } unknownTurn &&
+                unknownTurn.Invocation.Effect.Id == effectId)
+            {
+                var account = run.ContinuationAccounting ??
+                    throw Conflict("The uncertain Resume lost its original inclusive account.");
+                var phaseCap = unknownTurn.InterruptedResumeCharged
+                    ? Math.Min(unknownTurn.Yield.RecoveryMaximumMilliseconds -
+                        unknownTurn.RecoveryUsedMilliseconds, account.AllowanceMilliseconds)
+                    : unknownTurn.Yield.ResumeMaximumMilliseconds;
+                if (phaseCap < 1 || account.AllowanceMilliseconds < phaseCap ||
+                    account.SpentMilliseconds + account.OutstandingMilliseconds +
+                    account.AllowanceMilliseconds > account.RootReservedMilliseconds)
+                    throw Conflict("The uncertain Resume has no original phase allowance.");
+                var frames = run.ContinuationFrames.ToArray();
+                frames[^1] = unknownTurn with
+                {
+                    UnknownResumeCharged = true,
+                    RecoveryUsedMilliseconds = unknownTurn.RecoveryUsedMilliseconds +
+                        (unknownTurn.InterruptedResumeCharged ? phaseCap : 0)
+                };
+                run = run with
+                {
+                    ContinuationFrames = frames,
+                    ContinuationAccounting = account with
+                    {
+                        SpentMilliseconds = checked(account.SpentMilliseconds + phaseCap),
+                        AllowanceMilliseconds = account.AllowanceMilliseconds - phaseCap,
+                        ChargeSequence = checked(account.ChargeSequence + 1)
+                    }
+                };
+                unknownResumedTargetAlreadyCharged = run.PendingContinuationTarget?.Route ==
+                    WorkflowContinuationRoute.SameRun;
+                elapsedMilliseconds = null;
+            }
+            if (run.PendingContinuationTarget is not null)
+            {
+                if (run.ContinuationFrames?.LastOrDefault() is { Phase: WorkflowCommandFramePhase.Resuming } nestedTurn &&
+                    nestedTurn.Invocation.Effect.Id == effectId && result.State != WorkflowEffectState.Unknown)
+                {
+                    var kept = run.ContinuationFrames.Take(run.ContinuationFrames.Count - 1).ToArray();
+                    var account = run.ContinuationAccounting ?? throw Conflict("The original root reservation is missing.");
+                    var allowance = account.AllowanceMilliseconds -
+                        (nestedTurn.InterruptedResumeCharged || nestedTurn.UnknownResumeCharged
+                            ? 0 : nestedTurn.Yield.ResumeMaximumMilliseconds) -
+                        (nestedTurn.Yield.RecoveryMaximumMilliseconds -
+                        nestedTurn.RecoveryUsedMilliseconds);
+                    var localCharge = run.Effect.State == WorkflowEffectState.Unknown ? 0 :
+                        Math.Max(1, elapsedMilliseconds ?? 1);
+                    var total = checked(account.SpentMilliseconds + localCharge);
+                    if (allowance < 0 || total + account.OutstandingMilliseconds + allowance >
+                        account.RootReservedMilliseconds ||
+                        total - nestedTurn.SpentAtStartMilliseconds > nestedTurn.InclusiveCapMilliseconds)
+                        throw Conflict("The nested original inclusive window changed or was exceeded.");
+                    var remaining = account with { SpentMilliseconds = total,
+                        AllowanceMilliseconds = allowance };
+                    run = run with { ContinuationFrames = kept.Length == 0 ? null : kept,
+                        ContinuationAccounting = kept.Length == 0 ? null : remaining };
+                    elapsedMilliseconds = run.PendingContinuationTarget.Route ==
+                        WorkflowContinuationRoute.ParentHost && kept.Length == 0
+                        ? total : total - nestedTurn.SpentAtStartMilliseconds;
+                    return CompleteContinuationTargetCore(connection, transaction, run,
+                        effectId, result, elapsedMilliseconds, recoveryElapsedMilliseconds,
+                        localAlreadyCharged: kept.Length != 0,
+                        targetRecoveryAlreadyCharged: true);
+                }
+                return CompleteContinuationTargetCore(connection, transaction, run,
+                    effectId, result, elapsedMilliseconds, recoveryElapsedMilliseconds,
+                    localAlreadyCharged: unknownResumedTargetAlreadyCharged);
+            }
+            if (run.ContinuationFrames?.LastOrDefault() is { Phase: WorkflowCommandFramePhase.Resuming } finalTurn &&
+                finalTurn.Invocation.Effect.Id == effectId && result.State != WorkflowEffectState.Unknown)
+            {
+                var account = run.ContinuationAccounting ?? throw Conflict("The original root reservation is missing.");
+                var allowance = account.AllowanceMilliseconds -
+                    (finalTurn.InterruptedResumeCharged || finalTurn.UnknownResumeCharged
+                        ? 0 : finalTurn.Yield.ResumeMaximumMilliseconds) -
+                    (finalTurn.Yield.RecoveryMaximumMilliseconds -
+                    finalTurn.RecoveryUsedMilliseconds);
+                var localCharge = run.Effect.State == WorkflowEffectState.Unknown ? 0 :
+                    Math.Max(1, elapsedMilliseconds ?? 1);
+                var total = checked(account.SpentMilliseconds + localCharge);
+                if (allowance < 0 || total + allowance > account.RootReservedMilliseconds ||
+                    run.ContinuationFrames.Count != 1 ||
+                    run.ActiveMilliseconds != account.BaseActiveMilliseconds + account.RootReservedMilliseconds)
+                    throw Conflict("The original inclusive continuation account changed or was exceeded.");
+                run = run with { ContinuationFrames = null, ContinuationAccounting = null };
+                elapsedMilliseconds = total;
+            }
             var charged = run.ActiveMilliseconds;
             if (elapsedMilliseconds is { } elapsed)
             {
@@ -571,6 +841,44 @@ public sealed partial class WorkflowStore(EventJournal journal)
                 Status = unknown ? WorkflowStatus.Waiting : cancelled ? WorkflowStatus.Cancelled : WorkflowStatus.Queued,
                 WaitingReason = unknown ? "Effect outcome is uncertain; reconcile the existing operation before continuing." : null,
                 Error = result.Error };
+            if (run.PendingHostCommand is { } pending)
+            {
+                if (pending.EffectId != effectId || !run.WaitingForRunIds.SequenceEqual(pending.WaitingForRunIds))
+                    throw Conflict("The host command lost its original effect or child barrier.");
+                if (unknown)
+                {
+                    var entries = HostEntries(run).ToArray();
+                    entries[^1] = entries[^1] with { Outcome = WorkflowEffectState.Unknown };
+                    run = run with { Status = WorkflowStatus.Waiting,
+                        HostCommands = entries,
+                        WaitingReason = "Host command outcome is uncertain; inspect the original effect before continuing." };
+                }
+                else
+                    run = RestoreHostWait(run, pending, result.State, refusal: null);
+            }
+            else if (run.Submission.InitialHostOperation is { } initial && initial.EffectId == effectId)
+            {
+                var entries = HostEntries(run).ToArray();
+                var position = Array.FindIndex(entries, x => x.EffectId == effectId);
+                if (position < 0 || entries[position].RequestId != initial.HostRequestId ||
+                    entries[position].Outcome is not (null or WorkflowEffectState.Unknown))
+                    throw Conflict("The initial host command lost its original effect or receipt.");
+                entries[position] = entries[position] with { Outcome = result.State };
+                run = run with { HostCommands = entries };
+                ValidateHostEntries(run);
+            }
+            else if (run.PendingPreparedCommand is { } prepared)
+            {
+                var entry = ValidatePendingPreparedCommand(run);
+                if (prepared.EffectId != effectId || entry.Outcome is not (null or WorkflowEffectState.Unknown))
+                    throw Conflict("The original serial command lost its effect or receipt.");
+                var entries = HostEntries(run).ToArray();
+                var position = Array.FindIndex(entries, item => item.RequestId == prepared.RequestId);
+                entries[position] = entry with { Outcome = result.State };
+                run = run with { HostCommands = entries,
+                    PendingPreparedCommand = unknown ? prepared : null };
+                ValidateHostEntries(run);
+            }
             CommitConversationCheckpoint(connection, transaction, run, effect, result);
             using var retain = EventJournal.Command(connection, transaction, """
                 INSERT INTO workflow_effect_results(effect_id,run_id,result) VALUES($id,$run,$result)
@@ -594,8 +902,9 @@ public sealed partial class WorkflowStore(EventJournal journal)
         if (request.Answers is null || request.Answers.Count > 16) throw new ArgumentException("Supply at most 16 field answers.");
         foreach (var (key, value) in request.Answers) { Identifier(key, "answer key"); Text(value, "answer", 8192, required: true); }
         var accepted = Freeze(request);
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
+            GuardMutation(connection, transaction, accepted.RunId);
             // A lost-response retry must succeed even after this question set or run has advanced.
             using var prior = EventJournal.Command(connection, transaction, "SELECT request,response FROM workflow_answers WHERE request_id=$id;");
             prior.Parameters.AddWithValue("$id", accepted.RequestId);
@@ -608,6 +917,7 @@ public sealed partial class WorkflowStore(EventJournal journal)
                 }
             }
             var run = Required(connection, transaction, accepted.RunId);
+            GuardMutation(connection, transaction, run);
             var questions = run.Questions;
             if (run.Status != WorkflowStatus.Waiting || run.CancelRequested || questions is null || questions.Id != accepted.QuestionSetId || questions.Revision != accepted.ExpectedQuestionRevision)
                 throw Conflict("Question set is stale, foreign, cancelled, or already answered.");
@@ -655,6 +965,7 @@ public sealed partial class WorkflowStore(EventJournal journal)
             LocalQuestionFieldsSha(sourceQuestions.Fields) != binding.FieldsSha256)
             throw Conflict("The parent child-question binding changed before the owner answer.");
         var child = Required(connection, transaction, binding.ChildRunId);
+        GuardMutation(connection, transaction, child);
         var targetQuestions = child.Questions;
         if (parent.CancelRequested || child.CancelRequested || child.Status != WorkflowStatus.Waiting ||
             child.Revision != binding.ChildRunRevision ||
@@ -702,11 +1013,16 @@ public sealed partial class WorkflowStore(EventJournal journal)
         return Save(connection, transaction, waiting, "children.answers.relayed");
     }
 
-    public WorkflowRun Cancel(string id) => journal.Transact((connection, transaction) => CancelTree(connection, transaction, id));
+    public WorkflowRun Cancel(string id) => AdmissionTransact((connection, transaction) =>
+    {
+        GuardCancelTree(connection, transaction, id);
+        return CancelTree(connection, transaction, id);
+    });
 
     private static WorkflowRun CancelTree(SqliteConnection connection, SqliteTransaction transaction, string id)
     {
         var run = Required(connection, transaction, id);
+        GuardMutation(connection, transaction, run);
         var childIds = new List<string>();
         using (var children = EventJournal.Command(connection, transaction,
                    "SELECT id FROM workflow_runs WHERE json_extract(submission,'$.parentRunId')=$id AND status NOT IN ('Completed','Failed','Cancelled');"))
@@ -716,18 +1032,39 @@ public sealed partial class WorkflowStore(EventJournal journal)
             while (reader.Read()) childIds.Add(reader.GetString(0));
         }
         foreach (var childId in childIds) CancelTree(connection, transaction, childId);
+        // A child's exact continuation may update this real parent's waiter or leaf in the
+        // same transaction. Use that saved parent instead of the snapshot from before recursion.
+        run = Required(connection, transaction, id);
         if (run.IsTerminal || run.CancelRequested) return run;
+        if (CancelSuspendedContinuationSourceInTransaction(connection, transaction, run) is { } suspended)
+            return suspended;
         var dispatched = run.Effect?.State == WorkflowEffectState.Dispatched;
         var unknown = run.Effect?.State == WorkflowEffectState.Unknown;
+        if (run.PendingContinuationTarget is not null &&
+            run.Effect?.State == WorkflowEffectState.Prepared)
+            return CancelPreparedContinuationTargetInTransaction(connection, transaction, run);
+        if (run.PendingHostCommand is { } pending && run.Effect is { State: WorkflowEffectState.Prepared } prepared)
+        {
+            var cancelledPrepared = RestoreHostWait(run with { CancelRequested = true,
+                Effect = prepared with { State = WorkflowEffectState.Cancelled } }, pending,
+                WorkflowEffectState.Cancelled, "Global cancellation before dispatch.");
+            return Save(connection, transaction, cancelledPrepared, "cancel.requested");
+        }
+        if (run.Submission.InitialHostOperation?.EffectId == run.Effect?.Id &&
+            run.Effect?.State == WorkflowEffectState.Prepared)
+            return CancelPreparedInitialInTransaction(connection, transaction, run);
+        if (run.PendingPreparedCommand is not null && run.Effect?.State == WorkflowEffectState.Prepared)
+            return CancelPreparedCommandInTransaction(connection, transaction, run);
         return Save(connection, transaction, run with { CancelRequested = true,
             Status = dispatched ? WorkflowStatus.Cancelling : unknown ? WorkflowStatus.Waiting : WorkflowStatus.Cancelled,
             WaitingReason = dispatched ? "Cancellation requested; waiting for the owned operation to stop." : unknown ? "Cancellation requested; the prior effect still requires reconciliation." : null,
             Effect = run.Effect?.State == WorkflowEffectState.Prepared ? run.Effect with { State = WorkflowEffectState.Cancelled } : run.Effect }, "cancel.requested");
     }
 
-    public WorkflowRun Resume(string id, long expectedRevision) => journal.Transact((connection, transaction) =>
+    public WorkflowRun Resume(string id, long expectedRevision) => AdmissionTransact((connection, transaction) =>
     {
         var run = Expected(connection, transaction, id, expectedRevision);
+        GuardMutation(connection, transaction, run);
         if (run.Status != WorkflowStatus.Waiting || run.CancelRequested) throw Conflict("Workflow is not resumable.");
         if (run.Effect?.State is WorkflowEffectState.Unknown or WorkflowEffectState.Dispatched) throw Conflict("Reconcile the existing effect before resuming.");
         if (run.WaitingForRunIds.Count != 0) throw Conflict("Child agents have not been collected by the scheduler.");
@@ -741,9 +1078,10 @@ public sealed partial class WorkflowStore(EventJournal journal)
 
     /// <summary>Release only a safe host claim. Prepared intent retains its identity; an executing
     /// or uncertain effect can never be made ready merely to replace an engine.</summary>
-    public WorkflowRun YieldForEnginePause(string id, long expectedRevision) => journal.Transact((connection, transaction) =>
+    public WorkflowRun YieldForEnginePause(string id, long expectedRevision) => AdmissionTransact((connection, transaction) =>
     {
         var run = Expected(connection, transaction, id, expectedRevision);
+        GuardMutation(connection, transaction, run);
         if (run.Status != WorkflowStatus.Running || run.CancelRequested) return run;
         if (run.Effect?.State is WorkflowEffectState.Dispatched or WorkflowEffectState.Unknown)
             throw Conflict("An executing or uncertain effect cannot yield to engine activation.");
@@ -754,15 +1092,18 @@ public sealed partial class WorkflowStore(EventJournal journal)
     public WorkflowRun Hold(string id, long expectedRevision, string reason)
     {
         Text(reason, nameof(reason), 8192, required: true);
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
             var run = Expected(connection, transaction, id, expectedRevision);
+            GuardMutation(connection, transaction, run);
             if (run.IsTerminal) return run;
             // A scheduler reaches Hold only after it no longer owns an executing handler. A
             // retained Dispatched marker is therefore an inactive, uncertain receipt and must be
             // made reconcilable; leaving it Dispatched strands the run with every recovery control
             // disabled.
-            var effect = run.Effect?.State == WorkflowEffectState.Dispatched
+            var suspendedOriginal = run.Effect?.State == WorkflowEffectState.Dispatched &&
+                run.ContinuationFrames?.LastOrDefault()?.Invocation.Effect.Id == run.Effect.Id;
+            var effect = run.Effect?.State == WorkflowEffectState.Dispatched && !suspendedOriginal
                 ? run.Effect with { State = WorkflowEffectState.Unknown }
                 : run.Effect;
             return Save(connection, transaction, run with { Status = WorkflowStatus.Waiting,
@@ -773,36 +1114,123 @@ public sealed partial class WorkflowStore(EventJournal journal)
     public WorkflowRun Fail(string id, long expectedRevision, string error)
     {
         Text(error, nameof(error), 8192, required: true);
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
             var run = Expected(connection, transaction, id, expectedRevision);
+            GuardMutation(connection, transaction, run);
             if (run.IsTerminal) return run;
+            var suspendedOriginal = run.Effect?.State == WorkflowEffectState.Dispatched &&
+                run.ContinuationFrames?.LastOrDefault()?.Invocation.Effect.Id == run.Effect.Id;
             var uncertain = run.Effect?.State is WorkflowEffectState.Dispatched or WorkflowEffectState.Unknown;
-            return Save(connection, transaction, run with { Status = uncertain ? WorkflowStatus.Waiting : WorkflowStatus.Failed,
-                Error = error, WaitingReason = uncertain ? "The effect may have executed; reconcile it before continuing." : null,
-                Effect = uncertain ? run.Effect! with { State = WorkflowEffectState.Unknown } : run.Effect }, "failed");
+            return Save(connection, transaction, run with
+            {
+                Status = suspendedOriginal || uncertain ? WorkflowStatus.Waiting : WorkflowStatus.Failed,
+                Error = error,
+                WaitingReason = suspendedOriginal
+                    ? "The original suspended command needs its exact child or source inspection."
+                    : uncertain ? "The effect may have executed; reconcile it before continuing." : null,
+                Effect = uncertain && !suspendedOriginal
+                    ? run.Effect! with { State = WorkflowEffectState.Unknown } : run.Effect
+            }, "failed");
         });
     }
 
     public int RecoverInterrupted() => RecoverInterrupted(idleCutoff: null);
 
-    public int RecoverInterrupted(DateTimeOffset? idleCutoff) => journal.Transact((connection, transaction) =>
+    public int RecoverInterrupted(DateTimeOffset? idleCutoff) => AdmissionTransact((connection, transaction) =>
     {
-        var recovered = 0;
+        var recovered = 0; long? after = null;
         while (true)
         {
             // Do not materialize every interrupted run and its source input at once on startup.
-            using var select = EventJournal.Command(connection, transaction, """
-                SELECT payload FROM workflow_runs
-                WHERE status IN ('Running','Cancelling')
-                   OR (status='Waiting' AND json_extract(payload,'$.effect.state')='Dispatched')
+            using var select = EventJournal.Command(connection, transaction, $"""
+                SELECT rowid,payload FROM workflow_runs
+                WHERE ($after IS NULL OR rowid>$after) AND ({EpochEligibility(Admission, "workflow_runs")}) AND (status IN ('Running','Cancelling')
+                   OR (status='Waiting' AND json_extract(payload,'$.effect.state')='Dispatched'
+                       AND json_extract(payload,'$.continuationFrames') IS NULL))
+                  AND CASE WHEN json_extract(payload,'$.effect.state')='Dispatched'
+                    AND json_extract(payload,'$.pendingContinuationTarget.effectId')=json_extract(payload,'$.effect.id')
+                    THEN workflow_admission_excluded(COALESCE(json_extract(payload,'$.pendingContinuationTarget.source.runId'),id))
+                    ELSE 0 END=0
                 ORDER BY rowid LIMIT 4;
                 """);
+            select.Parameters.AddWithValue("$after", (object?)after ?? DBNull.Value);
             var runs = new List<WorkflowRun>();
-            using (var reader = select.ExecuteReader()) while (reader.Read()) runs.Add(Deserialize<WorkflowRun>(reader.GetString(0)));
+            using (var reader = select.ExecuteReader()) while (reader.Read())
+            {
+                after = reader.GetInt64(0);
+                runs.Add(ValidateContinuationRun(Deserialize<WorkflowRun>(reader.GetString(1))));
+            }
             if (runs.Count == 0) break;
             foreach (var run in runs)
             {
+                var targets = new List<string> { run.Id };
+                if (run.PendingContinuationTarget is { } target && run.Effect?.Id == target.EffectId && run.Effect.State == WorkflowEffectState.Dispatched)
+                    targets.Add(target.Source.RunId);
+                if (!CanMutateAdmissionTargets(connection, transaction, targets)) continue;
+                if (run.ContinuationFrames?.LastOrDefault() is { Phase: WorkflowCommandFramePhase.Resuming } resumed &&
+                    run.Effect?.Id == resumed.Invocation.Effect.Id)
+                {
+                    // The interrupted pure Resume might have spent its full saved attempt.
+                    // Charge that conservative floor once, then retry only from its separate
+                    // recovery allowance; never re-enter Start or reset the original window.
+                    var account = run.ContinuationAccounting ??
+                        throw Conflict("The interrupted Resume lost its original inclusive account.");
+                    var attemptFloor = resumed.InterruptedResumeCharged ? 0 :
+                        resumed.Yield.ResumeMaximumMilliseconds;
+                    if (account.AllowanceMilliseconds < attemptFloor ||
+                        account.SpentMilliseconds + attemptFloor +
+                        account.OutstandingMilliseconds +
+                        account.AllowanceMilliseconds - attemptFloor > account.RootReservedMilliseconds)
+                        throw Conflict("The interrupted Resume exceeded its original reserved allowance.");
+                    var frames = run.ContinuationFrames.ToArray();
+                    frames[^1] = resumed with { Phase = WorkflowCommandFramePhase.ResumeReady,
+                        InterruptedResumeCharged = true };
+                    var retryAvailable = resumed.Yield.RecoveryMaximumMilliseconds -
+                        resumed.RecoveryUsedMilliseconds > 0;
+                    Save(connection, transaction, run with
+                    {
+                        Status = retryAvailable ? WorkflowStatus.Queued : WorkflowStatus.Waiting,
+                        ContinuationFrames = frames,
+                        ContinuationAccounting = account with
+                        { SpentMilliseconds = checked(account.SpentMilliseconds + attemptFloor),
+                            AllowanceMilliseconds = account.AllowanceMilliseconds - attemptFloor,
+                            ChargeSequence = checked(account.ChargeSequence + (attemptFloor > 0 ? 1 : 0)) },
+                        WaitingReason = retryAvailable ? null :
+                            "The interrupted Resume spent its original window; inspect the saved outcome."
+                    }, "continuation.resume.recovered");
+                    recovered++;
+                    continue;
+                }
+                if (run.PendingContinuationTarget is { } linked &&
+                    run.Effect?.Id == linked.EffectId &&
+                    run.Effect.State == WorkflowEffectState.Dispatched)
+                {
+                    RecoverInterruptedContinuationTarget(connection, transaction, run);
+                    recovered++;
+                    continue;
+                }
+                if (run.ContinuationFrames?.LastOrDefault() is { } suspended &&
+                    run.Effect?.Id == suspended.Invocation.Effect.Id &&
+                    run.Effect.State == WorkflowEffectState.Dispatched &&
+                    suspended.Phase is WorkflowCommandFramePhase.HeldForParent or
+                        WorkflowCommandFramePhase.AwaitingChild or
+                        WorkflowCommandFramePhase.ResumeReady)
+                {
+                    if (run.CancelRequested && suspended.Phase == WorkflowCommandFramePhase.HeldForParent)
+                        throw Conflict("A cancelled held source retained a parent waiter without a terminal decision.");
+                    var ready = suspended.Phase == WorkflowCommandFramePhase.ResumeReady &&
+                        !run.CancelRequested;
+                    Save(connection, transaction, run with
+                    {
+                        Status = ready ? WorkflowStatus.Queued : WorkflowStatus.Waiting,
+                        WaitingReason = ready ? null : run.CancelRequested
+                            ? "Cancellation retains the original linked child receipt."
+                            : "The cleanly yielded source awaits its original child or parent safe point."
+                    }, "continuation.suspended.recovered");
+                    recovered++;
+                    continue;
+                }
                 if (idleCutoff is { } cutoff && run.Status == WorkflowStatus.Running &&
                     CanExpireInterrupted(connection, transaction, run, cutoff))
                 {
@@ -821,32 +1249,37 @@ public sealed partial class WorkflowStore(EventJournal journal)
     });
 
     public IReadOnlyList<WorkflowRun> ExpireIdleInterrupted(DateTimeOffset cutoff) =>
-        journal.Transact<IReadOnlyList<WorkflowRun>>((connection, transaction) =>
+        AdmissionTransact<IReadOnlyList<WorkflowRun>>((connection, transaction) =>
         {
-            using var select = EventJournal.Command(connection, transaction, """
-                SELECT run.payload FROM workflow_runs run
-                WHERE run.status='Waiting' AND json_extract(run.payload,'$.waitingReason')=$interrupted
-                  AND julianday(json_extract(run.payload,'$.updatedAt')) > julianday('0001-01-01')
-                  AND julianday(json_extract(run.payload,'$.updatedAt')) <= julianday($cutoff)
-                  AND COALESCE(json_extract(run.payload,'$.cancelRequested'),0)=0
-                  AND json_extract(run.payload,'$.questions') IS NULL
-                  AND COALESCE(json_array_length(run.payload,'$.waitingForRunIds'),0)=0
-                  AND lower(COALESCE(json_extract(run.payload,'$.effect.state'),'')) IN
-                      ('','prepared','succeeded','failed','cancelled','rejectedbeforedispatch')
-                  AND NOT EXISTS (SELECT 1 FROM workflow_runs child
-                      WHERE json_extract(child.submission,'$.parentRunId')=run.id
-                        AND child.status NOT IN ('Completed','Failed','Cancelled'))
-                ORDER BY run.rowid LIMIT 8;
-                """);
-            select.Parameters.AddWithValue("$interrupted", InterruptedWaitReason);
-            select.Parameters.AddWithValue("$cutoff", cutoff.ToUniversalTime().ToString("O"));
-            var candidates = new List<WorkflowRun>();
-            using (var reader = select.ExecuteReader())
-                while (reader.Read()) candidates.Add(Deserialize<WorkflowRun>(reader.GetString(0)));
-            var expired = new List<WorkflowRun>();
-            foreach (var run in candidates)
-                if (CanExpireInterrupted(connection, transaction, run, cutoff))
-                    expired.Add(ExpireInterrupted(connection, transaction, run));
+            var expired = new List<WorkflowRun>(); long? after = null;
+            while (expired.Count < 8)
+            {
+                using var select = EventJournal.Command(connection, transaction, $"""
+                    SELECT run.rowid,run.payload FROM workflow_runs run
+                    WHERE ($after IS NULL OR run.rowid>$after) AND ({EpochEligibility(Admission, "run")}) AND run.status='Waiting' AND json_extract(run.payload,'$.waitingReason')=$interrupted
+                      AND julianday(json_extract(run.payload,'$.updatedAt')) > julianday('0001-01-01')
+                      AND julianday(json_extract(run.payload,'$.updatedAt')) <= julianday($cutoff)
+                      AND COALESCE(json_extract(run.payload,'$.cancelRequested'),0)=0
+                      AND json_extract(run.payload,'$.questions') IS NULL
+                      AND COALESCE(json_array_length(run.payload,'$.waitingForRunIds'),0)=0
+                      AND lower(COALESCE(json_extract(run.payload,'$.effect.state'),'')) IN
+                          ('','prepared','succeeded','failed','cancelled','rejectedbeforedispatch')
+                      AND NOT EXISTS (SELECT 1 FROM workflow_runs child
+                          WHERE json_extract(child.submission,'$.parentRunId')=run.id
+                            AND child.status NOT IN ('Completed','Failed','Cancelled'))
+                    ORDER BY run.rowid LIMIT 8;
+                    """);
+                select.Parameters.AddWithValue("$after", (object?)after ?? DBNull.Value);
+                select.Parameters.AddWithValue("$interrupted", InterruptedWaitReason);
+                select.Parameters.AddWithValue("$cutoff", cutoff.ToUniversalTime().ToString("O"));
+                var candidates = new List<WorkflowRun>();
+                using (var reader = select.ExecuteReader())
+                    while (reader.Read()) { after = reader.GetInt64(0); candidates.Add(Deserialize<WorkflowRun>(reader.GetString(1))); }
+                if (candidates.Count == 0) break;
+                foreach (var run in candidates)
+                    if (expired.Count < 8 && CanMutateAdmissionTargets(connection, transaction, [run.Id]) && CanExpireInterrupted(connection, transaction, run, cutoff))
+                        expired.Add(ExpireInterrupted(connection, transaction, run));
+            }
             return expired;
         });
 
@@ -877,12 +1310,20 @@ public sealed partial class WorkflowStore(EventJournal journal)
                 ? effect with { State = WorkflowEffectState.Cancelled } : run.Effect
         }, "expired");
 
-    private WorkflowRunPage ReadPage(string predicate, int limit, long afterRow)
+    private WorkflowRunPage ReadPage(string predicate, int limit, long afterRow, bool eligible = false)
     {
         if (limit is < 1 or > 200) throw new ArgumentOutOfRangeException(nameof(limit));
         if (afterRow < 0) throw new ArgumentOutOfRangeException(nameof(afterRow));
+        if (eligible) Admission.Execute(new(WorkflowAdmissionOperation.Mutation), _ => true).RequireValue();
         using var connection = journal.Open();
-        using var command = EventJournal.Command(connection, null, $"SELECT rowid,payload FROM workflow_runs WHERE {predicate} AND rowid>$after ORDER BY rowid LIMIT $limit;");
+        using var read = eligible && !Admission.IsLegacy ? connection.BeginTransaction(deferred: true) : null;
+        if (eligible)
+        {
+            ConfigureAdmissionQueries(connection, Admission);
+            if (read is not null) RequireAdmissionEpochFormat(connection, read, Admission.Snapshot!.Binding, new(), default);
+            predicate = "(" + predicate + ") AND (" + EpochEligibility(Admission, "workflow_runs") + ")";
+        }
+        using var command = EventJournal.Command(connection, read, $"SELECT rowid,payload FROM workflow_runs WHERE {predicate} AND rowid>$after ORDER BY rowid LIMIT $limit;");
         command.Parameters.AddWithValue("$limit", limit + 1);
         command.Parameters.AddWithValue("$after", afterRow);
         using var reader = command.ExecuteReader();
@@ -903,6 +1344,7 @@ public sealed partial class WorkflowStore(EventJournal journal)
     private static WorkflowRun Expected(SqliteConnection connection, SqliteTransaction transaction, string id, long revision)
     {
         var run = Required(connection, transaction, id);
+        GuardMutation(connection, transaction, run);
         if (run.Revision != revision) throw Conflict($"Workflow changed: expected revision {revision}, actual {run.Revision}.");
         return run;
     }
@@ -911,15 +1353,18 @@ public sealed partial class WorkflowStore(EventJournal journal)
         Identifier(id, nameof(id));
         using var command = EventJournal.Command(connection, transaction, "SELECT payload FROM workflow_runs WHERE id=$id;");
         command.Parameters.AddWithValue("$id", id);
-        return command.ExecuteScalar() is string payload ? Deserialize<WorkflowRun>(payload) : null;
+        return command.ExecuteScalar() is string payload
+            ? ValidateContinuationRun(Deserialize<WorkflowRun>(payload)) : null;
     }
     private static WorkflowRun Save(SqliteConnection connection, SqliteTransaction transaction, WorkflowRun run, string reason)
     {
+        GuardMutation(connection, transaction, run);
         run = run with { Revision = checked(run.Revision + 1), UpdatedAt = DateTimeOffset.UtcNow };
         Write(connection, transaction, run); Transition(connection, transaction, run, reason); return Freeze(run);
     }
     private static void Write(SqliteConnection connection, SqliteTransaction transaction, WorkflowRun run, bool insert = false)
     {
+        GuardMutation(connection, transaction, run);
         var payload = Serialize(run);
         if (Encoding.UTF8.GetByteCount(payload) > MaximumRunBytes) throw new ArgumentException("Workflow state exceeds the 1 MiB run bound.");
         using var command = EventJournal.Command(connection, transaction, insert ? """
@@ -931,9 +1376,13 @@ public sealed partial class WorkflowStore(EventJournal journal)
         if (insert)
         {
             command.Parameters.AddWithValue("$conversation", run.Submission.ConversationId); command.Parameters.AddWithValue("$profile", run.Submission.ProfileId);
-            command.Parameters.AddWithValue("$submission", Serialize(run.Submission));
+            var submissionText = Mutation(transaction).Owner.IsLegacy ? Serialize(run.Submission) :
+                FreshAdmission(transaction, run.Submission).SubmissionText ?? throw EpochDenied(Mutation(transaction).Owner.Snapshot!.Binding);
+            command.Parameters.AddWithValue("$submission", submissionText);
         }
         if (command.ExecuteNonQuery() != 1) throw Conflict("Workflow no longer exists.");
+        if (insert) WriteFreshAdmissionStamp(connection, transaction, run,
+            (string)command.Parameters["$submission"].Value!);
     }
     private static void Transition(SqliteConnection connection, SqliteTransaction transaction, WorkflowRun run, string reason) =>
         Append(connection, transaction, run, CerebralEventTypes.WorkflowTransition, new(EventActorKind.Service, "cerebral.engine"), [],
@@ -944,6 +1393,7 @@ public sealed partial class WorkflowStore(EventJournal journal)
         IReadOnlyList<ContentPart> content, EventProjectionPolicy projection, EventProvenance provenance, JsonElement? data = null,
         string? parentEventId = null)
     {
+        GuardMutation(connection, transaction, run);
         var item = new CerebralEvent(Guid.NewGuid().ToString("N"), run.Submission.ConversationId, run.Id, 0, type, actor,
             content, projection, provenance with { JobId = run.Id }, DateTimeOffset.UtcNow, data,
             ParentEventId: parentEventId, CorrelationId: run.Effect?.Id ?? run.Id);
@@ -970,15 +1420,26 @@ public sealed partial class WorkflowStore(EventJournal journal)
             snapshot.InvokedHooks.IsDefault)
             throw new ArgumentException("Response route snapshot is incomplete.", nameof(response));
     }
-    private static void ValidateSubmission(WorkflowSubmission submission)
+    internal static void ValidateInitialHostSubmission(WorkflowSubmission submission) =>
+        ValidateSubmission(submission, initialHostOperation: true);
+
+    private static void ValidateSubmission(WorkflowSubmission submission, bool initialHostOperation = false)
     {
         ArgumentNullException.ThrowIfNull(submission);
+        if (submission.InitialHostOperation is not null)
+            throw new ArgumentException("An initial host-operation marker is created only by its registered Engine admission.");
+        if (initialHostOperation && (submission.Caller is null || submission.AcceptedContent.Count != 0 ||
+            submission.ConversationCompactionRequestId is not null))
+            throw new ArgumentException("Initial host operations require an explicit caller, empty accepted content and no compaction request.");
         Identifier(submission.RequestId, nameof(submission.RequestId)); Identifier(submission.ConversationId, nameof(submission.ConversationId));
         Identifier(submission.ProfileId, nameof(submission.ProfileId)); Identifier(submission.DefinitionId, nameof(submission.DefinitionId), maximum: 256);
         Identifier(submission.DefinitionVersion, nameof(submission.DefinitionVersion));
         WorkflowAcceptedContent.Validate(submission.AcceptedContent);
         ArgumentNullException.ThrowIfNull(submission.UserText);
-        Text(submission.UserText, nameof(submission.UserText), 128 * 1024, required: submission.AcceptedContent.Count == 0);
+        Text(submission.UserText, nameof(submission.UserText), 128 * 1024,
+            required: !initialHostOperation && submission.AcceptedContent.Count == 0);
+        if (initialHostOperation && submission.UserText.Length != 0)
+            throw new ArgumentException("The initial host operation cannot supply a user utterance.");
         Text(submission.AssignmentText, nameof(submission.AssignmentText), 128 * 1024);
         BoundedJson(submission.Input, nameof(submission.Input)); BoundedJson(submission.SettingsSnapshot, nameof(submission.SettingsSnapshot));
         submission.LocalGeneration?.Validate();
@@ -1042,8 +1503,12 @@ public sealed partial class WorkflowStore(EventJournal journal)
     internal static void ValidateResult(WorkflowCommandResult result)
     {
         ArgumentNullException.ThrowIfNull(result);
-        if (result.State is not (WorkflowEffectState.Succeeded or WorkflowEffectState.Failed or WorkflowEffectState.Cancelled or WorkflowEffectState.Unknown))
+        if (result.State is not (WorkflowEffectState.Succeeded or WorkflowEffectState.Failed or
+            WorkflowEffectState.Cancelled or WorkflowEffectState.Unknown or WorkflowEffectState.RejectedBeforeDispatch))
             throw new ArgumentException("Command result must report a finished or explicitly uncertain outcome.");
+        if (result.State == WorkflowEffectState.RejectedBeforeDispatch &&
+            (result.Data is not null || result.ProviderReceiptId is not null || result.ConversationCheckpoint is not null))
+            throw new ArgumentException("A no-dispatch rejection cannot contain provider output or a receipt.");
         if (result.Data is { } data) BoundedJson(data, nameof(result.Data));
         if (result.ConversationCheckpoint is { } checkpoint)
         {

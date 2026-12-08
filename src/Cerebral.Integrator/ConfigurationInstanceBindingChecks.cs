@@ -28,15 +28,20 @@ internal static class ConfigurationInstanceBindingChecks
                 Guid.NewGuid().ToString("N"));
             var ownerIdA = new string('a', 64);
             var ownerIdB = new string('b', 64);
-            ExistingWorkerDesktopOptions Options(string ui, bool changedWorker = false) =>
+            var executable = Path.Combine(root, "Cerebral.Worker.exe");
+            ExistingWorkerDesktopOptions Options(string ui, bool changedWorker = false, bool changedGeneration = false) =>
                 ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", endpoint.PipeName,
-                    changedWorker ? Guid.NewGuid().ToString("N") : endpoint.InstanceId, worker, ui, "fixture-installation"])!;
+                    changedWorker ? Guid.NewGuid().ToString("N") : endpoint.InstanceId, worker, ui, "fixture-installation",
+                    "--worker-pid", changedGeneration ? "4243" : "4242", "--worker-start-utc-ticks",
+                    DateTime.UnixEpoch.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "--worker-executable", executable])!;
 
-            void Verify(string label, string? ownerId, string? incomingId, bool activationExpected, bool changedWorker = false)
+            void Verify(string label, string? ownerId, string? incomingId, bool activationExpected,
+                bool changedWorker = false, bool changedGeneration = false)
             {
                 var ui = Path.Combine(root, label);
                 var ownerOptions = Options(ui);
-                var incomingOptions = Options(ui, changedWorker);
+                var incomingOptions = Options(ui, changedWorker, changedGeneration);
                 var ownerBinding = ConfigurationInstanceBinding.Create(ownerOptions, ownerId);
                 var incoming = ConfigurationInstanceBinding.Create(incomingOptions, incomingId);
                 Check(ownerBinding.ApplicationId == incoming.ApplicationId &&
@@ -50,7 +55,28 @@ internal static class ConfigurationInstanceBindingChecks
 
             var legacy = Options(Path.Combine(root, "legacy-identity"));
             Check(ConfigurationInstanceBinding.Create(legacy, null).Identity.Matches(legacy.ApplicationIdentity),
-                "legacy requested identity remains unchanged");
+                "self-owned requested identity retains the complete Worker generation");
+            var complete = legacy.ToArguments();
+            Check(complete.Length == 12 &&
+                  ExistingWorkerDesktopOptions.FromArguments(complete) == legacy &&
+                  legacy.WithDesktopState(Path.Combine(root, "other-ui")).SameWorker(legacy),
+                "the closed producer, parser and desktop-state clone retain one Worker generation");
+            string[] Changed(int index, string value)
+            {
+                var copy = (string[])complete.Clone(); copy[index] = value; return copy;
+            }
+            foreach (var invalid in new[]
+            {
+                complete[..6],
+                Changed(6, "--worker-id"), Changed(7, "0"), Changed(7, "04242"),
+                Changed(9, "0"), Changed(9, "1.5"), Changed(11, "relative.exe")
+            })
+            {
+                var refused = false;
+                try { _ = ExistingWorkerDesktopOptions.FromArguments(invalid); }
+                catch (ArgumentException) { refused = true; }
+                Check(refused, "old, malformed or incomplete generation arguments refuse before singleton ownership");
+            }
             Check(legacy.GetApplicationId("Integrator") != legacy.GetApplicationId("Orchestrator"),
                 "Main and Configuration retain separate component keys");
             Verify("legacy-to-legacy", null, null, true);
@@ -59,6 +85,8 @@ internal static class ConfigurationInstanceBindingChecks
             Verify("legacy-to-managed", null, ownerIdA, false);
             Verify("managed-to-legacy", ownerIdA, null, false);
             Verify("managed-wrong-worker", ownerIdA, ownerIdA, false, changedWorker: true);
+            Verify("managed-replaced-generation", ownerIdA, ownerIdA, false, changedGeneration: true);
+            Verify("self-owned-replaced-generation", null, null, false, changedGeneration: true);
             foreach (var invalid in new[] { "", " ", "bad\nidentity", new string('x', 257) })
             {
                 var refused = false;

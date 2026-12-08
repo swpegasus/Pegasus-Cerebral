@@ -44,6 +44,7 @@ public sealed partial class IntegratorWindow
         System.Windows.Automation.AutomationProperties.SetAutomationId(modelSelectionHelp, "ModelLibrarySelectionHelp");
         header.Children.Add(modelSelectionHelp);
         header.Children.Add(Ui.Button("Refresh setup inventory", () => Run(() => OfferSetupIfNeeded(true))));
+        header.Children.Add(CreateInstallerModelSetupPanel());
         header.Children.Add(CreateModelCapacityContent());
         DockPanel.SetDock(header, Dock.Top); panel.Children.Add(header); panel.Children.Add(models);
         System.Windows.Automation.AutomationProperties.SetAutomationId(modelWorkerPicker, "ModelLibraryWorker");

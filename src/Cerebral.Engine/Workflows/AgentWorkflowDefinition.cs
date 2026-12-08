@@ -60,6 +60,7 @@ public sealed class AgentWorkflowDefinition : IWorkflowDefinition, IWorkflowPrep
             },
             CompleteWorkflow complete => complete with { Result = complete.Result.Clone() },
             WaitForWorkflowRuns children => children with { RunIds = Array.AsReadOnly(children.RunIds.ToArray()) },
+            ReplyWhileWaiting reply => reply with { },
             _ => throw new InvalidOperationException("The harness returned an unsupported workflow action.")
         });
     }

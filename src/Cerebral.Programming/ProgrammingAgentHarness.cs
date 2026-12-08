@@ -31,7 +31,7 @@ public sealed partial class ProgrammingAgentHarness : IAgentHarness
     private const string PluginContract = "plugin.contract";
     private static readonly HashSet<string> SupportedTools = new([.. DefaultTools, RangeEdit, ProgrammingSourceStructure.Name, PluginContract, VerifyPlugin, PresentPlugin], StringComparer.Ordinal);
     private static readonly StringComparison PathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-    private static readonly JsonSerializerOptions Json = new(CerebralJson.Options) { WriteIndented = false };
+    private static readonly JsonSerializerOptions Json = ProgrammingJson.Create(options => options.WriteIndented = false);
 
     public AgentHarnessDescriptor Descriptor { get; } = new(Id, Version,
         "Develop one explicit .NET project through real file and command effects, repair reported failures and require current build/test/run receipts before completion.",
@@ -50,10 +50,14 @@ public sealed partial class ProgrammingAgentHarness : IAgentHarness
 
     public WorkflowStep Advance(AgentHarnessSnapshot snapshot)
     {
+        if (taskBoundEdition && (snapshot.Submission.DefinitionId != ProgrammingTaskWorkflowAdapter.Id ||
+            snapshot.Submission.DefinitionVersion != ProgrammingTaskWorkflowAdapter.Version ||
+            snapshot.Submission.AgentTaskBinding is null))
+            return Finish(new(), false, "The task-bound catalog edition requires its exact admitted workflow and host binding.");
         Input input;
         if (stagedEdition)
         {
-            try { input = ReadStageInput(snapshot.Submission.Input, snapshot.Submission.SettingsSnapshot); }
+            try { input = ReadStageInput(snapshot.Submission.Input, snapshot.Submission.SettingsSnapshot, taskBoundEdition); }
             catch (Exception error) when (ProgrammingEvidence.Invalid(error))
             { return Finish(new(), false, "The staged input is invalid: " + error.Message); }
         }
@@ -96,7 +100,7 @@ public sealed partial class ProgrammingAgentHarness : IAgentHarness
             return Finish(state, false, "Programming work was cancelled; no further action was requested.");
         if (stagedEdition)
         {
-            try { ValidateStageState(input, state, snapshot); }
+            try { ValidateStageState(input, state, snapshot, taskBoundEdition); }
             catch (Exception error) when (ProgrammingEvidence.Invalid(error))
             { return Finish(state, false, "The staged continuation is invalid: " + error.Message); }
         }

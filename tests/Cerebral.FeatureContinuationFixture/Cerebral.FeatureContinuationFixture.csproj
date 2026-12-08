@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- New phase SDK references are isolated here, never in the evolved Worker.Tests payload. -->
+  <ItemGroup>
+    <ProjectReference Include="../../src/Cerebral.Core/Cerebral.Core.csproj" />
+    <ProjectReference Include="../../src/Cerebral.Contracts/Cerebral.Contracts.csproj" />
+  </ItemGroup>
+</Project>

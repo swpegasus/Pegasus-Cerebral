@@ -16,10 +16,10 @@ internal static partial class ProgrammingSourceStructure
     internal const string Name = "program.source.structure";
     private const int MaximumSourceBytes = 32 * 1024;
     private const int MaximumOutputBytes = 4096;
-    private static readonly JsonSerializerOptions Json = new(CerebralJson.Options)
+    private static readonly JsonSerializerOptions Json = ProgrammingJson.Create(options =>
     {
-        WriteIndented = false, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
+        options.WriteIndented = false; options.Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
+    });
 
     internal static void ValidateArguments(JsonElement args)
     {

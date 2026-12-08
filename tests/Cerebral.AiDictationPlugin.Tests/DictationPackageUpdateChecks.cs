@@ -16,8 +16,8 @@ internal static partial class Program
     private static async Task RunPackageUpdateChecksAsync(Dispatcher dispatcher)
     {
         const string id = "pegasus.ai-dictation";
-        string held = @"C:\Development\Pegasus-Cerebral\build\Configurator\S17InterfaceFollowupHeld";
-        string baseline = @"C:\Development\Pegasus-Cerebral\build\Installation\Alpha145f-S16\win-x64\Plugins\Desktop\pegasus.ai-dictation";
+        string held = @"C:\CodexProjects\Pegasus Cerebral\build\Configurator\S17InterfaceFollowupHeld";
+        string baseline = @"C:\CodexProjects\Pegasus Cerebral\build\Installation\Alpha145f-S16\win-x64\Plugins\Desktop\pegasus.ai-dictation";
         string root = Path.Combine(held, "Checks", "PackageUpdate-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         Console.WriteLine(JsonSerializer.Serialize(new { state = "INTENT", root, scope = "disposable plugin catalog; no installed update" }));

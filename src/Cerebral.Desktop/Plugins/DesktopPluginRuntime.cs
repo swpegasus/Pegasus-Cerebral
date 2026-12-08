@@ -7,11 +7,34 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Cerebral.Core;
+using Cerebral.Contracts.Plugins;
 
 namespace Cerebral.Desktop.Plugins;
 
 public sealed record DesktopHostedPanel(string PluginId, string Id, string Title, FrameworkElement View);
 public sealed record DesktopHostedAction(string PluginId, string Id, string Label, string? ToolTip, Func<CancellationToken, Task> ExecuteAsync);
+/// <summary>Host-owned displayed snapshot. No executable plugin callback or approval token is exposed.</summary>
+public sealed class DesktopHostedFeatureAction
+{
+    internal DesktopHostedFeatureAction(object template, string pluginId, string id, string label, string summary,
+        DesktopConversationBinding binding, PluginFeatureProposalV1? proposal, string? reason)
+    { Template = template; PluginId = pluginId; Id = id; Label = label; Summary = summary; Binding = binding; Proposal = proposal; Reason = reason; }
+    internal object Template { get; }
+    internal DesktopConversationBinding Binding { get; }
+    internal PluginFeatureProposalV1? Proposal { get; }
+    internal int Committed;
+    internal DesktopFeatureCaptureDisposition? CaptureDisposition;
+    internal object? RecoveryOriginal;
+    public string PluginId { get; }
+    public string Id { get; }
+    public string Label { get; }
+    public string Summary { get; }
+    public string? Reason { get; }
+    public bool Available => Proposal is not null && Reason is null;
+    public bool HasOriginalIntent => Volatile.Read(ref Committed) != 0;
+    public string Details => Proposal is null ? Reason ?? "No current chat." :
+        Summary + "\n" + Proposal.Requirement.ProviderId + " / " + Proposal.Requirement.Operation.Id + "\n" + Proposal.Arguments.GetRawText();
+}
 public sealed record DesktopHostedTextEntryAction(string PluginId, string Id, string Label, string? ToolTip,
     Func<IDesktopTextEntry, CancellationToken, Task> ExecuteAsync);
 public sealed record DesktopHostedTextEntrySubmissionPreparation(string PluginId,
@@ -66,6 +89,22 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
     private FileSystemWatcher? watcher;
     private int refreshQueued;
     private DispatcherTimer? publicationRefreshTimer;
+    private sealed record FeaturePreflight(string Directory, string Version, string Fingerprint,
+        IReadOnlyList<LocalWorkerFeatureRequirementStatus> Requirements);
+    private readonly Dictionary<string, FeaturePreflight> featurePreflights = new(StringComparer.Ordinal);
+    private readonly HashSet<string> featurePreparing = new(StringComparer.Ordinal);
+    private readonly CancellationTokenSource featurePreparationLifetime = new();
+    private TaskCompletionSource featurePreflightSettlement = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int publicationPreparationCount;
+    private TaskCompletionSource publicationPreparationSettlement = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task FeaturePreflightSettlement => Task.WhenAll(
+        featurePreparing.Count == 0 ? Task.CompletedTask : featurePreflightSettlement.Task,
+        publicationPreparationCount == 0 ? Task.CompletedTask : publicationPreparationSettlement.Task);
+    private sealed record FeatureActionTemplate(LoadedPlugin Owner, DesktopMountFeatureAction Action,
+        PluginFeatureRequirementV1 Requirement, JsonElement Arguments)
+    {
+        internal StaticFeatureOriginal? Original;
+    }
     private void OnPresentationRefresh(object? sender, EventArgs args) => RaiseChanged();
     private void RaiseChanged()
     {
@@ -99,10 +138,204 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
     /// <summary>Compatibility union of ordinary composer and workspace actions.</summary>
     public IReadOnlyList<DesktopHostedAction> ComposerActions => ActiveMounts
         .Where(item => item.Kind == DesktopMountKind.Action)
-        .Select(item => (DesktopHostedAction)item.Value).ToArray();
+        .Select(item => item.Value).OfType<DesktopHostedAction>().ToArray();
     public IReadOnlyList<DesktopHostedAction> ActionsFor(string slot) => ActiveMounts
         .Where(item => item.Descriptor.Slot == slot && item.Kind == DesktopMountKind.Action)
-        .Select(item => (DesktopHostedAction)item.Value).ToArray();
+        .Select(item => item.Value).OfType<DesktopHostedAction>().ToArray();
+    public IReadOnlyList<DesktopHostedFeatureAction> FeatureActionsFor(string slot)
+    {
+        dispatcher.VerifyAccess();
+        var chat = host.GetConversation();
+        return ActiveMounts.Where(item => item.Descriptor.Slot == slot).Select(item => item.Value)
+            .OfType<FeatureActionTemplate>().Select(template =>
+            {
+                var state = featurePreflights.GetValueOrDefault(template.Owner.Id)?.Requirements
+                    .SingleOrDefault(item => item.Key == template.Requirement.Key);
+                var reason = chat.Binding.SessionId is null ? "Open a saved chat before using this feature." :
+                    state?.Available == true ? null : FeatureMessage(state?.Code ?? "unknown");
+                var proposal = reason is null ? PluginFeatureContractV1.CreateProposal(template.Action.IntentKey,
+                    new(chat.Binding.Generation, chat.Binding.SessionId!), template.Requirement, template.Arguments) : null;
+                var original = host.HasFeatureRecovery ? template.Original : null;
+                if (original is not null)
+                {
+                    if (original.Proposal.ExpectedChat.ConversationId == chat.Binding.SessionId)
+                    { proposal = original.Proposal; reason = null; }
+                    else if (!StaticTerminal(original))
+                    { proposal = null; reason = "Return to the original chat to inspect this unresolved static action."; }
+                    else original = null;
+                }
+                return new DesktopHostedFeatureAction(template, template.Owner.Id, template.Action.Descriptor.Id,
+                    template.Action.Label, template.Action.Summary, chat.Binding, proposal, reason)
+                    { RecoveryOriginal = original, Committed = original is null ? 0 : 1, CaptureDisposition = original?.Disposition };
+            }).ToArray();
+    }
+    public async Task<DesktopPluginFeatureReceiptV1> CommitFeatureActionAsync(DesktopHostedFeatureAction action, CancellationToken token = default)
+    {
+        dispatcher.VerifyAccess();
+        if (action.Template is not FeatureActionTemplate template || !action.Available || action.Proposal is not { } proposal ||
+            action.Binding != host.GetConversation().Binding || !ActiveMounts.Any(x => ReferenceEquals(x.Value, template)))
+            throw new InvalidOperationException("The displayed feature action or chat changed; no new intent was admitted.");
+        IDisposable? reader = BeginInvocation(template.Owner);
+        void ReleaseReader() => Interlocked.Exchange(ref reader, null)?.Dispose();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, template.Owner.Lifetime.Token);
+        void Changed(object? sender, DesktopConversationChangedEventArgs args)
+        { if (args.Conversation.Binding != action.Binding) linked.Cancel(); }
+        host.ConversationChanged += Changed;
+        DesktopHostedFeatureCapture? capture = null;
+        try
+        {
+            var origin = FeatureOrigin(template.Owner, action.Binding);
+            var repeated = Interlocked.Exchange(ref action.Committed, 1) != 0;
+            if (!repeated && host.HasFeatureRecovery)
+            {
+                template.Original = new StaticFeatureOriginal(proposal);
+                action.RecoveryOriginal = template.Original;
+            }
+            // Repeated clicks on this displayed action inspect its original intent, never mint a new one.
+            var payload = repeated ? PluginFeatureContractV1.Serialize(new PluginFeatureIntentLookupV1(1,
+                proposal.IntentKey, proposal.ProposalSha256, new(action.Binding.Generation, action.Binding.SessionId!))) : PluginFeatureContractV1.Serialize(proposal);
+            if (!repeated) origin = origin with
+                { CommitmentIntentKey = proposal.IntentKey, CommitmentProposalSha256 = proposal.ProposalSha256 };
+            capture = !repeated && host.HasFeatureRecovery ? CaptureStatic(template, action, proposal) : null;
+            var result = capture is not null
+                ? await host.RouteCapturedFeatureAsync(capture, _ => ReleaseReader(), linked.Token)
+                : await host.RouteFeatureAsync(origin, repeated ? "inspect" : "propose", payload, _ => ReleaseReader(), linked.Token);
+            if (action.RecoveryOriginal is StaticFeatureOriginal retained)
+            {
+                retained.Disposition = null; action.CaptureDisposition = null;
+                result = RetainStaticReceipt(retained, result);
+            }
+            if (!host.HasFeatureRecovery && !repeated && result.Admission is null && result.Status is "busy" or "unadmitted" or "unsupported" or "unavailable")
+                Interlocked.Exchange(ref action.Committed, 0); // Positive refusal only; a later explicit click may try the same immutable intent.
+            return NativeReceipt(result);
+        }
+        catch (DesktopFeatureCaptureDeferredException deferred)
+        {
+            if (capture?.ProposeAttempted == true)
+                throw new InvalidOperationException("The original action may have been submitted. Inspect it; do not resend automatically.", deferred);
+            action.CaptureDisposition = deferred.Disposition;
+            if (action.RecoveryOriginal is StaticFeatureOriginal retained) retained.Disposition = deferred.Disposition;
+            // Keep the exact original; a DATA refusal never authorizes a fresh key.
+            throw;
+        }
+        catch (Exception error) when (capture is { ProposeAttempted: false } &&
+            error is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+        {
+            action.CaptureDisposition = DesktopFeatureCaptureDisposition.Unknown;
+            if (action.RecoveryOriginal is StaticFeatureOriginal retained) retained.Disposition = DesktopFeatureCaptureDisposition.Unknown;
+            throw new DesktopFeatureCaptureDeferredException(DesktopFeatureCaptureDisposition.Unknown);
+        }
+        finally { host.ConversationChanged -= Changed; ReleaseReader(); }
+    }
+    private static DesktopPluginFeatureReceiptV1 NativeReceipt(PluginFeatureReceiptV1 receipt)
+    {
+        var frozen = PluginFeatureContractV1.ReadReceipt(PluginFeatureContractV1.Serialize(receipt));
+        return PluginFeatureContractV1.Serialize(frozen).Deserialize<DesktopPluginFeatureReceiptV1>(new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict })!;
+    }
+    private LocalWorkerNativeFeatureOriginV1 FeatureOrigin(LoadedPlugin owner, DesktopConversationBinding binding)
+    {
+        if (binding.SessionId is null || owner.FeatureFingerprint is not { Length: 64 } fingerprint)
+            throw new InvalidOperationException("No captured native feature origin is available.");
+        return new(owner.Id, owner.Version, owner.ObservationGeneration, fingerprint,
+            owner.FeatureLoadToken, binding.SessionId, binding.Generation);
+    }
+    private static string FeatureMessage(string code) => code switch
+    {
+        "missing" => "The declared feature provider is missing. Install a compatible provider.",
+        "disabled" => "The declared feature provider is disabled. Enable it to use this action.",
+        "incompatible" => "The provider package or operation contract is incompatible.",
+        "unsupported" => "This host route does not support the declared feature runtime.",
+        "failed" => "The feature provider failed to load. Review its host diagnostics.",
+        "blocked" => "The feature provider is changing. Refresh after it settles.",
+        _ => "Feature compatibility could not be established. Refresh after connecting to the owner."
+    };
+    private static IReadOnlyList<PluginFeatureRequirementV1> FeatureRequirements(DesktopPluginManifest manifest) =>
+        manifest.FeatureRequirements is null ? Array.Empty<PluginFeatureRequirementV1>() :
+        PluginFeatureRequirementsPolicy.Read(JsonSerializer.SerializeToElement(manifest.FeatureRequirements, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+    public void RefreshFeatureRequirements()
+    {
+        dispatcher.VerifyAccess(); ObjectDisposedException.ThrowIf(disposed, this);
+        foreach (var info in catalog.List().Where(item => item.Enabled && item.Error is null))
+        {
+            var manifest = catalog.Inspect(info.ManifestPath);
+            if (manifest.RequiredHostFacets?.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal) != true) continue;
+            if (featurePreparing.Contains(info.Id)) continue;
+            featurePreflights.Remove(info.Id);
+            QueueFeaturePreflight(info, manifest);
+        }
+    }
+    private void QueueFeaturePreflight(DesktopPluginInfo info, DesktopPluginManifest manifest)
+    {
+        if (featurePreparing.Contains(info.Id) || featurePreparing.Count >= 4) return;
+        if (featurePreparing.Count == 0 && featurePreflightSettlement.Task.IsCompleted)
+            featurePreflightSettlement = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        featurePreparing.Add(info.Id);
+        var runtimeToken = featurePreparationLifetime.Token;
+        // Schedule outside the current loader/catalog observation stack; no IPC under that lease.
+        dispatcher.BeginInvoke(new Action(async () =>
+        {
+            string? fingerprint = null;
+            using var preparation = CancellationTokenSource.CreateLinkedTokenSource(runtimeToken);
+            preparation.CancelAfter(TimeSpan.FromSeconds(30));
+            try
+            {
+                if (disposed) return;
+                var requirements = FeatureRequirements(manifest);
+                fingerprint = await Task.Run(() => NativeDesktopPluginPackage.ComputeFingerprint(info.ManifestPath, preparation.Token), preparation.Token);
+                var observed = await host.InspectFeatureRequirementsAsync(requirements, preparation.Token);
+                if (disposed || !catalog.IsCurrentSelection(info.Id, info.Directory)) return;
+                featurePreflights[info.Id] = new(info.Directory, info.Version, fingerprint, FreezeFeatureObservation(requirements, observed));
+            }
+            catch (OperationCanceledException)
+            {
+                // Only a fully returned hash is retained; cancelled hashing never returns one.
+                // Unknown optional-provider observation can degrade baseline UI without a retry loop.
+                if (!disposed) featurePreflights[info.Id] = new(info.Directory, info.Version, fingerprint ?? "",
+                    FeatureRequirements(manifest).Select(item => new LocalWorkerFeatureRequirementStatus(item.Key, false, "unknown")).ToArray());
+            }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                if (!disposed) featurePreflights[info.Id] = new(info.Directory, info.Version, fingerprint ?? "",
+                    FeatureRequirements(manifest).Select(item => new LocalWorkerFeatureRequirementStatus(item.Key, false, "unknown")).ToArray());
+            }
+            finally
+            {
+                featurePreparing.Remove(info.Id);
+                try
+                {
+                    if (!disposed)
+                    {
+                        if (featurePreflights.TryGetValue(info.Id, out var observation) && loaded.ContainsKey(info.Id) &&
+                            FeatureRequirements(manifest).Any(req => !req.Optional && observation.Requirements.SingleOrDefault(x => x.Key == req.Key)?.Available != true))
+                            Disable(info.Id);
+                        LoadEnabled();
+                    }
+                }
+                catch (Exception error) when (error is not OutOfMemoryException)
+                { if (!disposed) errors[info.Id] = "Feature preflight settled, but native publication could not refresh. Use explicit Reload after resolving host diagnostics."; }
+                if (featurePreparing.Count == 0)
+                {
+                    featurePreflightSettlement.TrySetResult();
+                    if (disposed && publicationPreparationCount == 0) featurePreparationLifetime.Dispose();
+                }
+            }
+        }));
+    }
+    private async Task<DesktopPluginFeatureReceiptV1> ReadFeatureIntentAsync(LoadedPlugin owner,
+        DesktopPluginFeatureIntentLookupV1 lookup, string action, CancellationToken token)
+    {
+        if (!dispatcher.CheckAccess())
+            return await dispatcher.InvokeAsync(() => ReadFeatureIntentAsync(owner, lookup, action, token)).Task.Unwrap();
+        using var invocation = BeginInvocation(owner);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, owner.Lifetime.Token);
+        var chat = host.GetConversation();
+        if (chat.Binding.SessionId != lookup.ExpectedChat.ConversationId)
+            throw new InvalidOperationException("The current chat does not authorize this intent lookup.");
+        var canonical = PluginFeatureContractV1.ReadIntentLookup(DesktopPluginFeatureContractV1.Serialize(lookup));
+        return NativeReceipt(await host.RouteFeatureAsync(FeatureOrigin(owner, chat.Binding), action,
+            PluginFeatureContractV1.Serialize(canonical), null, linked.Token));
+    }
     /// <summary>Compatibility union, de-duplicated because v1 actions are adapted to composer and answer slots.</summary>
     public IReadOnlyList<DesktopHostedTextEntryAction> TextEntryActions => ActiveMounts
         .Where(item => item.Kind == DesktopMountKind.TextEntryAction)
@@ -116,8 +349,16 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
     // This implementation and its SDK facet ship together. Core/product version
     // alone is deliberately not evidence of submission lifecycle support.
     internal static bool SupportsRequiredHostFacet(string facet) =>
-        facet == CerebralPluginPackage.SubmissionLifecycleHostFacet &&
-        typeof(IDesktopTextEntrySubmissionPlugin).IsAssignableFrom(typeof(IDesktopTextEntrySubmissionLifecyclePlugin));
+        facet == DesktopFeatureInputContractV1.RequiredHostFacet
+            ? typeof(IDesktopFeatureInputHostV1).IsAssignableFrom(typeof(ScopedDesktopPluginHost))
+            : facet == DesktopPluginDependencyContract.HostFacet
+            ? typeof(IDesktopPluginDependencyHostV1).IsAssignableFrom(typeof(ScopedDesktopPluginHost))
+            : facet == CerebralPluginPackage.SubmissionLifecycleHostFacet &&
+              typeof(IDesktopTextEntrySubmissionPlugin).IsAssignableFrom(typeof(IDesktopTextEntrySubmissionLifecyclePlugin));
+    // Structural vocabulary only, used by the outer archive inspector. A particular scoped
+    // host must still provide the real bridge before feature-consuming code can be loaded.
+    internal static bool RecognizesRequiredHostFacet(string facet) =>
+        facet == PluginFeatureContractV1.RequiredHostFacet || SupportsRequiredHostFacet(facet);
     private sealed class SubmissionPreparation(string requestId, DesktopConversationBinding binding, LoadedPlugin[] participants)
     {
         internal readonly string RequestId = requestId;
@@ -218,13 +459,23 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
 
     public void LoadEnabled(DesktopPluginLoadReservation? reservation)
     {
-        dispatcher.VerifyAccess(); ObjectDisposedException.ThrowIf(disposed, this);
+        dispatcher.VerifyAccess();
+        if (disposed) { reservation?.Dispose(); throw new ObjectDisposedException(nameof(DesktopPluginRuntime)); }
         if (!listening) { host.PresentationRefreshRequested += OnPresentationRefresh; listening = true; }
         EnsureWatcher();
-        if (changingContributions || (activationUpdateDepth != 0 && reservation is null)) return;
+        if (changingContributions || (activationUpdateDepth != 0 && reservation is null))
+        {
+            if (reservation is not null)
+            {
+                reservation.Dispose();
+                throw new InvalidOperationException("A supplied native publication ticket cannot defer a reentrant load.");
+            }
+            return;
+        }
         using var observation = catalog.TryBeginObservation();
         if (observation is null)
         {
+            if (reservation is not null) { reservation.Dispose(); throw DesktopPluginPublicationLease.Busy(); }
             SchedulePublicationRefresh();
             return; // Keep the last coherent contributions while a publisher owns the catalog.
         }
@@ -239,6 +490,19 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
                 .Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
             var enabled = packages.Where(item => item.Enabled && item.Error is null && !blockedUpdates.Contains(item.Id))
                 .ToDictionary(item => item.Id, StringComparer.Ordinal);
+            // A supplied one-use publication ticket must be wholly ready before ANY detach.
+            // It is never disposed pending background preflight and replaced by fresh credits.
+            if (reservation is not null)
+            {
+                try
+                {
+                    var suppliedManifests = enabled.ToDictionary(item => item.Key, item => catalog.Inspect(item.Value.ManifestPath), StringComparer.Ordinal);
+                    var suppliedPlan = CreateLoadPlan(enabled, suppliedManifests);
+                    reservation.Bind(catalog.RootDirectory, suppliedPlan);
+                    ApplyTicketPreparation(reservation, suppliedPlan, suppliedManifests, apply: false);
+                }
+                catch { reservation.Dispose(); throw; }
+            }
             // Owner disablement/invalid admission revokes contributions even if no capacity remains
             // for an optional consumer's replacement. New-load quotas must never keep revoked UI live.
             foreach (var id in loaded.Keys.Where(id => !enabled.ContainsKey(id)).ToArray())
@@ -247,7 +511,11 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
 
             var plan = CreateLoadPlan(enabled, manifests);
             using var admission = ReserveAdmission(plan, reservation);
-            try { admission.Bind(catalog.RootDirectory, plan); }
+            try
+            {
+                admission.Bind(catalog.RootDirectory, plan);
+                if (reservation is not null) ApplyTicketPreparation(admission, plan, manifests, apply: true);
+            }
             catch (Exception error)
             {
                 foreach (var candidate in plan) errors[candidate.Id] = Error(error);
@@ -331,9 +599,72 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
         if (!revoked) RaiseChanged();
     }
 
+    internal bool IsPublicationRefreshScheduled => publicationRefreshTimer?.IsEnabled == true || Volatile.Read(ref refreshQueued) != 0;
+
 
     /// <summary>Reserve this process's candidate/dependent load closure before changing catalog selection.
     /// The caller passes the exact reservation into LoadEnabled after successful publication.</summary>
+    public async Task<DesktopPluginLoadReservation> ReserveForPublicationAsync(string manifestPath, bool enabled,
+        CancellationToken cancellationToken)
+    {
+        dispatcher.VerifyAccess(); ObjectDisposedException.ThrowIf(disposed, this);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (publicationPreparationCount >= 4)
+            throw new InvalidOperationException("Native publication preparation is busy. No reservation was made.");
+        if (publicationPreparationCount++ == 0)
+            publicationPreparationSettlement = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try { return await PreparePublicationReservationAsync(manifestPath, enabled, cancellationToken); }
+        finally
+        {
+            if (--publicationPreparationCount == 0)
+            {
+                publicationPreparationSettlement.TrySetResult();
+                if (disposed && featurePreparing.Count == 0) featurePreparationLifetime.Dispose();
+            }
+        }
+    }
+
+    private async Task<DesktopPluginLoadReservation> PreparePublicationReservationAsync(string manifestPath, bool enabled,
+        CancellationToken cancellationToken)
+    {
+        dispatcher.VerifyAccess(); ObjectDisposedException.ThrowIf(disposed, this);
+        using var preparation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, featurePreparationLifetime.Token);
+        preparation.CancelAfter(TimeSpan.FromSeconds(30));
+        var token = preparation.Token;
+        PublicationPreparation captured;
+        using (var observation = catalog.TryBeginObservation() ?? throw DesktopPluginPublicationLease.Busy())
+            captured = CapturePublicationPreparation(manifestPath, enabled, token);
+        var prepared = new Dictionary<string, DesktopPluginPreparedFeature>(StringComparer.Ordinal);
+        // No catalog reader, native code, or admission credits survive into this await.
+        foreach (var plan in captured.Plans)
+        {
+            var manifest = captured.Manifests[plan.Id];
+            if (!RequiresFeaturePreparation(manifest)) continue;
+            if (!host.HasFeatureBridge) throw new InvalidDataException("The native feature bridge is unavailable.");
+            var requirements = FeatureRequirements(manifest);
+            var fingerprint = await Task.Run(() => NativeDesktopPluginPackage.ComputeFingerprint(
+                Path.Combine(plan.Directory, DesktopPluginCatalog.ManifestFileName), token), token);
+            if (fingerprint != plan.Fingerprint) throw new IOException("The native preparation package changed.");
+            var states = FreezeFeatureObservation(requirements, await host.InspectFeatureRequirementsAsync(requirements, token));
+            foreach (var requirement in requirements.Where(item => !item.Optional))
+                if (states.Single(item => item.Key == requirement.Key).Available != true)
+                    throw new InvalidDataException(FeatureMessage(states.Single(item => item.Key == requirement.Key).Code));
+            prepared.Add(plan.Id, new(fingerprint, FeatureDeclaration(manifest), states));
+        }
+        dispatcher.VerifyAccess();
+        using (var observation = catalog.TryBeginObservation() ?? throw DesktopPluginPublicationLease.Busy())
+        {
+            token.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(disposed, this);
+            var current = CapturePublicationPreparation(manifestPath, enabled, token);
+            if (!SamePublicationPreparation(captured, current))
+                throw new InvalidOperationException("The native publication closure changed during preparation. No reservation or publication was made.");
+            token.ThrowIfCancellationRequested(); ObjectDisposedException.ThrowIf(disposed, this);
+            var ticket = DesktopPluginLoadLedger.Shared.Reserve(catalog.RootDirectory, captured.Plans);
+            try { ticket.AttachPreparation(prepared); return ticket; }
+            catch { ticket.Dispose(); throw; }
+        }
+    }
+
     public DesktopPluginLoadReservation ReserveForPublication(string manifestPath, bool enabled)
     {
         dispatcher.VerifyAccess(); ObjectDisposedException.ThrowIf(disposed, this);
@@ -350,7 +681,112 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
         }
         else { packages.Remove(candidate.Id); manifests.Remove(candidate.Id); }
         var plan = CreateLoadPlan(packages, manifests, enabled ? candidate.Id : null);
-        return DesktopPluginLoadLedger.Shared.Reserve(catalog.RootDirectory, plan);
+        var prepared = new Dictionary<string, DesktopPluginPreparedFeature>(StringComparer.Ordinal);
+        foreach (var item in plan.Where(item => RequiresFeaturePreparation(manifests[item.Id])))
+        {
+            if (!host.HasFeatureBridge || !featurePreflights.TryGetValue(item.Id, out var cachedPreparation) || cachedPreparation.Fingerprint != item.Fingerprint)
+                throw new InvalidOperationException("Complete asynchronous native preparation before reserving this feature package.");
+            var requirements = FeatureRequirements(manifests[item.Id]);
+            var states = FreezeFeatureObservation(requirements, cachedPreparation.Requirements);
+            foreach (var requirement in requirements.Where(req => !req.Optional))
+                if (!states.Single(state => state.Key == requirement.Key).Available)
+                    throw new InvalidDataException(FeatureMessage(states.Single(state => state.Key == requirement.Key).Code));
+            prepared.Add(item.Id, new(item.Fingerprint, FeatureDeclaration(manifests[item.Id]), states));
+        }
+        var ticket = DesktopPluginLoadLedger.Shared.Reserve(catalog.RootDirectory, plan);
+        try { if (prepared.Count != 0) ticket.AttachPreparation(prepared); return ticket; }
+        catch { ticket.Dispose(); throw; }
+    }
+
+    private static bool RequiresFeaturePreparation(DesktopPluginManifest manifest) =>
+        manifest.RequiredHostFacets?.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal) == true;
+    private static string FeatureDeclaration(DesktopPluginManifest manifest) =>
+        JsonSerializer.Serialize(FeatureRequirements(manifest), CerebralJson.Options);
+    private static IReadOnlyList<LocalWorkerFeatureRequirementStatus> FreezeFeatureObservation(
+        IReadOnlyList<PluginFeatureRequirementV1> requirements, IReadOnlyList<LocalWorkerFeatureRequirementStatus> states)
+    {
+        if (states.Count != requirements.Count || states.Select(item => item.Key).Distinct(StringComparer.Ordinal).Count() != states.Count ||
+            states.Any(item => !requirements.Any(req => req.Key == item.Key) ||
+                item.Code is not ("available" or "missing" or "disabled" or "incompatible" or "failed" or "blocked" or "unknown" or "unsupported") ||
+                item.Available != (item.Code == "available")))
+            throw new InvalidDataException("Feature preparation does not match its declaration.");
+        return Array.AsReadOnly(states.ToArray());
+    }
+    private void ApplyTicketPreparation(DesktopPluginLoadReservation ticket, IReadOnlyList<DesktopPluginLoadPlan> plans,
+        IReadOnlyDictionary<string, DesktopPluginManifest> manifests, bool apply)
+    {
+        foreach (var plan in plans.Where(item => RequiresFeaturePreparation(manifests[item.Id])))
+        {
+            if (!host.HasFeatureBridge || ticket.PreparedFeatures is null ||
+                !ticket.PreparedFeatures.TryGetValue(plan.Id, out var prepared) || prepared.Fingerprint != plan.Fingerprint ||
+                prepared.Declaration != FeatureDeclaration(manifests[plan.Id]))
+                throw new InvalidOperationException("The original ticket has no matching feature preparation. No native instance was detached.");
+            var states = FreezeFeatureObservation(FeatureRequirements(manifests[plan.Id]), prepared.Requirements);
+            foreach (var requirement in FeatureRequirements(manifests[plan.Id]).Where(item => !item.Optional))
+                if (!states.Single(item => item.Key == requirement.Key).Available)
+                    throw new InvalidDataException(FeatureMessage(states.Single(item => item.Key == requirement.Key).Code));
+        }
+        if (apply)
+            foreach (var plan in plans.Where(item => RequiresFeaturePreparation(manifests[item.Id])))
+                featurePreflights[plan.Id] = new(plan.Directory, plan.Version, plan.Fingerprint, ticket.PreparedFeatures![plan.Id].Requirements);
+    }
+
+    private sealed record PublicationPreparation(IReadOnlyList<DesktopPluginLoadPlan> Plans,
+        IReadOnlyDictionary<string, DesktopPluginManifest> Manifests, string State,
+        IReadOnlyDictionary<string, LoadedPlugin?> Instances);
+    private PublicationPreparation CapturePublicationPreparation(string manifestPath, bool enabled, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var candidate = catalog.Inspect(manifestPath);
+        var selected = catalog.List();
+        var packages = selected.Where(item => item.Enabled && item.Error is null).ToDictionary(item => item.Id, StringComparer.Ordinal);
+        var manifests = packages.ToDictionary(item => item.Key, item => catalog.Inspect(item.Value.ManifestPath), StringComparer.Ordinal);
+        if (enabled)
+        {
+            packages[candidate.Id] = new(candidate.Id, candidate.Name, candidate.Version, candidate.Description, true,
+                Path.GetDirectoryName(Path.GetFullPath(manifestPath))!, Path.GetFullPath(manifestPath), null);
+            manifests[candidate.Id] = candidate;
+        }
+        else { packages.Remove(candidate.Id); manifests.Remove(candidate.Id); }
+        var plans = CreateLoadPlan(packages, manifests, enabled ? candidate.Id : null, token);
+        var relevant = plans.Select(item => item.Id).Append(candidate.Id).ToHashSet(StringComparer.Ordinal);
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            foreach (var id in relevant.ToArray())
+                if (manifests.TryGetValue(id, out var manifest))
+                    foreach (var dependency in manifest.Dependencies ?? []) changed |= relevant.Add(dependency.Id);
+            if (relevant.Count > DesktopPluginLoadLedger.MaximumPerProcess)
+                throw new InvalidDataException("The native preparation closure is too large.");
+        }
+        var state = new List<string> { JsonSerializer.Serialize(candidate, CerebralJson.Options) };
+        foreach (var id in relevant.Order(StringComparer.Ordinal))
+        {
+            token.ThrowIfCancellationRequested();
+            var actual = selected.SingleOrDefault(item => item.Id == id);
+            state.Add(JsonSerializer.Serialize(new { id, Directory = actual?.Directory, Version = actual?.Version, Enabled = actual?.Enabled, Invalid = actual?.Error is not null }, CerebralJson.Options));
+            if (actual is { Error: null }) state.Add(catalog.ActivationSelectionState(actual.Id));
+            if (packages.TryGetValue(id, out var package))
+            {
+                state.Add(package.Directory);
+                state.Add(NativeDesktopPluginPackage.ComputeFingerprint(package.ManifestPath, token));
+                state.Add(JsonSerializer.Serialize(manifests[id], CerebralJson.Options));
+            }
+        }
+        return new(plans, manifests, JsonSerializer.Serialize(state), relevant.ToDictionary(id => id, id => loaded.GetValueOrDefault(id), StringComparer.Ordinal));
+    }
+    private static bool SamePublicationPreparation(PublicationPreparation before, PublicationPreparation after) =>
+        before.State == after.State && before.Plans.SequenceEqual(after.Plans) &&
+        before.Instances.Count == after.Instances.Count && before.Instances.All(item =>
+            after.Instances.TryGetValue(item.Key, out var instance) && ReferenceEquals(item.Value, instance));
+    private void RequirePublicationTicket(DesktopPluginLoadReservation ticket, PublicationPreparation captured)
+    {
+        if (ticket.Closed || ticket.Pending.Count != captured.Plans.Count)
+            throw new InvalidOperationException("The original native publication ticket has ended or its closure changed.");
+        foreach (var plan in captured.Plans)
+            if (!ticket.Pending.TryGetValue(plan.Id, out var reserved) || reserved != plan || ticket.CandidateFingerprint(plan.Id) != plan.Fingerprint)
+                throw new InvalidOperationException("The original native publication ticket differs from the prepared closure.");
+        ApplyTicketPreparation(ticket, captured.Plans, captured.Manifests, apply: false);
     }
 
     private DesktopPluginLoadReservation ReserveAdmission(IReadOnlyList<DesktopPluginLoadPlan> plan,
@@ -366,7 +802,7 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
 
     private IReadOnlyList<DesktopPluginLoadPlan> CreateLoadPlan(
         IReadOnlyDictionary<string, DesktopPluginInfo> enabled, IReadOnlyDictionary<string, DesktopPluginManifest> manifests,
-        string? publishedCandidate = null)
+        string? publishedCandidate = null, CancellationToken cancellationToken = default)
     {
         var replacing = enabled.Values.Where(package => package.Id == publishedCandidate ||
                 !loaded.TryGetValue(package.Id, out var current) ||
@@ -394,11 +830,12 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
             }
         } while (changed);
         return replacing.Order(StringComparer.Ordinal).Select(id =>
-            LoadPlan(id, enabled[id].Directory, enabled[id].Version, id == publishedCandidate)).ToArray();
+            LoadPlan(id, enabled[id].Directory, enabled[id].Version, id == publishedCandidate, cancellationToken)).ToArray();
     }
 
-    private static DesktopPluginLoadPlan LoadPlan(string id, string directory, string version, bool publicationPending = false) =>
-        new(id, directory, version, NativeDesktopPluginPackage.ComputeFingerprint(Path.Combine(directory, DesktopPluginCatalog.ManifestFileName)), publicationPending);
+    private static DesktopPluginLoadPlan LoadPlan(string id, string directory, string version, bool publicationPending = false,
+        CancellationToken cancellationToken = default) =>
+        new(id, directory, version, NativeDesktopPluginPackage.ComputeFingerprint(Path.Combine(directory, DesktopPluginCatalog.ManifestFileName), cancellationToken), publicationPending);
 
     /// <summary>
     /// Validates a targeted instance recreation without changing any contribution. Loaded dependents
@@ -621,6 +1058,42 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
             RaiseLoadProgress(new(info.Id, "loading"));
             RequireConstruction();
             var assemblyPath = DesktopPluginCatalog.ContainedPath(info.Directory, manifest.Assembly);
+            var declaredFacets = manifest.RequiredHostFacets ?? [];
+            if (declaredFacets.Any(facet => facet == PluginFeatureContractV1.RequiredHostFacet || facet == DesktopFeatureInputContractV1.RequiredHostFacet
+                    ? !host.HasFeatureBridge || facet == DesktopFeatureInputContractV1.RequiredHostFacet && !SupportsRequiredHostFacet(facet)
+                    : !SupportsRequiredHostFacet(facet)))
+                throw new InvalidDataException("A required native host facet is unavailable.");
+            var metadataFacets = Cerebral.Packaging.DesktopPluginHostFacetMetadata.ReadRequiredHostFacets(assemblyPath);
+            if (manifest.SchemaVersion == 4 && metadataFacets.Except(declaredFacets, StringComparer.Ordinal).Any())
+                throw new InvalidDataException("The native assembly requires an undeclared host facet.");
+            if (metadataFacets.Contains(DesktopPluginDependencyContract.HostFacet, StringComparer.Ordinal) &&
+                (manifest.SchemaVersion != 4 || !declaredFacets.Contains(DesktopPluginDependencyContract.HostFacet, StringComparer.Ordinal)))
+                throw new InvalidDataException("The native dependency facet requires schema four and an explicit requiredHostFacets declaration.");
+            if (metadataFacets.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal) &&
+                (manifest.SchemaVersion != 4 || !declaredFacets.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal)))
+                throw new InvalidDataException("The native feature facet requires schema four and an explicit requiredHostFacets declaration.");
+            var featureRequirements = FeatureRequirements(manifest);
+            PluginFeatureRequirementsPolicy.RequireManifestFacet(manifest.SchemaVersion, 4,
+                manifest.FeatureRequirements is null ? null : featureRequirements, declaredFacets);
+            if (declaredFacets.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal))
+            {
+                if (!featurePreflights.TryGetValue(info.Id, out var preflight) ||
+                    preflight.Directory != info.Directory || preflight.Version != info.Version)
+                {
+                    QueueFeaturePreflight(info, manifest);
+                    errors[info.Id] = "Feature requirement preflight is pending; plugin code has not been loaded.";
+                    startupErrors.Remove(info.Id);
+                    RaiseLoadProgress(new(info.Id, "starting", "Checking declared feature requirements before loading code."));
+                    return false;
+                }
+                if (preflight.Fingerprint.Length != 64)
+                    throw new InvalidDataException("The feature consumer package fingerprint could not be admitted.");
+                foreach (var requirement in featureRequirements.Where(item => !item.Optional))
+                {
+                    var state = preflight.Requirements.SingleOrDefault(item => item.Key == requirement.Key);
+                    if (state?.Available != true) throw new InvalidDataException(FeatureMessage(state?.Code ?? "unknown"));
+                }
+            }
             context = new PluginLoadContext(assemblyPath);
             admission.Track(info.Id, context);
             var assembly = context.LoadFromAssemblyPath(assemblyPath);
@@ -631,7 +1104,47 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
             plugin = (IDesktopPlugin)(Activator.CreateInstance(type) ?? throw new InvalidDataException("The native plugin could not be constructed."));
             owned = new LoadedPlugin(manifest.Id, info.Directory, info.Version, context, plugin, scope, manifest.Dependencies ?? [],
                 providers.ToDictionary(item => item.Dependency.Id, item => item.Instance, StringComparer.Ordinal));
+            owned.FeatureFingerprint = featurePreflights.GetValueOrDefault(manifest.Id)?.Fingerprint;
+            var featureOwner = owned;
+            scope.BindFeatureLookup((lookup, action, token) => ReadFeatureIntentAsync(featureOwner, lookup, action, token));
+            scope.BindFeatureInputs((slot, id, binding) => ReadFeatureInput(featureOwner, slot, id, binding),
+                update => ReplaceFeatureInput(featureOwner, update), () => !disposed && !featureOwner.Lifetime.IsCancellationRequested &&
+                    loaded.TryGetValue(featureOwner.Id, out var activeInputOwner) && ReferenceEquals(activeInputOwner, featureOwner));
             ObjectDisposedException.ThrowIf(disposed, this);
+            var consumerGeneration = Guid.NewGuid().ToString("N");
+            var dependencyPublished = false;
+            var dependencyScope = scope;
+            dependencyScope.BindDependencySnapshot(() =>
+            {
+                dispatcher.VerifyAccess();
+                using var dependencyObservation = catalog.TryBeginObservation() ?? throw DesktopPluginPublicationLease.Busy();
+                RequireConstruction();
+                if (loaded.TryGetValue(manifest.Id, out var selected))
+                {
+                    if (!ReferenceEquals(selected, owned)) throw new InvalidOperationException("The consumer generation changed.");
+                    RequireSelectedInstance(selected, new HashSet<LoadedPlugin>());
+                }
+                else if (dependencyPublished || dependencyScope.IsRetiredForDependencyObservation)
+                    throw new ObjectDisposedException("Plugin dependency scope");
+                Dictionary<string, DesktopPluginInfo> packages;
+                try { packages = catalog.List().ToDictionary(item => item.Id, StringComparer.Ordinal); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
+                { throw new InvalidOperationException("Dependency status could not be observed. Review package state."); }
+                var entries = (manifest.Dependencies ?? []).Select(dependency =>
+                {
+                    var provider = providers.Single(item => item.Dependency.Id == dependency.Id).Instance;
+                    packages.TryGetValue(dependency.Id, out var package);
+                    var code = package is null ? "missing" : package.Error is not null ? "unknown" : !package.Enabled ? "disabled" :
+                        !PluginDependencyPolicy.Compatible(DesktopPluginCatalog.Declaration(dependency), package.Version) ? "incompatible" :
+                        provider is not null ? "available" : retiring.ContainsKey(dependency.Id) ||
+                        ProcessRetirementBlock(dependency.Id) is not null ? "blocked" :
+                        errors.ContainsKey(dependency.Id) && startupErrors.ContainsKey(dependency.Id) ? "failed" : "unknown";
+                    return new DesktopPluginDependencyAvailability(dependency.Id, dependency.ExactVersion, dependency.MinimumVersion,
+                        dependency.MaximumVersionExclusive, dependency.Optional, provider?.Version ?? package?.Version,
+                        provider?.ObservationGeneration, code == "available", code, PluginDependencyAvailabilityContract.Message(code));
+                }).ToArray();
+                return new(1, manifest.Id, manifest.Version, consumerGeneration, Array.AsReadOnly(entries));
+            });
             plugin.Initialize(scope);
             RequireConstruction();
             var panels = host.Surface == DesktopPluginSurface.Configuration
@@ -768,6 +1281,28 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
                 var appliesHere = DesktopMountRegistry.AppliesToSurface(descriptor, host.Surface);
                 switch (contribution)
                 {
+                    case DesktopMountFeatureInputAction inputAction:
+                        var inputSlot = FreezeFeatureInput(owned, descriptor, inputAction, manifest, declaredFacets, featureRequirements);
+                        if (appliesHere) payload = inputSlot;
+                        break;
+                    case DesktopMountFeatureAction featureAction:
+                        if (manifest.SchemaVersion != 4 || !declaredFacets.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal) ||
+                            descriptor.Slot is not (DesktopMountSlots.ComposerActions or DesktopMountSlots.WorkspaceActions) ||
+                            string.IsNullOrWhiteSpace(featureAction.Label) || featureAction.Label.Length > 100 ||
+                            string.IsNullOrWhiteSpace(featureAction.Summary) || featureAction.Summary.Length > 512 || featureAction.Summary.Any(char.IsControl))
+                            throw new InvalidDataException("A static feature action needs the opt-in facet, action slot and bounded visible label/summary.");
+                        var actionRequirement = PluginFeatureRequirementsPolicy.Read(JsonSerializer.SerializeToElement(
+                            new[] { featureAction.Requirement }, new JsonSerializerOptions(JsonSerializerDefaults.Web))).Single();
+                        var declaredRequirement = featureRequirements.SingleOrDefault(item => item.Key == actionRequirement.Key);
+                        if (declaredRequirement is null || !JsonElement.DeepEquals(JsonSerializer.SerializeToElement(declaredRequirement),
+                                JsonSerializer.SerializeToElement(actionRequirement)))
+                            throw new InvalidDataException("A feature action must use its exact declared compatibility requirement.");
+                        // Validate and detach the static input without requiring any actual chat during initialization.
+                        var frozenAction = PluginFeatureContractV1.CreateProposal(featureAction.IntentKey,
+                            new("static-validation", "static-validation"), actionRequirement, featureAction.Arguments);
+                        if (appliesHere) payload = new FeatureActionTemplate(owned, featureAction with
+                            { Descriptor = descriptor, Arguments = frozenAction.Arguments.Clone() }, actionRequirement, frozenAction.Arguments.Clone());
+                        break;
                     case DesktopMountView viewMount:
                         if (string.IsNullOrWhiteSpace(viewMount.Title) || viewMount.Title.Length > 100 || viewMount.CreateView is null)
                             throw new InvalidDataException("A descriptor-first view needs a title and view factory.");
@@ -816,6 +1351,7 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
             RequireConstruction();
             if (ProcessRetirementBlock(manifest.Id) is { } blocked) throw new InvalidOperationException(blocked);
             loaded.Add(manifest.Id, owned);
+            dependencyPublished = true;
             RaiseLoadProgress(new(info.Id, "loaded"));
             return !disposed && loaded.TryGetValue(manifest.Id, out var current) && ReferenceEquals(current, owned);
         }
@@ -1218,6 +1754,8 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
         dispatcher.VerifyAccess();
         if (disposed) return;
         disposed = true;
+        featurePreparationLifetime.Cancel();
+        if (featurePreparing.Count == 0 && publicationPreparationCount == 0) featurePreparationLifetime.Dispose();
         publicationRefreshTimer?.Stop();
         publicationRefreshTimer = null;
         if (listening) host.PresentationRefreshRequested -= OnPresentationRefresh;
@@ -1241,6 +1779,7 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
     {
         dispatcher.VerifyAccess();
         if (!disposed) throw new InvalidOperationException("Desktop plugin retirement has not started.");
+        await FeaturePreflightSettlement;
         var construction = constructionSettlement?.Task;
         if (loadingDepth != 0 && construction is null)
             throw new InvalidOperationException("Desktop plugin construction has no settlement owner.");
@@ -1283,6 +1822,9 @@ public sealed partial class DesktopPluginRuntime(DesktopPluginCatalog catalog, D
         public PluginLoadContext Context { get; } = context;
         public IDesktopPlugin Plugin { get; } = plugin;
         public ScopedDesktopPluginHost Host { get; } = host;
+        public string ObservationGeneration { get; } = Guid.NewGuid().ToString("N");
+        public string FeatureLoadToken { get; } = Guid.NewGuid().ToString("N");
+        public string? FeatureFingerprint { get; set; }
         public IReadOnlyList<DesktopPluginDependency> Dependencies { get; } = dependencies.ToArray();
         public IReadOnlyDictionary<string, LoadedPlugin?> ResolvedProviders { get; } = resolvedProviders;
         public List<DesktopHostedPanel> Panels { get; } = [];

@@ -4,7 +4,8 @@ using Cerebral.Core;
 
 namespace Cerebral.Orchestrator;
 
-// Pure admission and client-protocol checks. No endpoint, Main window, Worker, or Exit effect is used.
+// Pure admission/client and launch-history checks. No endpoint, Main window,
+// Worker, marker file, or Exit effect is used.
 internal static class MainCliExitChecks
 {
     private sealed class Clock : TimeProvider
@@ -134,12 +135,52 @@ internal static class MainCliExitChecks
         try
         {
             Console.SetError(errorText);
-            Check(Program.Main(["--exit", "invalid"]) == 2 &&
+            Check(await MainExitCommand.RunAsync(["--exit", "invalid"]) == 2 &&
                 errorText.ToString().Contains("Usage:", StringComparison.Ordinal) &&
                 System.Windows.Application.Current is null,
-                "Invalid CLI arguments must fail without constructing WPF Main.");
+                "Invalid CLI arguments must fail without constructing WPF Main or reading an endpoint.");
+            errorText.GetStringBuilder().Clear();
+            Check(await MainForceExitCommand.RunAsync(["--force-exit", "invalid"]) == 2 &&
+                errorText.ToString().Contains("Usage:", StringComparison.Ordinal) &&
+                System.Windows.Application.Current is null,
+                "Invalid Force Exit arguments must fail without opening a descriptor or WPF Main.");
         }
         finally { Console.SetError(priorError); }
-        return checks;
+
+        var image = @"C:\Cerebral\Cerebral.Orchestrator.exe";
+        var root = @"C:\CerebralData\Selected";
+        var ordinary = MainLaunchArguments.HashAndValidate([image], 1, "installed-user", root);
+        Check(MainLaunchArguments.IsHash(ordinary) && ordinary !=
+              MainLaunchArguments.HashAndValidate([image, "--tray"], 1, "installed-user", root),
+            "The persisted launch digest must bind actual argument framing without raw arguments.");
+        Check(MainLaunchArguments.IsHash(MainLaunchArguments.HashAndValidate(
+                [image, "--portable-package"], 1, "installed-user", root)) &&
+              MainLaunchArguments.IsHash(MainLaunchArguments.HashAndValidate(
+                [image, "--source-local", root, "--model", @"C:\models\sample.gguf", "--tray"],
+                1, "source-local", root)),
+            "Recognized ordinary, portable and explicit Source forms must remain admissible.");
+        bool Refuses(string[] argv, string mode, string selected)
+        {
+            try { _ = MainLaunchArguments.HashAndValidate(argv, 1, mode, selected); return false; }
+            catch (Exception error) when (error is InvalidDataException or UnauthorizedAccessException or ArgumentException)
+            { return true; }
+        }
+        Check(Refuses([image, "--check-main-cli-exit"], "installed-user", root) &&
+              Refuses([image, "--exit"], "installed-user", root) &&
+              Refuses([image, "--source-local", @"C:\OtherData"], "source-local", root) &&
+              Refuses([image, "--source-local", root, "--source-local", root], "source-local", root) &&
+              Refuses([image, "--unknown"], "network-worker", root),
+            "Diagnostic, CLI, wrong-root, duplicated, and unknown launch forms must never mint a Main owner marker.");
+        var summary = new MainRecoveryHistory([], 0, null);
+        var firstNoticeTime = DateTimeOffset.UnixEpoch;
+        for (var index = 0; index < 17; index++)
+            summary = MainProcessRecoveryMarker.CompactKnownDead(summary,
+                new(Guid.NewGuid().ToString("N"), index + 1, (index + 1).ToString(),
+                    firstNoticeTime.AddSeconds(index), "source-local", ordinary));
+        Check(summary.Recent.Length == 16 && summary.OlderCount == 1 &&
+              summary.OlderLastAtUtc == firstNoticeTime && summary.Recent[0].ProcessId == 2 &&
+              summary.Recent[^1].ProcessId == 17,
+            "A seventeenth known-dead Main must compact only old process notice metadata and keep recovery loadable.");
+        return checks + MainExitControllerChecks.Verify();
     }
 }

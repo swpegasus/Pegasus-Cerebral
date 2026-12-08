@@ -7,6 +7,7 @@ using Cerebral.Contracts;
 using Cerebral.Contracts.Context;
 using Cerebral.Contracts.Models;
 using Cerebral.Contracts.Workflows;
+using Cerebral.Conversation;
 using Cerebral.Core;
 using Cerebral.Engine.Context;
 using Cerebral.Engine.Persistence;
@@ -74,7 +75,7 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
         {
             EnforceProfileScope = true,
             PathAccess = ConversationPathAuthority.Resolve(store,
-                new WorkflowStore(new EventJournal(Path.Combine(store.DirectoryPath, "engine.db"))),
+                new WorkflowStore(new EventJournal(store.EngineDatabasePath)),
                 run.Submission, snapshot, tools.FullAccessActive)
         };
         lookup.RequireFileEditAdmission(new ToolCall(args.Name, args.Arguments), execution, hint);
@@ -115,9 +116,9 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
         this.workflowSettingsRuntime = workflowSettingsRuntime;
         this.workflowSettingsLifecycle = workflowSettingsLifecycle;
         Commands = [new GenerateHandler(this), new GenerateHandlerV2(this), new GenerateHandlerV3(this),
-            new GenerateHandlerV4(this), new ToolHandler(this), new CompactHandler(this), new CompactHandlerV2(this), new ReceiptHandler(this),
+            new GenerateHandlerV4(this), new GenerateHandlerV5(this), new ToolHandler(this), new CompactHandler(this), new CompactHandlerV2(this), new ReceiptHandler(this), new ChildOutcomeHandler(this), new AgentDirectoryHandler(this),
             new HistoryHandler(this), new CatalogHandler(this), new CatalogPageHandler(this), new DelegateHandler(this),
-            new OwnedCoordinateHandler(this), new OwnedRelayHandler(this),
+            new OwnedCoordinateHandler(this), new OwnedRelayHandler(this), new TaskWorkflowHandler(this),
             new SourceBoundConditionalRenameHandler(this), new IsolatedTextHandler(this), new InternetReviewHandler(this)];
     }
 
@@ -234,6 +235,21 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
                 ProviderReceiptId: context.PreviousEffect?.ProviderReceiptId));
     }
 
+    private sealed class GenerateHandlerV5(WorkerWorkflowEffects owner) : IWorkflowCommandHandler
+    {
+        public WorkflowCommandDescriptor Descriptor { get; } = new GenerateHandlerV4(owner).Descriptor with
+        {
+            Version = 5,
+            Description = "Exact task-budget structured generation; only an owned, fully settled native JSON rejection is a known failed generation."
+        };
+        public Task<WorkflowCommandResult> ExecuteAsync(WorkflowCommandContext context, CancellationToken cancellationToken) =>
+            owner.GenerateAsync(context, cancellationToken, strictBudget: true, structuredRejectionRepair: true);
+        public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken cancellationToken) =>
+            Task.FromResult(new WorkflowCommandResult(WorkflowEffectState.Unknown, context.PreviousEffect?.Result?.Clone(),
+                Error: "The task-budget generation has no durable inference receipt lookup. It was not replayed.",
+                ProviderReceiptId: context.PreviousEffect?.ProviderReceiptId));
+    }
+
     private sealed class ToolHandler(WorkerWorkflowEffects owner) : IWorkflowCommandHandler
     {
         public WorkflowCommandDescriptor Descriptor { get; } = new(ToolCommand, 1,
@@ -269,7 +285,7 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
     }
 
     private async Task<WorkflowCommandResult> GenerateAsync(WorkflowCommandContext context, CancellationToken token,
-        bool adaptiveReasoning = false, bool strictBudget = false)
+        bool adaptiveReasoning = false, bool strictBudget = false, bool structuredRejectionRepair = false)
     {
         var previewCompletion = new GenerationPreviewCompletion();
         var cleanup = new WorkflowGenerationCleanup();
@@ -279,6 +295,7 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
         {
             token.ThrowIfCancellationRequested();
             if (adaptiveReasoning || strictBudget) RequireAdaptiveRun(context);
+            if (structuredRejectionRepair) RequireStructuredRejectionRepairRun(context);
             var args = Read<GenerateArguments>(context.Arguments);
             var adapter = AdapterFor(context.Submission);
             var responseBalance = ConversationToolExtension.ReadWorkflowResponseBalance(store, context.Submission);
@@ -315,9 +332,63 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
             // Also release readiness when a non-ordinary exception escapes. Ordinary cleanup
             // uncertainty must not replace the retained effect result or a propagating failure.
             result = cleanup.DisposeReadiness(lease, result ?? new(WorkflowEffectState.Unknown));
+            if (structuredRejectionRepair && cleanup.CanClassifyKnownOutputRejection(result, token))
+            {
+                try
+                {
+                    // Recheck the exact still-dispatched accepted effect and current owner budget
+                    // after ALL cleanup. Native evidence never grants another generation.
+                    RequireStructuredRejectionRepairRun(context);
+                    _ = BuildRequestForVersion(context.Submission, Read<GenerateArguments>(context.Arguments),
+                        AdapterFor(context.Submission), null, adaptiveReasoning: false, strictBudget: true);
+                    token.ThrowIfCancellationRequested();
+                    if (cleanup.CanClassifyKnownOutputRejection(result, token))
+                        result = result with { State = WorkflowEffectState.Failed };
+                }
+                catch (Exception error) when (IsOrdinary(error))
+                {
+                    cleanup.RecordPrimary(error);
+                    result = result with { Error = "The rejected generation no longer has its accepted owner/context binding." };
+                }
+            }
             CompleteGenerationPreview(previewCompletion, result);
         }
         return result!;
+    }
+
+    private void RequireStructuredRejectionRepairRun(WorkflowCommandContext context)
+    {
+        var (journal, accepted) = ConversationOwner(context);
+        var run = new WorkflowStore(journal).Get(context.RunId!);
+        var state = run.State;
+        var args = Read<GenerateArguments>(context.Arguments);
+        if (accepted.DefinitionId != ConversationWorkflowContract.DefinitionId ||
+            accepted.DefinitionVersion != ConversationAgentHarness.StructuredRejectionRepairVersion ||
+            !JsonElement.DeepEquals(Element(accepted), Element(context.Submission)) ||
+            run.CancelRequested || run.Effect is not { State: WorkflowEffectState.Dispatched } effect ||
+            effect.Id != context.EffectId || effect.CommandId != GenerateCommand || effect.CommandVersion != 5 ||
+            !JsonElement.DeepEquals(effect.Arguments, context.Arguments) ||
+            state.ValueKind != JsonValueKind.Object ||
+            !state.TryGetProperty("phase", out var phase) || phase.GetString() != "model" ||
+            !state.TryGetProperty("structuredRejectionRepair", out var marker) ||
+            marker.ValueKind != JsonValueKind.Object || marker.EnumerateObject().Count() != 2 ||
+            !marker.TryGetProperty("schemaVersion", out var version) || !version.TryGetInt32(out var schema) || schema != 1 ||
+            !marker.TryGetProperty("runId", out var owner) || owner.GetString() != run.Id ||
+            state.TryGetProperty("pendingOwnerReplyRequestId", out var reply) && reply.ValueKind != JsonValueKind.Null ||
+            !state.TryGetProperty("pendingTaskBudgetGeneration", out var receipt) ||
+            receipt.ValueKind != JsonValueKind.Object || receipt.EnumerateObject().Count() != 4 ||
+            !receipt.TryGetProperty("schemaVersion", out var receiptVersion) || !receiptVersion.TryGetInt32(out var receiptSchema) || receiptSchema != 1 ||
+            !receipt.TryGetProperty("runId", out var receiptOwner) || receiptOwner.GetString() != run.Id ||
+            !receipt.TryGetProperty("commandVersion", out var commandVersion) || !commandVersion.TryGetInt32(out var command) || command != 5 ||
+            !receipt.TryGetProperty("argumentsSha256", out var argumentsSha) ||
+            argumentsSha.GetString() != Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                context.Arguments, new JsonSerializerOptions(CerebralJson.Options) { WriteIndented = false }))) ||
+            args.Context is null || args.ResponseSchema is not { ValueKind: JsonValueKind.Object } ||
+            TaskBudgetOrigin(accepted) is not { } origin ||
+            origin == "owner" && accepted.Caller is not { Kind: EventActorKind.User, Id: "owner" } ||
+            WorkerExecutionSnapshot.Read(accepted.SettingsSnapshot).Profile.TaskBudgetPolicy is not { SchemaVersion: 1 })
+            throw new AdmissionException("Structured rejection repair requires the exact accepted edition, normal phase and dispatched task-budget effect.");
+        ContextValidation.ValidateWindow(args.Context);
     }
 
     private void RequireAdaptiveRun(WorkflowCommandContext context)
@@ -521,6 +592,7 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
                 WorkerExecutionSnapshot.Read(context.Submission.SettingsSnapshot).Profile.ModelWorkerId, prepared.Metadata, generation);
             // Cache observations belong only to the rolling diagnostic store. Durable workflow
             // receipts retain full token accounting, never an unbounded copy of cache telemetry.
+            var rawGeneration = generation;
             generation = generation with { PromptCache = null };
             var state = generation.Finish switch
             {
@@ -531,6 +603,8 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
             if (state == WorkflowEffectState.Succeeded && generation.Error is not null)
                 state = WorkflowEffectState.Failed;
             var result = new GenerationData(generation, prepared.Metadata, elapsed.ElapsedMilliseconds, firstToken, Context: projection);
+            cleanup.CaptureGeneration(prepared, rawGeneration, result,
+                Read<GenerateArguments>(context.Arguments).Context);
             var data = Element(result);
             if (Size(data) > WorkflowContract.MaximumStateBytes)
             {
@@ -661,7 +735,7 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
             permitted = permitted.Where(x => args.ToolNames.Contains(x.Name, StringComparer.Ordinal)).ToArray();
         }
         var goal = PluginContinuationGoal.Read(store,
-            new EventJournal(Path.Combine(store.DirectoryPath, "engine.db")), submission);
+            new EventJournal(store.EngineDatabasePath), submission);
         var guidance = SystemInstructions.ComposeBehaviorLayers(Protocol, snapshot.SharedInstructions,
             snapshot.RoleInstructions, effective.Instructions);
         if (ConversationRolePolicy.IsMain(submission)) guidance += ConversationRolePolicy.MainGuidance;
@@ -774,6 +848,31 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
     private static int UsefulResponse(ModelGenerationRequest request) => Math.Min(request.ResponseLimit,
         request.ResponseSchema is null ? 64 : 256);
 
+    internal sealed record FeatureToolAdmission(WorkerExecutionSnapshot.Snapshot Snapshot,
+        AgentProfile Profile, ToolDescriptor Descriptor);
+
+    // Feature admission and ordinary chat effects share the same frozen/current tool and
+    // source checks. Actual execution still uses ToolAsync and the standard dispatcher.
+    internal async Task<FeatureToolAdmission> RequireFeatureToolAdmissionAsync(WorkflowSubmission submission,
+        string name, CancellationToken cancellationToken, bool reconcile = false)
+    {
+        var (snapshot, effective) = Resolve(submission, applyRoleCeiling: !reconcile);
+        RequireModelToolOwnership(snapshot, name);
+        var selected = snapshot.Tools.SingleOrDefault(item => item.Name == name);
+        if (selected is null || !WorkerExecutionSnapshot.AllowsTool(effective, name) ||
+            !effective.Capabilities.Contains(selected.Capability, StringComparer.Ordinal))
+            throw new AdmissionException("The selected tool or its capability is no longer granted to this workflow.");
+        var current = (await tools.ListAsync(effective, cancellationToken).ConfigureAwait(false))
+            .SingleOrDefault(item => item.Name == name);
+        if (current is null || !WorkerExecutionSnapshot.SameTool(selected, current))
+            throw new AdmissionException("The selected tool descriptor changed or is unavailable. Submit a new request with the current tools.");
+        await RequireCurrentChatToolSourceAsync(snapshot, name, cancellationToken).ConfigureAwait(false);
+        (snapshot, effective) = Resolve(submission, applyRoleCeiling: !reconcile);
+        if (!WorkerExecutionSnapshot.AllowsTool(effective, name) || !effective.Capabilities.Contains(selected.Capability, StringComparer.Ordinal))
+            throw new AdmissionException("The tool grant was revoked during preparation.");
+        return new(snapshot, effective, selected);
+    }
+
     private async Task<WorkflowCommandResult> ToolAsync(WorkflowCommandContext context, bool reconcile, CancellationToken cancellationToken)
     {
         using var managedDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -790,19 +889,10 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
             args = Read<ToolArguments>(context.Arguments);
             if (string.IsNullOrWhiteSpace(args.Name) || args.Name.Length > 256 || args.Arguments.ValueKind != JsonValueKind.Object)
                 throw new AdmissionException("A semantic tool name and argument object are required.");
-            var (snapshot, effective) = Resolve(context.Submission, applyRoleCeiling: !reconcile);
-            RequireModelToolOwnership(snapshot, args.Name);
-            var selected = snapshot.Tools.SingleOrDefault(x => x.Name == args.Name);
-            if (selected is null || !WorkerExecutionSnapshot.AllowsTool(effective, args.Name) ||
-                !effective.Capabilities.Contains(selected.Capability, StringComparer.Ordinal))
-                throw new AdmissionException("The selected tool or its capability is no longer granted to this workflow.");
-            var listed = await tools.ListAsync(effective, cancellationToken);
-            var current = listed.SingleOrDefault(x => x.Name == args.Name);
-            if (current is null || !WorkerExecutionSnapshot.SameTool(selected, current))
-                throw new AdmissionException("The selected tool descriptor changed or is unavailable. Submit a new request with the current tools.");
-            await RequireCurrentChatToolSourceAsync(snapshot, args.Name, cancellationToken).ConfigureAwait(false);
-            // Discovery can cross a provider boundary; recheck after it completes, immediately before dispatch.
-            (snapshot, effective) = Resolve(context.Submission, applyRoleCeiling: !reconcile);
+            var admittedTool = await RequireFeatureToolAdmissionAsync(context.Submission, args.Name, cancellationToken, reconcile).ConfigureAwait(false);
+            var snapshot = admittedTool.Snapshot;
+            var effective = admittedTool.Profile;
+            var selected = admittedTool.Descriptor;
             // Source cancellation stops successor data stages even when another scheduler owns
             // this child. Receipt reconciliation remains available and never executes a stage.
             if (!reconcile && DataSourceCancelled(context.Submission))
@@ -824,7 +914,7 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
                 args.WorkingDirectory, WorkflowReferenceRouting.EffectiveCortexScope(store, configuration, snapshot, context.Submission.ProjectId), FullAccess: snapshot.FullAccess && tools.FullAccessActive, EffectId: context.EffectId)
                 { EnforceProfileScope = true, PathAccess = NarrowOwnedToolPaths(context.Submission, effective,
                     ConversationPathAuthority.Resolve(store,
-                        new WorkflowStore(new EventJournal(Path.Combine(store.DirectoryPath, "engine.db"))),
+                        new WorkflowStore(new EventJournal(store.EngineDatabasePath)),
                         context.Submission, snapshot, tools.FullAccessActive)) };
             // The accepted request remains frozen. A later Properties edit cannot rebind or
             // replay this effect; the owner must submit a fresh request after choosing a path.
@@ -1000,7 +1090,7 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
     private ScopedPathAccessScope? NarrowOwnedToolPaths(WorkflowSubmission submission, AgentProfile profile,
         ScopedPathAccessScope? scope)
     {
-        if (store.Get<OwnedConversationContext>("coordination-owner", submission.ConversationId) is null) return scope;
+        if (new MainContextBindings(store).Owner(submission.ConversationId) is null) return scope;
         return (workflowHost?.Invoke() ?? throw new AdmissionException("Owned path policy requires its authenticated host."))
             .NarrowOwnedPathScope(submission, scope, profile, tools.FullAccessActive);
     }
@@ -1021,7 +1111,7 @@ public sealed partial class WorkerWorkflowEffects : IWorkflowModule
                 submission.ConversationId, submission.ProfileId, submission.ProjectId);
         if (snapshot.RoutingFingerprint != WorkerExecutionSnapshot.RoutingFingerprint(configuration.Get()))
             throw new AdmissionException("The accepted provider or execution configuration changed. Start a new request or restore its original binding before reconciliation.");
-        var owned = store.Get<OwnedConversationContext>("coordination-owner", submission.ConversationId);
+        var owned = new MainContextBindings(store).Owner(submission.ConversationId);
         if (owned is not null)
             profile = (workflowHost?.Invoke() ?? throw new AdmissionException("Owned-context policy requires its authenticated host."))
                 .NarrowOwnedExecutionPolicy(submission, profile);

@@ -62,6 +62,7 @@ public sealed partial class OrchestratorWindow
     private FrameworkElement CreateTasksDockBody()
     {
         var body=new DockPanel();
+        var workflow=CreateTaskWorkflowHost(); DockPanel.SetDock(workflow,Dock.Top); body.Children.Add(workflow);
         taskDockSummary=Ui.Text("No loaded task records for this Main chat.",12,Ui.Muted); taskDockSummary.Margin=new(8,5,8,5);
         DockPanel.SetDock(taskDockSummary,Dock.Top); body.Children.Add(taskDockSummary);
         var note=Ui.Text("Saved task records for this chat. Request additions, changes or removal through Main, then refresh after Main confirms the update.",12,Ui.Muted);
@@ -176,6 +177,7 @@ public sealed partial class OrchestratorWindow
 
     private void RefreshTaskDockRows()
     {
+        RefreshTaskWorkflowAdmission();
         if(taskDockGrid is null||taskDockSummary is null) return;
         var main=durableConversationId;
         if(!IsConnected||!IsNativeChat||main is null||teamSourceConversationId!=main)
@@ -272,14 +274,12 @@ public sealed partial class OrchestratorWindow
     {
         var ids=rows.Select(key).ToHashSet(StringComparer.Ordinal);
         if(ids.Count!=rows.Count) throw new InvalidDataException("Dock row identity is duplicated.");
-        using(CollectionViewSource.GetDefaultView(target).DeferRefresh())
+        // Bound controls inspect the view synchronously during source notifications.
+        for(var i=target.Count-1;i>=0;i--) if(!ids.Contains(key(target[i]))) target.RemoveAt(i);
+        foreach(var row in rows)
         {
-            for(var i=target.Count-1;i>=0;i--) if(!ids.Contains(key(target[i]))) target.RemoveAt(i);
-            foreach(var row in rows)
-            {
-                var index=target.ToList().FindIndex(prior=>key(prior)==key(row));
-                if(index<0) target.Add(row); else if(!EqualityComparer<T>.Default.Equals(target[index],row)) target[index]=row;
-            }
+            var index=target.ToList().FindIndex(prior=>key(prior)==key(row));
+            if(index<0) target.Add(row); else if(!EqualityComparer<T>.Default.Equals(target[index],row)) target[index]=row;
         }
     }
 }

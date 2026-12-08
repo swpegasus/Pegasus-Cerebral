@@ -1,5 +1,6 @@
 using Microsoft.Data.Sqlite;
 using System.Diagnostics;
+using Cerebral.Core;
 
 namespace Cerebral.Worker;
 
@@ -11,7 +12,7 @@ public sealed partial class StateStore
 
     private FileStream AcquireDatabaseCreationLease()
     {
-        var path = Path.Combine(DirectoryPath, CreationLeaseFileName);
+        var path = Path.Combine(DatabaseDirectoryPath, CreationLeaseFileName);
         var deadline = Stopwatch.StartNew();
         while (true)
         {
@@ -29,7 +30,7 @@ public sealed partial class StateStore
 
     private FileStream? ReserveFreshDatabase()
     {
-        var path = Path.Combine(DirectoryPath, "cerebral.db");
+        var path = DatabasePath;
         // This preliminary check avoids creating a primary beside orphan state. Only a successful
         // CreateNew supplies provenance; absence, empty tables and bootstrap lock/log files do not.
         if (!StatePathExists(path)) RequireNoPriorOwnerState();
@@ -58,13 +59,19 @@ public sealed partial class StateStore
         // Main's current service.lock/local-worker.log and this constructor's creation lease are
         // legitimate bootstrap files. Prior durable owner state and orphan SQLite sidecars are not.
         string[] paths = ["cerebral.db-wal", "cerebral.db-shm", "cerebral.db-journal",
-            "engine.db", "engine.db-wal", "engine.db-shm", "engine.db-journal", Path.Combine("Engine", "selection.ini")];
+            "engine.db", "engine.db-wal", "engine.db-shm", "engine.db-journal"];
         foreach (var relative in paths)
         {
-            var path = Path.Combine(DirectoryPath, relative);
+            var path = Path.Combine(DatabaseDirectoryPath, relative);
             if (StatePathExists(path))
                 throw new IOException($"Fresh state-store creation is unavailable while prior owner state exists: {path}");
         }
+        // Engine package/slot selection remains at the enrolled data identity. Its
+        // presence still forbids accidental legacy bootstrap, but is not prior DB
+        // state in a separately selected, genuinely empty diagnostic root.
+        if (DatabaseLocations.SamePath(DirectoryPath, DatabaseDirectoryPath) &&
+            StatePathExists(Path.Combine(DirectoryPath, "Engine", "selection.ini")))
+            throw new IOException($"Fresh state-store creation is unavailable while prior owner state exists: {Path.Combine(DirectoryPath, "Engine", "selection.ini")}");
     }
 
     private static void RequireUninitializedDatabase(SqliteCommand command)
@@ -103,7 +110,7 @@ public sealed partial class StateStore
         // Normal mutation may already own a transaction; observe its current row, not a stale second connection.
         using var owned = transactionConnection is null ? new SqliteConnection(new SqliteConnectionStringBuilder
         {
-            DataSource = Path.Combine(DirectoryPath, "cerebral.db"), Mode = SqliteOpenMode.ReadOnly,
+            DataSource = DatabasePath, Mode = SqliteOpenMode.ReadOnly,
             Pooling = false, DefaultTimeout = 1
         }.ToString()) : null;
         if (owned is not null) owned.Open();

@@ -63,13 +63,16 @@ public sealed class WorkflowAuditPipeline
         var context = JsonSerializer.SerializeToElement(new
         {
             requirement = Clip(run.Submission.UserText, 1600),
-            acceptanceCriterion = purpose == "coordinator_decision_check"
+            acceptanceCriterion = step.Next is ReplyWhileWaiting
+                ? "The interim reply is supported by current evidence and does not claim child completion or forwarded direction. Identify unsupported claims."
+                : purpose == "coordinator_decision_check"
                 ? "The bounded assignments cover the accepted task and preserve each agent's scope. Identify missing evidence."
                 : "The completion claim is supported by current execution evidence; distinguish unresolved gaps from established results.",
             proposedAction = step.Next switch
             {
                 InvokeWorkflowCommand command => Clip(command.Arguments.GetRawText(), 6000),
                 CompleteWorkflow complete => Clip(complete.Result.GetRawText(), 4000),
+                ReplyWhileWaiting reply => Clip(reply.Text, 4000),
                 _ => ""
             },
             observation = Clip(run.Signal.Data.GetRawText(), 6000),

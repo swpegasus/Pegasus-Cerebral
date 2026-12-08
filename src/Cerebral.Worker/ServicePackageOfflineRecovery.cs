@@ -40,11 +40,18 @@ internal static class ServicePackageOfflineRecovery
     };
 
     internal static int Run(string[] args)
+        => RunWithAdmission(args, beforeRequest: null);
+
+    internal static int RunWithAdmission(string[] args, Action<string>? beforeRequest)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Offline package recovery requires Windows.");
         if (args.Length != 7 || args[0] != "--local-run" || args[1] != "--data" ||
             args[3] != "--service-plugins" || args[5] != "--service-package-recover")
             throw new ArgumentException("Use exactly --local-run --data <existing-root> --service-plugins <existing-root> --service-package-recover <request.json>.");
+        var selectedData = LocalPath(args[2]);
+        _ = LocalPath(args[4]);
+        _ = LocalPath(args[6]);
+        beforeRequest?.Invoke(selectedData);
         LocalWorkerPipeServer.ValidateHostingIdentity();
         var dataRoot = ExistingDirectory(args[2]);
         var repositoryRoot = ExistingDirectory(args[4]);

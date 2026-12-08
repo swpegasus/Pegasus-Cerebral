@@ -9,9 +9,9 @@ public sealed class LocalGenerationConversationServicePlugin : IServicePlugin, I
 {
     public const string ModuleId = ConversationServicePlugin.ModuleId;
     // Package producer identity; every exported saved definition keeps its own version.
-    public const string ModuleVersion = "1.0.20";
+    public const string ModuleVersion = "1.0.21";
     private readonly PreparedInterventionConversationServicePlugin previous = new();
-    // Retain every earlier factory exactly once; only the last edition consumes a local choice.
+    // Retain every earlier factory exactly once; only the explicit local edition consumes a local choice.
     public IReadOnlyList<IAgentHarness> Harnesses { get; } = Array.AsReadOnly<IAgentHarness>(
         [new ConversationAgentHarness(), ConversationAgentHarness.CreateContextContributionEdition(),
             ConversationAgentHarness.CreateWorkflowProgressEdition(),
@@ -20,7 +20,8 @@ public sealed class LocalGenerationConversationServicePlugin : IServicePlugin, I
             ConversationAgentHarness.CreateToolCatalogPageEdition(), ConversationAgentHarness.CreateLocalGenerationEdition(),
             ConversationAgentHarness.CreateRepeatedSuccessGuardEdition(),
             ConversationAgentHarness.CreateRepeatPreparedEdition(),
-            ConversationAgentHarness.CreateOwnerVerifiedPreparedEdition()]);
+            ConversationAgentHarness.CreateOwnerVerifiedPreparedEdition(),
+            ConversationAgentHarness.CreateStructuredRejectionRepairEdition()]);
     public IReadOnlyList<IToolExtension> ToolExtensions => previous.ToolExtensions;
     public IReadOnlyList<IServiceCommandExtension> CommandExtensions => previous.CommandExtensions;
     public void Initialize(IServicePluginHost host) => previous.Initialize(host);

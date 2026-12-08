@@ -92,7 +92,7 @@ public sealed partial class DesktopPluginCatalog
     {
         var path = Path.GetFullPath(manifestPath);
         CheckAncestors(path);
-        var manifest = NativeDesktopPluginPackage.Inspect(path);
+        var manifest = NativeDesktopPluginPackage.InspectWithHostFacetRequirements(path);
         return new DesktopPluginManifest
         {
             SchemaVersion = manifest.SchemaVersion, Contract = DesktopPluginContract.Id, ApiVersion = DesktopPluginContract.Version,
@@ -103,6 +103,11 @@ public sealed partial class DesktopPluginCatalog
                 Id = item.Id, ExactVersion = item.ExactVersion, MinimumVersion = item.MinimumVersion,
                 MaximumVersionExclusive = item.MaximumVersionExclusive, Optional = item.Optional
             }).ToList(),
+            RequiredHostFacets = manifest.RequiredHostFacets?.ToList(),
+            FeatureRequirements = manifest.FeatureRequirements?.Select(item => new DesktopPluginFeatureRequirementV1(
+                item.Key, item.ProviderRuntime, item.ProviderId, item.ExactVersion, item.MinimumVersion,
+                item.MaximumVersionExclusive, item.Optional, new(item.Operation.Id, item.Operation.ContractId,
+                    item.Operation.Version, item.Operation.InputSchemaSha256, item.Operation.OutputSchemaSha256))).ToList(),
             DefaultEnabled = manifest.SchemaVersion >= 3 ? manifest.DefaultEnabled : null,
             ExclusiveGroup = manifest.SchemaVersion >= 3 ? manifest.ExclusiveGroup : null,
             ExclusivePriority = manifest.SchemaVersion >= 3 ? manifest.ExclusivePriority : null

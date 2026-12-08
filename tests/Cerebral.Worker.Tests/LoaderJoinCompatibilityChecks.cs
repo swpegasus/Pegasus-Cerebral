@@ -81,10 +81,10 @@ internal static class LoaderJoinCompatibilityChecks
         string[]? reviewedPackageFiles = null;
         if (reviewedManifestPath is not null || expectedPackageVersion is not null)
         {
-            if (expectedPackageVersion is not ("1.0.7" or "1.0.8" or "1.0.9" or "1.0.10" or "1.0.11") || string.IsNullOrWhiteSpace(reviewedManifestPath) ||
+            if (expectedPackageVersion is not ("1.0.7" or "1.0.8" or "1.0.9" or "1.0.10" or "1.0.11" or "1.0.21") || string.IsNullOrWhiteSpace(reviewedManifestPath) ||
                 !Path.IsPathFullyQualified(reviewedManifestPath) ||
                 Path.GetFileName(reviewedManifestPath) != ServicePluginRuntime.ManifestFileName)
-                throw new ArgumentException("Supply the exact clean reviewed manifest and explicit expected version 1.0.7 through 1.0.11.");
+                throw new ArgumentException("Supply the exact clean reviewed manifest and explicit expected version 1.0.7 through 1.0.11, or exact 1.0.21.");
             reviewedManifestPath = Path.GetFullPath(reviewedManifestPath);
             var inputDirectory = Path.GetDirectoryName(reviewedManifestPath)!;
             var inputInfo = new DirectoryInfo(inputDirectory);
@@ -160,6 +160,28 @@ internal static class LoaderJoinCompatibilityChecks
                     runtime.PackageBindings.Single().Version == expectedPackageVersion,
                     "The actual loader publishes the explicit reviewed package version and identity.");
             var module = runtime.WorkflowModules.Single();
+            if (expectedPackageVersion == "1.0.21")
+            {
+                var expectedVersions = new[]
+                {
+                    ConversationWorkflowContract.DefinitionVersion,
+                    ConversationAgentHarness.ContextContributionVersion,
+                    ConversationAgentHarness.WorkflowProgressVersion,
+                    ConversationAgentHarness.ToolContextProjectionVersion,
+                    ConversationAgentHarness.PreparedInterventionVersion,
+                    ConversationAgentHarness.ToolCatalogPageVersion,
+                    ConversationAgentHarness.LocalGenerationVersion,
+                    ConversationAgentHarness.RepeatedSuccessGuardVersion,
+                    ConversationAgentHarness.RepeatPreparedVersion,
+                    ConversationAgentHarness.OwnerVerifiedPreparedVersion,
+                    ConversationAgentHarness.StructuredRejectionRepairVersion
+                };
+                Check(module.Workflows.Count == expectedVersions.Length &&
+                    module.Workflows.All(item => item.Descriptor.Id == ConversationWorkflowContract.DefinitionId) &&
+                    module.Workflows.Select(item => item.Descriptor.Version).ToHashSet(StringComparer.Ordinal)
+                        .SetEquals(expectedVersions),
+                    "The actual reviewed loader exports exactly all ten historical editions and the new repair edition.");
+            }
             var local = module.Workflows.Single(x => x.Descriptor.LocalGenerationConsumer is not null);
             var consumer = local.Descriptor.LocalGenerationConsumer!;
             Check(consumer == new WorkflowLocalGenerationConsumer(1,
@@ -213,6 +235,14 @@ internal static class LoaderJoinCompatibilityChecks
                 admitted.TryGetCommand(consumer.CommandId, consumer.CommandVersion, out var handler) &&
                 ReferenceEquals(handler.Descriptor, admitted.GetCommand(consumer.CommandId, consumer.CommandVersion).Descriptor),
                 "The final strict registry joins the actual host generate v2 command.");
+            if (expectedPackageVersion == "1.0.21")
+                Check(admitted.TryGetDefinition(ConversationWorkflowContract.DefinitionId,
+                        ConversationWorkflowContract.DefinitionVersion, out _) &&
+                    admitted.TryGetDefinition(ConversationWorkflowContract.DefinitionId,
+                        ConversationAgentHarness.StructuredRejectionRepairVersion, out var repair) &&
+                    JsonElement.DeepEquals(CerebralJson.Element(repair.Descriptor),
+                        CerebralJson.Element(ConversationAgentHarness.CreateStructuredRejectionRepairEdition().Descriptor)),
+                    "The final strict registry retains the actual old definition and exact new policy descriptor.");
             static void Overflow(Action action)
             {
                 try { action(); }

@@ -59,8 +59,8 @@ internal static class InterfacePluginReceiptPolicy
         {
             // Inspect checks the exact manifest, its adjacent DLL and every existing ancestor for links.
             // It never loads the DLL. The original source coordinate is still the admitted owner request.
-            var installed = NativeDesktopPluginPackage.Inspect(manifestPath);
-            var source = NativeDesktopPluginPackage.Inspect(request.Path);
+            var installed = NativeDesktopPluginPackage.InspectWithHostFacetRequirements(manifestPath);
+            var source = NativeDesktopPluginPackage.InspectWithHostFacetRequirements(request.Path);
             if (installed.Id != plugin.Id || installed.Version != plugin.Version ||
                 source.Id != plugin.Id || source.Version != plugin.Version)
                 throw new InvalidDataException("The installed plugin receipt does not match the current installed and requested manifest identity.");

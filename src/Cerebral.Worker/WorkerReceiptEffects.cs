@@ -40,7 +40,7 @@ public sealed partial class WorkerWorkflowEffects
             if (string.IsNullOrWhiteSpace(context.RunId))
                 throw new UnauthorizedAccessException("Receipt lookup requires a host-bound workflow run.");
             var input = Read<ReceiptArguments>(context.Arguments);
-            var journal = new EventJournal(Path.Combine(store.DirectoryPath, "engine.db"));
+            var journal = new EventJournal(store.EngineDatabasePath);
             var receipts = new WorkflowStore(journal);
             var run = receipts.Get(context.RunId);
             if (run.Submission.RequestId != context.Submission.RequestId ||

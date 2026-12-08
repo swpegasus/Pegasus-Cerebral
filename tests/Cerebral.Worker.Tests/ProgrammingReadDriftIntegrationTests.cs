@@ -18,7 +18,7 @@ public static partial class ProgrammingHarnessTests
             checks++;
             if (!value) throw new InvalidOperationException("Native read drift: " + message);
         }
-        var parent = Path.GetFullPath(@"C:\Development\Pegasus-Cerebral\build\Programming\TaskStages\artifacts\ReadReuseDriftFixtures");
+        var parent = Path.GetFullPath(@"C:\CodexProjects\Pegasus Cerebral\build\Programming\TaskStages\artifacts\ReadReuseDriftFixtures");
         var scratch = Path.GetFullPath(Path.Combine(parent, Guid.NewGuid().ToString("N")));
         if (!scratch.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || Directory.Exists(scratch))
             throw new InvalidOperationException("Unexpected drift fixture directory.");

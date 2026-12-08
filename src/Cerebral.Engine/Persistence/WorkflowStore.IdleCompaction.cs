@@ -1,3 +1,4 @@
+using Cerebral.Engine.Workflows;
 using System.Text.Json;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Context;
@@ -9,7 +10,10 @@ namespace Cerebral.Engine.Persistence;
 /// <summary>A host-only prepared candidate. Until Submit adopts it, it has no durable authority.</summary>
 public sealed record ConversationIdleCheckpoint(string CompletedRunId, long CompletedRunRevision,
     long HeadRevision, long SourceRevision, string SettingsFingerprint, ContextWindow Window,
-    ContextCheckpoint Checkpoint, ConversationContextCheckpoint? Baseline, JsonElement Evidence);
+    ContextCheckpoint Checkpoint, ConversationContextCheckpoint? Baseline, JsonElement Evidence)
+{
+    public WorkflowResourceSelection? ResourceSelection { get; init; }
+}
 
 public sealed partial class WorkflowStore
 {
@@ -40,6 +44,21 @@ public sealed partial class WorkflowStore
     private static bool TryAdoptIdleCheckpoint(SqliteConnection connection, SqliteTransaction transaction,
         WorkflowSubmission submission, ConversationIdleCheckpoint candidate, string settingsFingerprint)
     {
+        // A retained cache belongs to its old anchor; skip optional adoption, not fresh work.
+        try
+        {
+            GuardMutation(connection, transaction, candidate.CompletedRunId);
+            GuardResource(connection, transaction, submission.ConversationId,
+                WorkflowRetainedResourceKind.ConversationCheckpoint, submission.ConversationId);
+        }
+        catch (WorkflowAdmissionDeniedException) { return false; }
+        if (UsesSlotsIn(transaction))
+        {
+            if (candidate.ResourceSelection is null) return false;
+            try { ValidateSelection(connection, transaction, candidate.ResourceSelection,
+                new(submission.ConversationId, WorkflowRetainedResourceKind.ConversationCheckpoint, submission.ConversationId)); }
+            catch (WorkflowAdmissionDeniedException) { return false; }
+        }
         // Every failure is a cache miss: the authoritative existing context still admits normally.
         if (submission.ConversationCompactionRequestId is not null ||
             candidate.SettingsFingerprint != settingsFingerprint ||
@@ -52,12 +71,25 @@ public sealed partial class WorkflowStore
             completed.Submission.ParentRunId is not null || candidate.SourceRevision != completed.Submission.ConversationSequence)
             return false;
         using (var latest = EventJournal.Command(connection, transaction,
-            "SELECT id FROM workflow_runs WHERE conversation_id=$conversation ORDER BY rowid DESC LIMIT 1;"))
+            "SELECT id FROM workflow_runs WHERE conversation_id=$conversation AND (" +
+                EpochEligibility(Mutation(transaction).Owner, "workflow_runs") + ") ORDER BY rowid DESC LIMIT 1;"))
         {
             latest.Parameters.AddWithValue("$conversation", submission.ConversationId);
             if (latest.ExecuteScalar() as string != completed.Id) return false;
         }
-        using (var baseline = EventJournal.Command(connection, transaction, """
+        if (UsesSlotsIn(transaction))
+        {
+            try
+            {
+            var selected = SelectSlot(connection, transaction, Mutation(transaction).Owner.Snapshot!, submission.ConversationId,
+                WorkflowRetainedResourceKind.ConversationCheckpoint, submission.ConversationId, Mutation(transaction).ReadBudget);
+            if (selected.Body is null ? candidate.Baseline is not null :
+                candidate.Baseline is null || (long)selected.Body[1]! != candidate.Baseline.SourceRevision ||
+                (string)selected.Body[4]! != Serialize(candidate.Baseline.Checkpoint)) return false;
+            }
+            catch (WorkflowAdmissionDeniedException) { return false; }
+        }
+        else using (var baseline = EventJournal.Command(connection, transaction, """
             SELECT source_revision,checkpoint FROM conversation_context_checkpoints WHERE conversation_id=$conversation;
             """))
         {
@@ -91,6 +123,7 @@ public sealed partial class WorkflowStore
                 reader.GetString(1) is "Never" or "OnDemand") return false;
         }
 
+        if (!Mutation(transaction).Owner.IsLegacy) _ = FreshAdmission(transaction, submission);
         EventJournal.RequireCheckpointSourceMapFormat(connection, transaction);
         var at = DateTimeOffset.UtcNow;
         // The adoption receipt supplies an exact-read handle for the prepared summary/manifest/usage.
@@ -98,8 +131,14 @@ public sealed partial class WorkflowStore
         var receipt = new CerebralEvent(candidate.Checkpoint.Id, submission.ConversationId, submission.RequestId, 0,
             "context.idle-compaction", new(EventActorKind.Service, "cerebral.engine"), [],
             new(ModelInclusion.OnDemand, HumanVisibility.Activity), new(EventSourceKind.Service, "cerebral.engine"),
-            at, candidate.Evidence.Clone());
+            at, UsesSlotsIn(transaction) ? SlotReceiptEvidence(candidate.Evidence, candidate.ResourceSelection!) : candidate.Evidence.Clone());
         EventJournal.AppendInTransaction(connection, transaction, receipt, candidate.HeadRevision);
+        if (UsesSlotsIn(transaction))
+        {
+            SaveCheckpointSlot(connection, transaction, submission.ConversationId, candidate.SourceRevision, submission.RequestId,
+                candidate.Checkpoint.CompactionEffectId, Serialize(candidate.Checkpoint), at.ToString("O"));
+            return true;
+        }
         using var save = EventJournal.Command(connection, transaction, """
             INSERT INTO conversation_context_checkpoints
                 (conversation_id,source_revision,run_id,effect_id,checkpoint,adopted_at)

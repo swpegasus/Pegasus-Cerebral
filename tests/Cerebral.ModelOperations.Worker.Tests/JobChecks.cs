@@ -61,6 +61,17 @@ public static class JobChecks
         Check(restarted.Get(crashed.Id, "profile-one").State == "unknown", "Controller restart marks dispatched work unknown.");
         admission.Runtime.Release.TrySetResult(); await run;
         Check(jobs.Get(crashed.Id, "profile-one").State == "unknown", "Late completion cannot overwrite a reconciled unknown receipt.");
+        admission.NoEffectCancel = true;
+        var beforeEffect = jobs.Submit(Submission("pre-effect-cancel", "pre-effect-item"), "profile-one");
+        var beforeCalls = admission.Runtime.Calls;
+        await jobs.RunNextAsync(default);
+        Check(jobs.Get(beforeEffect.Id, "profile-one").Items.Single().State == ModelOperationState.Cancelled &&
+            admission.Runtime.Calls == beforeCalls, "Only typed proven no-effect cancellation is recorded Cancelled before dispatch.");
+        admission.RawCancel = true;
+        var unprovenCancel = jobs.Submit(Submission("unproven-cancel", "unproven-item"), "profile-one");
+        await jobs.RunNextAsync(default);
+        Check(jobs.Get(unprovenCancel.Id, "profile-one").Items.Single().State == ModelOperationState.Unknown,
+            "An ordinary cancellation exception without no-effect provenance remains Unknown.");
         Console.WriteLine(JsonSerializer.Serialize(new { state = "passed", jobChecks = passed,
             evidence = "real SQLite/durable batch code with deterministic runtime/admission fixtures; no model/GPU" }));
         return passed;
@@ -76,12 +87,14 @@ public static class JobChecks
 
     private sealed class Admission : IModelOperationJobAdmission
     {
-        public bool Held; public Runtime Runtime = new(); public Lease? LastLease;
+        public bool Held, NoEffectCancel, RawCancel; public Runtime Runtime = new(); public Lease? LastLease;
         public void ValidateSubmission(ModelOperationSubmissionRequest request, string? ownerProfileId) => ModelOperationContract.Validate(request);
         public Task<IModelOperationExecutionLease> PrepareAsync(ModelOperationSubmissionRequest batch, ModelOperationSubmissionItem item,
             ModelOperationItemStatus identity, string? ownerProfileId, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
+            if (NoEffectCancel) { NoEffectCancel = false; throw new ModelOperationNoEffectCancellationException(new CancellationToken(true)); }
+            if (RawCancel) { RawCancel = false; throw new OperationCanceledException(); }
             if (Held) throw new ModelOperationAdmissionException("host_hold", "Fixture admission is held.", waiting: true);
             LastLease = new(Runtime);
             return Task.FromResult<IModelOperationExecutionLease>(LastLease);

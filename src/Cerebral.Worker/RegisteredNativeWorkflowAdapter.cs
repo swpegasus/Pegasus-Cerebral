@@ -28,7 +28,10 @@ internal interface IRegisteredNativeWorkflowPreparation : IPreparedModelGenerati
 internal sealed record RegisteredWorkflowPreparationObservation(AdapterBinding Binding,
     PreparedModelMetadata Metadata, bool GenerationInvoked, bool LifetimeSettled,
     bool CleanupUnconfirmed, bool TelemetryAvailable, LeaseObservation? RegistryCleanup,
-    string? PublisherFailureType);
+    string? PublisherFailureType)
+{
+    internal LlamaPreparedReasoningGeneration.OutputRejectionProof? OutputRejection { get; init; }
+}
 
 // Typed private signal for Core's workflow cleanup classification. Invocation is conservative
 // wrapper state, not proof of provider admission. Registry observations retain uncertainty.
@@ -236,7 +239,8 @@ internal sealed partial class RegisteredNativeGenerationService
         private readonly object gate = new();
         private Task<ModelGenerationResult>? generation;
         private Task? disposal;
-        private bool invoked;
+        private bool invoked, prematureDisposal;
+        private CancellationToken generationToken;
         private RegisteredWorkflowCleanupException? cleanupFailure;
         private RegisteredNativePublisher? publisher;
         public PreparedModelMetadata Metadata { get; } = handle.Metadata;
@@ -254,8 +258,21 @@ internal sealed partial class RegisteredNativeGenerationService
                 uncertain = cleanupFailure is not null;
                 publicationFailure = publisher?.FailureType;
             }
+            var registry = handle.Observe();
+            LlamaPreparedReasoningGeneration.OutputRejectionProof? proof = null;
+            lock (gate)
+            {
+                if (settled && !uncertain && publicationFailure is null && !prematureDisposal &&
+                    !generationToken.IsCancellationRequested && generation?.IsCompletedSuccessfully == true &&
+                    disposal?.IsCompletedSuccessfully == true &&
+                    registry is { GenerationStarted: true, LogicalRetirement: true, DelegatedDisposeReturned: true })
+                {
+                    var candidate = owner.ObserveOutputRejection(handle, Binding);
+                    if (candidate?.Matches(generation.Result, Metadata) == true) proof = candidate;
+                }
+            }
             return new(Binding, Metadata, started, settled, uncertain,
-                telemetry?.Available == true, handle.Observe(), publicationFailure);
+                telemetry?.Available == true, registry, publicationFailure) { OutputRejection = proof };
         }
         public void BindTelemetry(GenerationTelemetryBinding binding, Action<GenerationTelemetrySample> observer)
         {
@@ -277,7 +294,8 @@ internal sealed partial class RegisteredNativeGenerationService
             {
                 if (disposal is not null) throw new InvalidOperationException("registered_workflow_preparation_disposed");
                 if (invoked) throw new InvalidOperationException("registered_workflow_preparation_replayed");
-                invoked = true; output = new RegisteredNativePublisher(onText); publisher = output;
+                invoked = true; generationToken = token;
+                output = new RegisteredNativePublisher(onText); publisher = output;
                 done = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 generation = done.Task; // Publish before any provider getter or synchronous callback.
             }
@@ -314,6 +332,7 @@ internal sealed partial class RegisteredNativeGenerationService
                 if (disposal is null)
                 {
                     start = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    prematureDisposal = generation is { IsCompleted: false };
                     disposal = start.Task;
                 }
                 task = disposal;

@@ -7,8 +7,8 @@ using Cerebral.Desktop.Plugins;
 namespace Cerebral.Desktop;
 
 /// <summary>
-/// A private, versioned Main-to-Configuration plugin owner binding. The six public
-/// attach-existing arguments still select the Worker and Configuration UI state.
+/// A private, versioned Main-to-Configuration plugin owner binding. The twelve
+/// attach-existing arguments select the original Worker generation and Configuration UI state.
 /// This suffix selects the managed plugin roots and Main's product path projection;
 /// it does not select Configuration preferences or its singleton state.
 /// </summary>
@@ -63,29 +63,29 @@ public sealed class ConfigurationManagedPluginOwnerBinding
         return new(mainRoot, catalog, data, install, baseDirectory, mainPaths.Portable, Fingerprint(child));
     }
 
-    /// <summary>Accepts exactly the unchanged six arguments or the closed managed v1 suffix.</summary>
+    /// <summary>Accepts the original-generation attachment and optional closed managed v1 suffix.</summary>
     public static ConfigurationManagedPluginOwnerLaunch ParseAttachedArguments(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
-        if (args.Length is not (6 or 14))
-            throw new ArgumentException("Configuration requires the six attach-existing arguments or one complete managed plugin owner v1 suffix.");
-        var options = ExistingWorkerDesktopOptions.FromArguments(args.Take(6).ToArray())
+        if (args.Length is not (12 or 20))
+            throw new ArgumentException("Configuration requires the twelve original-generation attachment arguments or one complete managed plugin owner v1 suffix.");
+        var options = ExistingWorkerDesktopOptions.FromArguments(args.Take(12).ToArray())
             ?? throw new ArgumentException("Configuration requires an explicit existing Worker binding.");
-        if (args.Length == 6) return new(options, null);
-        if (args[6] != ArgumentName)
+        if (args.Length == 12) return new(options, null);
+        if (args[12] != ArgumentName)
             throw new ArgumentException("Configuration received an unknown managed plugin owner suffix.");
-        var mainRoot = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[7]);
-        var catalog = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[8]);
-        var data = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[9]);
-        var install = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[10]);
-        var baseDirectory = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[11]);
-        var portable = args[12] switch
+        var mainRoot = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[13]);
+        var catalog = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[14]);
+        var data = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[15]);
+        var install = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[16]);
+        var baseDirectory = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(args[17]);
+        var portable = args[18] switch
         {
             "true" => true,
             "false" => false,
             _ => throw new ArgumentException("Managed plugin owner has an invalid Main portability value.")
         };
-        var supplied = ParseSha256(args[13]);
+        var supplied = ParseSha256(args[19]);
         ValidateRoots(mainRoot, options, catalog, data);
         var expected = Fingerprint(options);
         if (!CryptographicOperations.FixedTimeEquals(Convert.FromHexString(supplied), Convert.FromHexString(expected)))
@@ -122,8 +122,7 @@ public sealed class ConfigurationManagedPluginOwnerBinding
     private static ExistingWorkerDesktopOptions RequireOptions(ExistingWorkerDesktopOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        return ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", options.Endpoint.PipeName,
-            options.Endpoint.InstanceId, options.WorkerDataDirectory, options.DesktopDataDirectory, options.InstallationId])!;
+        return ExistingWorkerDesktopOptions.FromArguments(options.ToArguments())!;
     }
 
     private static void ValidateRoots(string mainRoot, ExistingWorkerDesktopOptions child, string catalog, string data)
@@ -148,16 +147,17 @@ public sealed class ConfigurationManagedPluginOwnerBinding
     }
 
     private static bool SameWorker(ExistingWorkerDesktopOptions first, ExistingWorkerDesktopOptions second) =>
-        first.Endpoint == second.Endpoint &&
-        first.WorkerDataDirectory.Equals(second.WorkerDataDirectory, StringComparison.OrdinalIgnoreCase) &&
-        first.InstallationId.Equals(second.InstallationId, StringComparison.Ordinal);
+        first.SameWorker(second);
 
     private static bool Overlaps(string first, string second) =>
         ScopedFilePolicy.IsWithin(first, second) || ScopedFilePolicy.IsWithin(second, first);
 
     private static string Fingerprint(ExistingWorkerDesktopOptions options) =>
-        Hash("existing-worker-binding-v1", options.Endpoint.PipeName, options.Endpoint.InstanceId,
-            options.WorkerDataDirectory.ToUpperInvariant(), options.InstallationId);
+        Hash("existing-worker-binding-v2", options.Endpoint.PipeName, options.Endpoint.InstanceId,
+            options.WorkerDataDirectory.ToUpperInvariant(), options.InstallationId,
+            options.WorkerGeneration.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            options.WorkerGeneration.ProcessStartUtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            options.WorkerGeneration.Executable.ToUpperInvariant());
 
     private static string ParseSha256(string value)
     {

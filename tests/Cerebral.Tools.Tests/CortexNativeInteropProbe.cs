@@ -9,7 +9,7 @@ internal static class CortexNativeInteropProbe
     // it refuses installed endpoints/keys and does not run PAO or load a model.
     public static async Task<int> RunAsync(string descriptorPath)
     {
-        var fixtureRoot = Path.GetFullPath("C:\\Development\\Pegasus-Cortex\\.tmp\\native-interop");
+        var fixtureRoot = Path.GetFullPath("C:\\CodexProjects\\Pegasus Cortex\\.tmp\\native-interop");
         if (!Path.IsPathFullyQualified(descriptorPath) || !Within(descriptorPath, fixtureRoot))
             throw new ArgumentException("Choose the exact isolated Cortex source-harness descriptor.");
         descriptorPath = Path.GetFullPath(descriptorPath);

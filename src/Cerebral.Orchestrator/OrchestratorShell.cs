@@ -19,6 +19,10 @@ public sealed partial class OrchestratorWindow
     private Popup? composerOptionsPopup;
     private Button? composerOptionsButton;
     private Border? connectionBanner;
+    private Border? attentionStatusSlot;
+    private TextBlock? attentionStatusSummary;
+    private Button? attentionStatusButton;
+    private Popup? attentionPopup;
     private TextBlock? connectionBadge;
     private Button? reconnectServiceButton;
     private Button? pluginSettingsButton;
@@ -29,12 +33,11 @@ public sealed partial class OrchestratorWindow
     private CompletionOwner? nativeAttentionOwner;
     private object? nativeAttentionSnapshot;
     private int nativeAttentionConnectionVersion;
-    private long attentionPublication;
     private BannerNotice? dismissedAttention;
     private BannerNotice? displayedAttention;
-    private sealed record BannerNotice(long Publication, object Connection, int Version, string? Identity,
-        string? ConversationId, long Selection, string? RunId, long? RunRevision, string? EffectId,
-        object? EffectState, string Message, Brush Foreground, CompletionOwner? Owner);
+    private sealed record BannerNotice(bool Connected, object Connection, int Version, string? Identity,
+        string? ConversationId, long Selection, string? RunId, string? EffectId,
+        string Message, Brush Foreground, CompletionOwner? Owner);
     private string? desktopPluginLoadDiagnostic;
     private GridSplitter? workspaceDivider;
     private GridSplitter? pluginDivider;
@@ -63,8 +66,8 @@ public sealed partial class OrchestratorWindow
     {
         var shell = new Grid { Background = Ui.Surface, UseLayoutRounding = true, SnapsToDevicePixels = true };
         shell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        shell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
         shell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var header = new Grid { Margin = new Thickness(10, 4, 10, 4), MinHeight = 24 };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -148,9 +151,47 @@ public sealed partial class OrchestratorWindow
         DockPanel.SetDock(dismissAttentionButton, Dock.Right); bannerContent.Children.Add(dismissAttentionButton);
         bannerContent.Children.Add(bannerRows);
         connectionBanner = new Border { Child = bannerContent, Padding = new Thickness(14, 3, 10, 3), Background = Ui.Paper,
-            BorderBrush = Ui.Line, BorderThickness = new Thickness(0, 0, 0, 1) };
+            BorderBrush = Ui.Line, BorderThickness = new Thickness(1), MaxHeight = 230 };
         AutomationProperties.SetAutomationId(connectionBanner, "ConnectionBanner");
-        Grid.SetRow(connectionBanner, 1); shell.Children.Add(connectionBanner);
+        attentionStatusSummary = Ui.Text("Cerebral status is starting…", 11, Ui.Muted);
+        attentionStatusSummary.TextWrapping = TextWrapping.NoWrap;
+        attentionStatusSummary.TextTrimming = TextTrimming.CharacterEllipsis;
+        attentionStatusSummary.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetAutomationId(attentionStatusSummary, "AttentionStatusSummary");
+        attentionStatusButton = ShellButton("Details ▴", "AttentionStatusDetails", "Open current Cerebral notice", () =>
+        {
+            if (attentionPopup?.IsOpen == true)
+                dismissedAttention = displayedAttention;
+            else
+                dismissedAttention = null;
+            RefreshShellConnection();
+        });
+        attentionStatusButton.Margin = new Thickness(8, 0, 0, 0);
+        var attentionContent = new DockPanel { Margin = new Thickness(8, 0, 8, 0) };
+        DockPanel.SetDock(attentionStatusButton, Dock.Right); attentionContent.Children.Add(attentionStatusButton);
+        attentionContent.Children.Add(attentionStatusSummary);
+        attentionStatusSlot = new Border
+        {
+            Child = attentionContent, Background = Ui.Paper, BorderBrush = Ui.Line,
+            BorderThickness = new Thickness(0, 1, 0, 0), Height = 32, ClipToBounds = true
+        };
+        AutomationProperties.SetAutomationId(attentionStatusSlot, "AttentionStatusSlot");
+        attentionPopup = new Popup
+        {
+            Child = connectionBanner, Placement = PlacementMode.Top, PlacementTarget = attentionStatusSlot,
+            StaysOpen = true, AllowsTransparency = true
+        };
+        attentionPopup.Child.PreviewKeyDown += (_, args) =>
+        {
+            if (args.Key != System.Windows.Input.Key.Escape) return;
+            dismissedAttention = displayedAttention;
+            RefreshShellConnection(); args.Handled = true;
+        };
+        Grid.SetRow(attentionStatusSlot, 2); shell.Children.Add(attentionStatusSlot);
+        SizeChanged += (_, _) => SizeAttentionPopup();
+        Activated += (_, _) => RefreshShellConnection();
+        Deactivated += (_, _) => { if (attentionPopup is not null) attentionPopup.IsOpen = false; };
+        Closed += (_, _) => { if (attentionPopup is not null) attentionPopup.IsOpen = false; };
         // TabControl still owns content selection, keyboard focus and existing automation identity.
         // Its presentation only shows the selected surface; the compact app row owns navigation.
         // TabItem automation reaches the selected page through this standard WPF part.
@@ -169,7 +210,7 @@ public sealed partial class OrchestratorWindow
         tabs.Template = new ControlTemplate(typeof(TabControl)) { VisualTree = tabRoot };
         tabs.Margin = new Thickness(0); tabs.Padding = new Thickness(0); tabs.BorderThickness = new Thickness(0);
         tabs.HorizontalContentAlignment = HorizontalAlignment.Stretch; tabs.VerticalContentAlignment = VerticalAlignment.Stretch;
-        Grid.SetRow(tabs, 2); shell.Children.Add(tabs);
+        Grid.SetRow(tabs, 1); shell.Children.Add(tabs);
         var systemStatus = BuildSystemStatusBar(); Grid.SetRow(systemStatus, 3); shell.Children.Add(systemStatus);
         tabs.SelectionChanged += (_, args) =>
         {
@@ -187,10 +228,11 @@ public sealed partial class OrchestratorWindow
         };
         ServiceStatusChanged += (_, _) =>
         {
-            void PublishAttention() { attentionPublication++; dismissedAttention = null; RefreshShellConnection(); }
-            if (Dispatcher.CheckAccess()) PublishAttention(); else Dispatcher.BeginInvoke(new Action(PublishAttention));
+            if (Dispatcher.CheckAccess()) RefreshShellConnection();
+            else Dispatcher.BeginInvoke(new Action(RefreshShellConnection));
         };
-        // A dismissed notice belongs to its exact owner, chat, effect and publication. Selection alone must not hide another chat's error.
+        // A dismissed notice belongs to its exact owner, chat, effect and error. Polling a
+        // later revision of the same failure must not reopen it or move the workspace.
         shell.LayoutUpdated += (_, _) =>
         {
             if (dismissedAttention is { } hidden && !SameBannerNotice(hidden, CaptureBannerNotice()))
@@ -232,12 +274,48 @@ public sealed partial class OrchestratorWindow
             genericAttentionRow.Visibility = !IsConnected || error && !(nativeVisible && CompletionMirrorCurrent()) ? Visibility.Visible : Visibility.Collapsed;
         if (dismissAttentionButton is not null) dismissAttentionButton.Visibility = IsConnected && error ? Visibility.Visible : Visibility.Collapsed;
         displayedAttention = CaptureBannerNotice();
-        var hidden = IsConnected && dismissedAttention is { } notice && SameBannerNotice(notice, displayedAttention);
-        connectionBanner.Visibility = !hidden && (!IsConnected || error || nativeVisible) ? Visibility.Visible : Visibility.Collapsed;
+        if (dismissedAttention is { } previous && !SameBannerNotice(previous, displayedAttention)) dismissedAttention = null;
+        var hidden = dismissedAttention is { } notice && SameBannerNotice(notice, displayedAttention);
+        var available = !IsConnected || error || nativeVisible;
+        connectionBanner.Visibility = available && !hidden ? Visibility.Visible : Visibility.Collapsed;
+        if (attentionStatusSummary is not null)
+        {
+            attentionStatusSummary.Text = Status.Text.Replace('\r', ' ').Replace('\n', ' ');
+            attentionStatusSummary.Foreground = error ? Ui.ErrorText : Ui.Muted;
+            attentionStatusSummary.ToolTip = ServiceStatusText;
+        }
+        if (attentionStatusButton is not null)
+            attentionStatusButton.IsEnabled = available;
+        SizeAttentionPopup();
+        if (attentionPopup is not null)
+        {
+            // In chat, expand into the transcript above the composer; never cover its
+            // editor or actions. Other pages use the fixed lower status slot.
+            attentionPopup.PlacementTarget = Tabs.SelectedItem is TabItem { Tag: "chat" } &&
+                composerLayerHost is { IsVisible: true } visibleComposer ? visibleComposer : attentionStatusSlot;
+            var open = available && !hidden && IsVisible && IsActive;
+            if (open && !attentionPopup.IsOpen) CloseSystemStatusDetails();
+            attentionPopup.IsOpen = open;
+        }
+        if (attentionStatusButton is not null)
+            attentionStatusButton.Content = attentionPopup?.IsOpen == true ? "Hide details" : "Details ▴";
         // A connected desktop error is not a broken worker connection. Only offer plugin
         // settings while the displayed diagnostic still belongs to plugin loading.
         RefreshConnectionBannerActions(IsConnected, error && desktopPluginLoadDiagnostic is not null &&
             string.Equals(ServiceStatusText, desktopPluginLoadDiagnostic, StringComparison.Ordinal));
+    }
+
+    private void SizeAttentionPopup()
+    {
+        if (connectionBanner is not null)
+            connectionBanner.Width = Math.Clamp(ActualWidth - 16, 240, 760);
+    }
+
+    private void CollapseAttentionForStatusDetails()
+    {
+        if (attentionPopup?.IsOpen != true) return;
+        dismissedAttention = displayedAttention;
+        RefreshShellConnection();
     }
 
     private void CaptureNativeAttentionOwner()
@@ -254,8 +332,8 @@ public sealed partial class OrchestratorWindow
     private BannerNotice CaptureBannerNotice()
     {
         var run = nativeChat?.Snapshot?.Run;
-        return new(attentionPublication, ServiceConnection, knowledgeConnectionVersion, ServiceConnectionIdentity,
-            CurrentConversationId, conversationSelectionVersion, run?.Id, run?.Revision, run?.EffectId, run?.EffectState,
+        return new(IsConnected, ServiceConnection, knowledgeConnectionVersion, ServiceConnectionIdentity,
+            CurrentConversationId, conversationSelectionVersion, run?.Id, run?.EffectId,
             Status.Text, Status.Foreground, mainCompletionOwner);
     }
 

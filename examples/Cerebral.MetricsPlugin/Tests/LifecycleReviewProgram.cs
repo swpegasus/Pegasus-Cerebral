@@ -36,7 +36,7 @@ internal static class LifecycleReviewProgram
         var report = new
         {
             schema = "cerebral.metrics-plugin.lifecycle-review/1", selector = args[0],
-            recordedUtc = DateTimeOffset.UtcNow, taskId = "10000000-0000-4000-8000-000000000004",
+            recordedUtc = DateTimeOffset.UtcNow, taskId = "01a17757-3691-7f43-98df-6fb47ead185f",
             success = failures == 0, passed = results.Count - failures, failed = failures, checks = results,
             evidenceTier = "deterministic source/lifecycle fixtures plus actual private local-file lock/reopen checks",
             modelCalls = 0, nativeConfiguration = "not exercised", renders = "not rerun",

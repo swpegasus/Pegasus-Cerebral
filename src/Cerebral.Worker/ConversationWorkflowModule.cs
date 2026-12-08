@@ -13,7 +13,9 @@ public sealed class ConversationWorkflowModule : IWorkflowModule
     public const string DefinitionId = ConversationWorkflowContract.DefinitionId;
     public const string DefinitionVersion = ConversationWorkflowContract.DefinitionVersion;
     public string Id => ModuleId;
-    public IReadOnlyList<IWorkflowDefinition> Workflows { get; } = [new AgentWorkflowDefinition(new ConversationAgentHarness())];
+    public IReadOnlyList<IWorkflowDefinition> Workflows { get; } =
+        [new AgentWorkflowDefinition(new ConversationAgentHarness()),
+            new AgentWorkflowDefinition(ConversationAgentHarness.CreateStructuredRejectionRepairEdition())];
     public IReadOnlyList<IWorkflowCommandHandler> Commands => [];
     public static ServicePluginPackageBinding PackageBinding => new(ModuleId, ModuleVersion, true,
         [new(WorkerWorkflowEffects.ModuleId, WorkerWorkflowEffects.ModuleVersion, null, null,

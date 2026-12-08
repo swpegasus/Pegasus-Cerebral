@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 4,
+  "contract": "pegasus.cerebral.desktop",
+  "apiVersion": 1,
+  "id": "feature-input.fixture",
+  "name": "Feature input fixture",
+  "version": "1.0.0",
+  "description": "Controlled unshown fixture; no real feature provider or physical action.",
+  "assembly": "Cerebral.Desktop.FeatureInputs.Fixture.dll",
+  "entryType": "Cerebral.Desktop.FeatureInputs.Fixture.FeatureInputFixture",
+  "dependencies": [],
+  "defaultEnabled": false,
+  "exclusiveGroup": "feature-input.fixture",
+  "exclusivePriority": 0,
+  "requiredHostFacets": [
+    "plugin-feature-invocation/1",
+    "plugin-feature-input-snapshots/1"
+  ],
+  "featureRequirements": [
+    {
+      "key": "fixture",
+      "providerRuntime": "service",
+      "providerId": "fixture.provider",
+      "exactVersion": "1.0.0",
+      "minimumVersion": null,
+      "maximumVersionExclusive": null,
+      "optional": false,
+      "operation": {
+        "id": "echo",
+        "contractId": "fixture.feature-input",
+        "version": 1,
+        "inputSchemaSha256": "b9189c0d44ae157a8b29069100e4dd0b80fdfcd564376df63f45960775caecfd",
+        "outputSchemaSha256": "b9189c0d44ae157a8b29069100e4dd0b80fdfcd564376df63f45960775caecfd"
+      }
+    }
+  ]
+}

@@ -25,8 +25,16 @@ public sealed partial class WorkerWorkflowEffects
         int ProfileRevision, int MinimumTokens, int MaximumTokens, int DefaultTokens);
     public sealed record HistoryData(ContextWindow Context, bool HasOlder, long? BeforeSequence, long SnapshotSequence)
     {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ChildOutcomeAvailable { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool AgentDirectoryAvailable { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public MainHostActionsData? MainHostActions { get; init; }
+        public bool TaskWorkflowAvailable { get; init; }
+        public bool TaskProgressAvailable { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool TaskRetainedEvidenceAvailable { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public ContextContributionsData? ContextContributions { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -82,7 +90,10 @@ public sealed partial class WorkerWorkflowEffects
             Schema("""
                 {"oneOf":[{"type":"object","properties":{"context":{"type":"object"},"hasOlder":{"type":"boolean"},
                 "beforeSequence":{"oneOf":[{"type":"integer"},{"type":"null"}]},"snapshotSequence":{"type":"integer"},
-                "mainHostActions":{"type":"object","properties":{"schemaVersion":{"type":"integer","enum":[1]},
+                "childOutcomeAvailable":{"type":"boolean"},
+                "agentDirectoryAvailable":{"type":"boolean"},"taskWorkflowAvailable":{"type":"boolean"},"taskProgressAvailable":{"type":"boolean"},
+                "taskRetainedEvidenceAvailable":{"type":"boolean"},
+                 "mainHostActions":{"type":"object","properties":{"schemaVersion":{"type":"integer","enum":[1]},
                 "sourceRunId":{"type":"string","minLength":1,"maxLength":128},"coordinate":{"type":"boolean"},
                 "relayOwnerAnswer":{"type":"boolean"}},"required":["schemaVersion","sourceRunId","coordinate","relayOwnerAnswer"],"additionalProperties":false},
                 "contextContributions":{"oneOf":[{"type":"null"},{"type":"object","properties":{
@@ -155,7 +166,7 @@ public sealed partial class WorkerWorkflowEffects
     {
         if (string.IsNullOrWhiteSpace(context.RunId))
             throw new UnauthorizedAccessException("Conversation effects require a host-bound workflow run.");
-        var journal = new EventJournal(Path.Combine(store.DirectoryPath, "engine.db"));
+        var journal = new EventJournal(store.EngineDatabasePath);
         var saved = new WorkflowStore(journal).Get(context.RunId).Submission;
         if (saved.RequestId != context.Submission.RequestId || saved.ConversationId != context.Submission.ConversationId ||
             saved.ProfileId != context.Submission.ProfileId)
@@ -326,11 +337,20 @@ public sealed partial class WorkerWorkflowEffects
                 receiptAdmissions = Element(await workflowHost().RestoreReceiptProjectionAdmissionsAsync(accepted,
                     boundary, checkpoint?.ExclusionRevision ?? 0, token).ConfigureAwait(false));
             }
+            var childOutcomeAvailable = workflowHost is not null &&
+                Commands.Any(command => command.Descriptor.Id == ChildOutcomeContract.CommandId &&
+                    command.Descriptor.Version == ChildOutcomeContract.Version);
+            var taskWorkflowAvailable = workflowHost?.Invoke().TaskWorkflow is { } tasks &&
+                await tasks.SupportsControlAsync(accepted, token).ConfigureAwait(false);
+            var taskProgressAvailable = taskWorkflowAvailable && workflowHost!.Invoke().TaskWorkflow!.SupportsProgressSchema(accepted);
+            var retainedEvidenceAvailable = taskWorkflowAvailable && workflowHost!.Invoke().TaskWorkflow!.SupportsRetainedEvidenceSchema(accepted);
             var mainHostActions = input.BeforeSequence is null ? DescribeMainHostActions(accepted) : null;
             HistoryData PageData() => new(new(boundary, checkpoint?.ExclusionRevision ?? 0,
                 contributions.ToArray(), checkpoint), before is not null, before, boundary)
                 { ContextContributions = admitted, ReceiptProjectionAdmissions = receiptAdmissions,
-                    ReasoningAdjustment = reasoningAdjustment, TaskBudget = taskBudget, MainHostActions = mainHostActions };
+                    ReasoningAdjustment = reasoningAdjustment, TaskBudget = taskBudget, MainHostActions = mainHostActions,
+                    ChildOutcomeAvailable = childOutcomeAvailable, AgentDirectoryAvailable = SupportsAgentDirectory(accepted), TaskWorkflowAvailable = taskWorkflowAvailable, TaskProgressAvailable = taskProgressAvailable,
+                    TaskRetainedEvidenceAvailable = retainedEvidenceAvailable };
             // Reserve room for the complete required source and checkpoint before keeping older
             // reducible items. A trimmed item remains available through the next pagination cursor.
             while (Size(Element(PageData())) > MaximumConversationEffectBytes)

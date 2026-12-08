@@ -1,14 +1,19 @@
 using System.Text;
 using System.Text.Json;
 using Cerebral.Contracts;
+using Cerebral.Contracts.Collaboration;
 using Cerebral.Contracts.Context;
 using Cerebral.Contracts.Models;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Contracts.Workflows;
 using Cerebral.Conversation;
 using Cerebral.Core;
+using Cerebral.Engine.Activation;
 using Cerebral.Engine.Persistence;
 using Cerebral.Engine.Workflows;
+using Cerebral.Tools;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Cerebral.Worker.Tests;
 
@@ -569,20 +574,499 @@ public static class WorkflowConversationEffectsTests
             var afterEdit = await admissionHost.SubmitAsync(Admission("admission-after-edit"), null, default);
             Check(WorkerExecutionSnapshot.Read(afterEdit.Submission.SettingsSnapshot).Profile.Instructions == editedLead.Instructions,
                 "a fresh admission accepts the revised profile after the rejected overlapping request");
-        }
-        finally
-        {
+            checks += await StructuredRejectionEffectsAsync(Path.Combine(root, "structured-rejection"));
+            checks += await PluginFeatureBridgeAsync(Path.Combine(root, "plugin-feature"));
+            checks += await PluginFeatureBridgeAsync(Path.Combine(root, "plugin-feature-relay"), relay: true);
+            checks += await PluginFeatureBridgeAsync(Path.Combine(root, "plugin-feature-context-main"), genericMain: true);
+            checks += await PluginFeatureBridgeAsync(Path.Combine(root, "plugin-feature-detailed-main"), detailedMain: true);
+            checks += PluginFeatureReceiptProjection();
+            checks += await PluginFeatureToolOutcomeProjectionAsync(Path.Combine(root, "plugin-feature-tool-outcome"));
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
             SqliteConnection.ClearAllPools();
-            if (Path.GetDirectoryName(root) != Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) ||
-                !Path.GetFileName(root).StartsWith("cerebral-conversation-effects-", StringComparison.Ordinal))
-                throw new InvalidOperationException("Refusing cleanup outside the exact owned test root.");
-            Directory.Delete(root, recursive: true);
+            var tempParent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+            var scratch = Path.GetFullPath(root);
+            const string prefix = "cerebral-conversation-effects-";
+            var name = Path.GetFileName(scratch);
+            if (!string.Equals(Path.GetDirectoryName(scratch), tempParent,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
+                !name.StartsWith(prefix, StringComparison.Ordinal) ||
+                !Guid.TryParseExact(name[prefix.Length..], "N", out _) ||
+                (File.GetAttributes(tempParent) & FileAttributes.ReparsePoint) != 0 ||
+                (File.GetAttributes(scratch) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("Refusing cleanup outside the exact owned conversation effects fixture root.");
+            Directory.Delete(scratch, recursive: true);
+        }
+        catch
+        {
+            Console.Error.WriteLine("Conversation effects fixture failed; retained owned scratch: " + root);
+            throw;
         }
         checks += await ToolGenerationEffectsTests.RunAsync();
         Console.WriteLine($"Conversation host bridge: {checks} SQLite/deterministic-adapter checks passed; no live inference or PAO.");
     }
 
     private static JsonElement Element(object value) => JsonSerializer.SerializeToElement(value, CerebralJson.Options);
+
+    private sealed class FeatureConversationModule : IWorkflowModule
+    {
+        public FeatureConversationModule(bool detailedMain)
+        {
+            Workflows = [.. new ConversationWorkflowModule().Workflows,
+                new AgentWorkflowDefinition(detailedMain
+                    ? ConversationAgentHarness.CreateToolContextProjectionEdition()
+                    : ConversationAgentHarness.CreateContextContributionEdition())];
+        }
+
+        public string Id => ConversationWorkflowModule.ModuleId;
+        public IReadOnlyList<IWorkflowDefinition> Workflows { get; }
+        public IReadOnlyList<IWorkflowCommandHandler> Commands => [];
+    }
+
+    // Actual journal/owned-route/registered-command composition. Cortex replies and generation are
+    // deterministic fixture doubles; this does not exercise a native pipe, live plugin UI or model.
+    private static async Task<int> PluginFeatureBridgeAsync(string root, bool relay = false,
+        bool genericMain = false, bool detailedMain = false)
+    {
+        Directory.CreateDirectory(root);
+        var checks = 0;
+        void Check(bool value, string label) { if (!value) throw new InvalidOperationException("Feature bridge: " + label); checks++; }
+        var state = new StateStore(Path.Combine(root, "state"));
+        var config = new Configuration(state); var events = new EventHub();
+        const string project = "feature-project", space = "project.feature-fixture";
+        var settings = config.Get(); settings.DefaultModelId = "feature-model"; settings.DefaultModelWorkerId = "local";
+        settings.CortexNamespaces = [space]; settings.CortexWriteNamespaces = [space];
+        settings.McpServers = [new() { Id = "cortex", Enabled = true, ViaUserConnector = false,
+            CortexNative = new(Path.Combine(root, "never-started.exe"), Path.Combine(root, "never-read.credential"), 0,
+                relay ? new("fixture-never-connected", "S-1-5-21-1000", 0, Path.Combine(root, "never-started-relay.exe")) : null) }];
+        config.Save(settings);
+        var configuredTransport = config.Get().McpServers.Single(server => server.Id == "cortex");
+        Check(configuredTransport.CortexNative is not null && !configuredTransport.ViaUserConnector &&
+            (configuredTransport.CortexNative.Relay is not null) == relay,
+            "saved fixture native transport has direct mode and exactly the requested relay presence");
+        state.Put("navigation", "sidebar", new NavigationState
+            { Nodes = [new() { Id = project, Kind = "project", Title = "Feature fixture", Path = root }] });
+        new ProjectKnowledge(state, config, events).Save(new()
+            { ProjectId = project, CortexServerId = "cortex", ReadNamespaces = [space], WriteNamespace = space,
+                AutomaticRetrieval = false, AutomaticContinuity = false, RequireKnowledgeApproval = false });
+        state.Put("model", "feature-model", new ModelRecord { Id = "feature-model", Path = Path.Combine(root, "never-loaded.gguf"),
+            AutomaticContextSizing = false, ContextTokens = 32768, MaximumContextTokens = 32768, RecommendedContextTokens = 32768 });
+        foreach (var (id, role) in new[] { ("feature-lead", "lead"), ("feature-helper", "helper") })
+            state.Put("agent", id, new AgentProfile { Id = id, Role = role, Revision = 1, ModelId = "feature-model", Name = id,
+                FollowsDefaultModel = false, FollowsModelBudgets = false, ContextTokens = 32768, ResponseTokens = 1024,
+                AutomaticCompaction = false, MaxSteps = 128, MaxSeconds = 600, AllowedRoots = [root],
+                AllowedTools = ["mcp.cortex.cortex_task", "mcp.cortex.cortex_read"],
+                Capabilities = ["agents.delegate", "agents.collaborate", "mcp.cortex", "cortex.write"] });
+        var packages = Path.Combine(root, "packages"); var package = Path.Combine(packages, "feature.task-provider");
+        Directory.CreateDirectory(package);
+        var assemblyName = Path.GetFileName(typeof(FeatureFixturePlugin).Assembly.Location);
+        File.Copy(typeof(FeatureFixturePlugin).Assembly.Location, Path.Combine(package, assemblyName));
+        File.WriteAllText(Path.Combine(package, ServicePluginRuntime.ManifestFileName), JsonSerializer.Serialize(new ServicePluginManifest
+        {
+            SchemaVersion = 2, Id = "feature.task-provider", Name = "Task feature fixture", Version = "1.0.0",
+            Assembly = assemblyName, EntryType = typeof(FeatureFixturePlugin).FullName!,
+            RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet]
+        }, CerebralJson.Options));
+        using var plugins = new ServicePluginRuntime(packages, Path.Combine(root, "plugin-data"), events);
+        Check(plugins.Status.Single().Loaded, "real package loader freezes the declared task-command mapping");
+        var engineRoot = Path.Combine(root, "Engines");
+        EngineHostTests.Pack(engineRoot, "A", true);
+        await using var engine = new EngineController(engineRoot, Path.Combine(root, "EngineState"));
+        await engine.InitializeAsync();
+        Check(engine.SupportsWork("cerebral.agents.plan", 1), "real controlled Engine exposes the ordinary delegation-plan contract");
+        var transport = new FeatureTaskTools(space);
+        var models = new Models(); WorkerWorkflows? host = null; CollaborationService? collaboration = null;
+        var effects = new WorkerWorkflowEffects(state, config, models, transport, workflowHost: () => host!)
+            { OwnedCoordinationService = () => collaboration ?? throw new InvalidOperationException("Fixture collaboration is absent.") };
+        IWorkflowModule conversationModule = genericMain || detailedMain
+            ? new FeatureConversationModule(detailedMain) : new ConversationWorkflowModule();
+        host = new WorkerWorkflows(state, config, events, [conversationModule, effects],
+            [ConversationWorkflowModule.PackageBinding, new(WorkerWorkflowEffects.ModuleId, WorkerWorkflowEffects.ModuleVersion, true, []),
+                .. plugins.PackageBindings], transport, engine: engine, contextRuntime: plugins);
+        await using var unusedRuntime = new ModelRuntime(state, config.Get, events);
+        using var scheduler = new JobScheduler(state, config, new FeatureNeverExecutor(), unusedRuntime, events,
+            NullLogger<JobScheduler>.Instance, host);
+        var collaborationStore = new CollaborationStore(host.Journal);
+        var communication = new ConversationCommunicationStore(host.Journal);
+        collaboration = new CollaborationService(collaborationStore,
+            new WorkerCollaborationWorkflowGateway(host, scheduler, collaborationStore),
+            new StoreCollaborationCommunicationGate(communication), events, communication);
+        var mainVersion = detailedMain ? ConversationAgentHarness.ToolContextProjectionVersion
+            : genericMain ? ConversationAgentHarness.ContextContributionVersion : ConversationWorkflowModule.DefinitionVersion;
+        var main = await host.SubmitAsync(new("feature-main", "feature-main-chat", "feature-lead",
+            ConversationWorkflowModule.DefinitionId, mainVersion,
+            "Coordinate the bounded feature fixture.", null, Element(new { projectId = project, workingDirectory = root })), null, default);
+        Check(main.Submission.DefinitionVersion == mainVersion && main.Submission.ProjectId == project &&
+            main.Submission.Input.GetProperty("workingDirectory").GetString() == root,
+            "the persisted selected Main edition carries its exact project and absolute working directory");
+        if (genericMain || detailedMain)
+        {
+            Check(NativeConversationEditionPolicy.IsSupportedSavedMain(main.Submission) &&
+                !NativeConversationEditionPolicy.IsSupportedSavedMain(main.Submission with { ParentRunId = "foreign-parent" }) &&
+                !NativeConversationEditionPolicy.IsSupportedSavedMain(main.Submission with
+                    { Caller = new(EventActorKind.Service, "cerebral.collaboration") }) &&
+                !NativeConversationEditionPolicy.IsSupportedSavedMain(main.Submission with { DefinitionVersion = mainVersion + "-unsupported" }) &&
+                !NativeConversationEditionPolicy.IsSupportedEdition(main.Submission.DefinitionId, main.Submission.DefinitionVersion),
+                "only the actual owner Main admits its exact selected edition without widening helper editions");
+            models.Script.Enqueue("""{"action":"coordinate","instruction":"Coordinate one bounded fixture helper."}""");
+            main = await host.Runtime.RunAsync(main.Id);
+            Check(main.Status == WorkflowStatus.Waiting && main.WaitingForRunIds.Count == 1 &&
+                main.State.TryGetProperty("pendingCollaboration", out _),
+                "the actual selected Main reaches its saved owned-Coordinator wait");
+            var genericCoordinator = host.Store.Get(main.WaitingForRunIds.Single());
+            Check(genericCoordinator.Submission.DefinitionVersion == ConversationWorkflowModule.DefinitionVersion &&
+                genericCoordinator.Submission.ProjectId == project &&
+                genericCoordinator.Submission.Input.GetProperty("projectId").GetString() == project &&
+                genericCoordinator.Submission.Input.GetProperty("workingDirectory").GetString() == root,
+                "the actual owned gateway persists the selected Main's directory in the default-edition Coordinator");
+            var wrongProject = false;
+            try { _ = CoordinationWorkflowBinding.CollaborationDirectory(main.Submission, "foreign-project", null); }
+            catch (UnauthorizedAccessException) { wrongProject = true; }
+            var wrongTarget = genericCoordinator.Submission with
+            {
+                Input = Element(new { projectId = project, workingDirectory = Path.Combine(root, "other-directory") })
+            };
+            var genericWrongTargetRefused = false;
+            try { _ = CoordinationWorkflowBinding.CollaborationDirectory(main.Submission, project, wrongTarget); }
+            catch (WorkflowConflictException) { genericWrongTargetRefused = true; }
+            var unbound = main.Submission with { Input = Element(new { projectId = project }) };
+            var explicitlyUnbound = main.Submission with
+            {
+                Input = Element(new { projectId = project, workingDirectory = (string?)null })
+            };
+            Check(wrongProject && genericWrongTargetRefused &&
+                CoordinationWorkflowBinding.CollaborationDirectory(unbound, project, null) is null &&
+                CoordinationWorkflowBinding.CollaborationDirectory(explicitlyUnbound, project, null) is null &&
+                CoordinationWorkflowBinding.CollaborationDirectory(
+                    main.Submission with { ParentRunId = "foreign-parent" }, project, null) is null &&
+                CoordinationWorkflowBinding.CollaborationDirectory(
+                    main.Submission with { Caller = new(EventActorKind.Service, "cerebral.collaboration") }, project, null) is null,
+                "selected Main propagation retains project, bound-target and null-source refusal");
+            models.Script.Enqueue("""{"action":"delegate","assignments":[{"profileId":"feature-helper","profileRevision":1,"instruction":"Wait for one bounded fixture decision."}]}""");
+            genericCoordinator = await host.Runtime.RunAsync(genericCoordinator.Id);
+            Check(genericCoordinator.Status == WorkflowStatus.Waiting && genericCoordinator.WaitingForRunIds.Count == 1,
+                "the real default-edition Coordinator delegates one owned helper");
+            var genericChild = host.Store.Get(genericCoordinator.WaitingForRunIds.Single());
+            Check(genericChild.Submission.ProjectId == project &&
+                genericChild.Submission.Input.GetProperty("projectId").GetString() == project &&
+                genericChild.Submission.Input.GetProperty("workingDirectory").GetString() == root,
+                "the actual helper persists the same project and inherited directory");
+            await using var ordinaryTools = new ToolDispatcher(config.Get, stateDirectory: root);
+            var dispatcher = new CommandDispatcher(state, config, unusedRuntime, scheduler, ordinaryTools,
+                events, workflows: host, collaboration: collaboration);
+            var directory = await dispatcher.ExecuteAsync(new("collaboration.workflow.directory",
+                Element(new { mainConversationId = main.Submission.ConversationId, request = new { limit = 8 } }), null));
+            Check(directory.Success && AgentDirectoryContract.ParseRead(directory.Data).Items.Count == 2,
+                "the normal owned directory accepts the actual selected Main and its two contexts");
+            var foreignDirectory = await dispatcher.ExecuteAsync(new("collaboration.workflow.directory",
+                Element(new { mainConversationId = "foreign-main", request = new { limit = 8 } }), null));
+            Check(!foreignDirectory.Success, "the normal directory still refuses a foreign Main");
+            main = host.Store.Get(main.Id);
+            var staleOwnerMessage = false;
+            try { _ = host.OwnerMessage(new("stale-generic-owner-message", main.Id, main.Revision - 1,
+                "Report the current work."), null); }
+            catch (InvalidOperationException) { staleOwnerMessage = true; }
+            var wrongRoleMessage = false;
+            try { _ = host.OwnerMessage(new("coordinator-owner-message", genericCoordinator.Id, genericCoordinator.Revision,
+                "Report the current work."), null); }
+            catch (UnauthorizedAccessException) { wrongRoleMessage = true; }
+            var ownerMessage = new WorkflowOwnerMessageRequest("generic-owner-message", main.Id, main.Revision,
+                "Report what the helper is doing without cancelling it.");
+            var receipt = host.OwnerMessage(ownerMessage, null);
+            Check(staleOwnerMessage && wrongRoleMessage && receipt.RunId == main.Id &&
+                host.OwnerMessage(ownerMessage, null) == receipt &&
+                !host.Store.Get(genericChild.Id).IsTerminal,
+                "the current selected Main accepts one owner message while stale and non-Main sources refuse");
+            return checks;
+        }
+        var coordinate = effects.Commands.Single(x => x.Descriptor.Id == WorkerWorkflowEffects.OwnedCoordinateCommand);
+        var coordinateArgs = Element(new { requestId = "feature-owned-coordinate", instruction = "Coordinate one passive helper." });
+        main = host.Store.TryClaim(main.Id)!;
+        main = host.Store.ApplyStep(main.Id, main.Revision, new(WorkflowContract.EmptyObject,
+            new InvokeWorkflowCommand(coordinate.Descriptor.Id, 1, coordinateArgs)), coordinate.Descriptor);
+        main = host.Store.DispatchEffect(main.Id, main.Revision);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var coordinated = await coordinate.ExecuteAsync(new(main.Effect!.Id, main.Submission, coordinateArgs) { RunId = main.Id }, default);
+        Check(coordinated.State == WorkflowEffectState.Succeeded, "saved Main action enters the actual owned collaboration gateway");
+        var coordinateData = coordinated.Data!.Value.Deserialize<WorkerWorkflowEffects.ToolData>(CerebralJson.Options)!;
+        using var coordinateBody = JsonDocument.Parse(coordinateData.Content);
+        var coordinator = host.Store.Get(coordinateBody.RootElement.GetProperty("targetRunId").GetString()!);
+        var attempt = collaborationStore.Get(coordinateBody.RootElement.GetProperty("taskId").GetString()!);
+        Check(attempt.SourceRunId == main.Id && attempt.TargetRunId == coordinator.Id &&
+            host.OwnedContexts.Owner(coordinator.Submission.ConversationId)?.MainConversationId == main.Submission.ConversationId,
+            "Coordinator target joins the genuine saved Main and collaboration attempt");
+        Check(coordinator.Submission.DefinitionVersion == ConversationWorkflowModule.DefinitionVersion &&
+            coordinator.Submission.ProjectId == project &&
+            coordinator.Submission.Input.GetProperty("projectId").GetString() == project &&
+            coordinator.Submission.Input.GetProperty("workingDirectory").GetString() == root,
+            "the owned Coordinator persists the Main source's exact project and working directory");
+        var wrongProjectRefused = false;
+        try { _ = CoordinationWorkflowBinding.CollaborationDirectory(main.Submission, "foreign-project", null); }
+        catch (UnauthorizedAccessException) { wrongProjectRefused = true; }
+        Check(wrongProjectRefused, "source working directory cannot cross the saved project boundary");
+        var wrongTargetDirectory = coordinator.Submission with
+        {
+            Input = Element(new { projectId = project, workingDirectory = Path.Combine(root, "other-directory") })
+        };
+        var wrongTargetRefused = false;
+        try { _ = CoordinationWorkflowBinding.CollaborationDirectory(main.Submission, project, wrongTargetDirectory); }
+        catch (WorkflowConflictException) { wrongTargetRefused = true; }
+        Check(wrongTargetRefused, "an already-bound target cannot adopt a different source directory");
+        var unboundSource = main.Submission with { Input = Element(new { projectId = project }) };
+        var unboundDirectory = CoordinationWorkflowBinding.CollaborationDirectory(unboundSource, project, null);
+        var nullDirectorySource = main.Submission with
+        {
+            Input = Element(new { projectId = project, workingDirectory = (string?)null })
+        };
+        var unboundHelper = CoordinationWorkflowBinding.Read(state.Get<AgentProfile>("agent", "feature-helper")!, project)
+            .InheritConversationWorkingDirectory(unboundSource);
+        Check(unboundDirectory is null &&
+            CoordinationWorkflowBinding.CollaborationDirectory(nullDirectorySource, project, null) is null &&
+            !unboundHelper.Input.TryGetProperty("workingDirectory", out _),
+            "missing or null source directory does not invent a Coordinator or helper working directory");
+        host.Store.CompleteEffect(main.Id, main.Effect.Id, coordinated,
+            Math.Max(1, (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds));
+        models.Script.Enqueue("""{"action":"delegate","assignments":[{"profileId":"feature-helper","profileRevision":1,"instruction":"Wait for a bounded fixture decision."}]}""");
+        coordinator = await host.Runtime.RunAsync(coordinator.Id);
+        Check(coordinator.Status == WorkflowStatus.Waiting && coordinator.WaitingForRunIds.Count == 1,
+            "actual Conversation delegation admits a real Waiting child barrier");
+        var childId = coordinator.WaitingForRunIds.Single();
+        var child = host.Store.Get(childId);
+        Check(child.Submission.ProjectId == project &&
+            child.Submission.Input.GetProperty("projectId").GetString() == project &&
+            child.Submission.Input.GetProperty("workingDirectory").GetString() == root,
+            "the delegated helper persists the same owned project and inherited working directory");
+        var accepted = coordinator.Submission.SettingsSnapshot.Clone();
+        var caller = new FeatureCaller(main.Submission.ConversationId);
+        PluginFeatureProposalV1 Proposal(string key) => PluginFeatureContractV1.CreateProposal(key,
+            new(caller.Identity.ChatGeneration, main.Submission.ConversationId), FeatureFixturePlugin.TaskRequirement,
+            Element(new { requestId = key, action = "list", limit = 1 }));
+        var first = Proposal("feature-list-original");
+        var unscoped = false;
+        try
+        {
+            using var invalid = host.PluginFeatures.EnterServiceCallback("feature.task-provider", "1.0.0", "legacy",
+                new object(), new WorkerPluginFeatureLifetime(), new(state.Get<AgentProfile>("agent", "feature-lead")!,
+                    coordinator.Submission.ConversationId, coordinator.Submission.RequestId, EffectId: "fabricated-public-effect"));
+        }
+        catch (UnauthorizedAccessException) { unscoped = true; }
+        Check(unscoped && transport.Executions == 0,
+            "public context/profile/effect values cannot mint an absent private service callback scope");
+        var denied = false;
+        try { await host.PluginFeatures.ProposeAsync(caller, first, default); }
+        catch (UnauthorizedAccessException) { denied = true; }
+        Check(denied && host.Store.Get(coordinator.Id).PendingHostCommand is null && transport.Executions == 0,
+            "mere process/chat attribution cannot replace the exact host action commitment");
+        caller.Commit(first);
+        if (relay)
+        {
+            var relayRefused = false;
+            try { await host.PluginFeatures.ProposeAsync(caller, first, default); }
+            catch (NotSupportedException) { relayRefused = true; }
+            Check(relayRefused && host.Store.Get(coordinator.Id).PendingHostCommand is null && transport.Executions == 0,
+                "a genuinely admitted matching relay configuration refuses this direct-native-only feature before command/provider dispatch");
+            return checks;
+        }
+        var queued = await host.PluginFeatures.ProposeAsync(caller, first, default);
+        Check(queued.Status == "queued-for-dispatch" && queued.Admission?.RunId == coordinator.Id && caller.Dispatches == 0,
+            "proposal atomically queues the existing registered command without claiming provider admission");
+        var retry = new FeatureCaller(main.Submission.ConversationId);
+        var recovered = await host.PluginFeatures.ProposeAsync(retry, first, default);
+        Check(recovered.Admission == queued.Admission && retry.Stored == 1 && retry.Dispatches == 0,
+            "lost-first-reply retry recovers original identity before a new commitment/provider admission");
+        var divergent = PluginFeatureContractV1.CreateProposal(first.IntentKey, first.ExpectedChat, first.Requirement,
+            Element(new { requestId = first.IntentKey, action = "list", limit = 2 }));
+        var conflict = false;
+        try { await host.PluginFeatures.ProposeAsync(retry, divergent, default); }
+        catch (WorkflowConflictException) { conflict = true; }
+        Check(conflict && host.Store.Get(coordinator.Id).HostCommands!.Count == 1 && transport.Executions == 0,
+            "same stable intent with changed client input refuses without a second command or provider call");
+        coordinator = await host.Runtime.RunAsync(coordinator.Id);
+        var lookup = new PluginFeatureIntentLookupV1(1, first.IntentKey, first.ProposalSha256, first.ExpectedChat);
+        var completed = await host.PluginFeatures.InspectIntentAsync(retry, lookup, default);
+        Check(completed.Status == "succeeded" && completed.OriginalOutcome == "succeeded" && completed.Output is not null &&
+            caller.Dispatches == 1 && transport.Executions == 1 && caller.LastEffect == queued.Admission!.EffectId &&
+            coordinator.Status == WorkflowStatus.Waiting && coordinator.WaitingForRunIds.SequenceEqual([childId]) &&
+            JsonElement.DeepEquals(accepted, coordinator.Submission.SettingsSnapshot),
+            "real registered task handler consumes original authority once and atomically restores the unchanged barrier/pin");
+        var cancelProposal = Proposal("feature-list-cancel"); caller.Commit(cancelProposal);
+        var pending = await host.PluginFeatures.ProposeAsync(caller, cancelProposal, default);
+        var cancelled = await host.PluginFeatures.RequestCancellationAsync(retry,
+            new(1, cancelProposal.IntentKey, cancelProposal.ProposalSha256, cancelProposal.ExpectedChat), default);
+        Check(cancelled.Status == "rejected" && cancelled.OriginalOutcome == "rejected-before-dispatch" &&
+            transport.Executions == 1 && !host.Store.Get(childId).CancelRequested &&
+            host.Store.Get(coordinator.Id).WaitingForRunIds.SequenceEqual([childId]),
+            "invocation cancellation before dispatch has positive no-dispatch evidence and never cancels children");
+        var staleProposal = Proposal("feature-list-stale"); caller.Commit(staleProposal);
+        await host.PluginFeatures.ProposeAsync(caller, staleProposal, default);
+        caller.Current = false;
+        var refused = await host.Runtime.RunAsync(coordinator.Id);
+        Check(refused.Status == WorkflowStatus.Waiting && transport.Executions == 1 &&
+            (await host.PluginFeatures.InspectIntentAsync(retry,
+                new(1, staleProposal.IntentKey, staleProposal.ProposalSha256, staleProposal.ExpectedChat), default)).Status == "rejected",
+            "retired native source refuses the queued original before provider I/O");
+        plugins.Dispose();
+        var afterRetirement = await host.PluginFeatures.InspectIntentAsync(retry, lookup, default);
+        var replay = await host.PluginFeatures.ProposeAsync(retry, first, default);
+        Check(afterRetirement.Admission == completed.Admission && afterRetirement.Output is not null &&
+            replay.Admission == completed.Admission && transport.Executions == 1,
+            "stored terminal original provider/schema/result stay readable after provider retirement with no retarget/replay");
+        return checks;
+    }
+
+    // Explicitly synthetic immutable observation values exercise the actual data-only projector.
+    // They are never inserted into a journal, retagged as native results or treated as admissions.
+    private static int PluginFeatureReceiptProjection()
+    {
+        var original = ProjectionReceipt();
+        var toolData = Element(new WorkerWorkflowEffects.ToolData("feature.echo", "{}", false,
+            new(ToolExecutionOutcome.Succeeded, "feature.provider", RequestId: "synthetic-effect", State: "completed")));
+        var checks = 0;
+        foreach (var state in new[] { WorkflowEffectState.Unknown, WorkflowEffectState.Failed, WorkflowEffectState.Succeeded })
+        {
+            var observed = new WorkflowHostCommandObservation(original, state, null, new(state, toolData));
+            var projected = WorkerPluginFeatureAdmission.ProjectOriginalReceipt(observed, new string('d', 64));
+            var expected = state == WorkflowEffectState.Unknown ? "unknown" : state == WorkflowEffectState.Failed ? "failed" : "succeeded";
+            if (projected.Status != expected || projected.OriginalOutcome != expected ||
+                (projected.Output is not null) != (state == WorkflowEffectState.Succeeded))
+                throw new InvalidOperationException("Nested tool success must not override the durable host outcome or admit unusable typed data.");
+            checks++;
+        }
+        return checks;
+    }
+
+    private static WorkflowHostCommandReceipt ProjectionReceipt()
+    {
+        var operation = FeatureFixturePlugin.Operation;
+        var provenance = Element(new { schemaVersion = 1, providerRuntime = "service", providerId = "feature.provider",
+            providerVersion = "1.0.0", providerGeneration = "synthetic-generation", providerFingerprint = new string('a', 64),
+            operation, targetKind = "tool", targetId = "feature.echo", targetVersion = 1, mappingSha256 = new string('b', 64),
+            outputSchema = FeatureFixturePlugin.Schema, consumerRuntime = "desktop", consumerId = "feature.consumer",
+            mainConversationId = "synthetic-main" });
+        return new WorkflowHostCommandReceipt("synthetic-request", "synthetic-scope", "synthetic-origin",
+            "synthetic-intent", "synthetic-run", "synthetic-effect", 2, DateTimeOffset.UnixEpoch)
+            { IntentSha256 = new string('c', 64), HostProvenance = provenance };
+    }
+
+    // Actual standard ToolAsync produces and persists both outcomes. Only the admission header
+    // passed to the pure projector is synthetic; it is never stored as a real host admission.
+    private static async Task<int> PluginFeatureToolOutcomeProjectionAsync(string root)
+    {
+        var state = new StateStore(root); var config = new Configuration(state);
+        var settings = config.Get(); settings.DefaultModelId = "outcome-model"; settings.DefaultModelWorkerId = "local"; config.Save(settings);
+        var profile = new AgentProfile { Id = "outcome-helper", Role = "helper", ModelId = "outcome-model",
+            FollowsDefaultModel = false, FollowsModelBudgets = false, ContextTokens = 8192, ResponseTokens = 512,
+            AutomaticCompaction = false, AllowedTools = ["feature.echo"], Capabilities = ["files"], AllowedRoots = [root] };
+        state.Put("agent", profile.Id, profile);
+        state.Put("model", profile.ModelId, new ModelRecord { Id = profile.ModelId, Path = Path.Combine(root, "never-loaded.gguf"),
+            AutomaticContextSizing = false, ContextTokens = 8192, MaximumContextTokens = 8192, RecommendedContextTokens = 8192 });
+        var tools = new FeatureOutcomeTools(); var effects = new WorkerWorkflowEffects(state, config, new Models(), tools);
+        var handler = effects.Commands.Single(x => x.Descriptor.Id == WorkerWorkflowEffects.ToolCommand);
+        var store = new WorkflowStore(new EventJournal(state.EngineDatabasePath));
+        var snapshot = await WorkerExecutionSnapshot.CaptureAsync(state, profile, config, tools,
+            [new(WorkerWorkflowEffects.ModuleId, WorkerWorkflowEffects.ModuleVersion, true, [])], default);
+        var checks = 0;
+        foreach (var followUp in new[] { false, true })
+        {
+            tools.InvalidFollowUp = followUp;
+            var id = followUp ? "outcome-follow-up-refused" : "outcome-confirmed-success";
+            var run = store.Submit(new(id, id + "-chat", profile.Id, "fixture:feature-tool", "1.0.0", "Controlled tool outcome.", null,
+                WorkflowContract.EmptyObject, snapshot));
+            run = store.TryClaim(run.Id)!;
+            var arguments = Element(new WorkerWorkflowEffects.ToolArguments("feature.echo", WorkflowContract.EmptyObject));
+            run = store.ApplyStep(run.Id, run.Revision, new(WorkflowContract.EmptyObject,
+                new InvokeWorkflowCommand(handler.Descriptor.Id, 1, arguments)), handler.Descriptor);
+            run = store.DispatchEffect(run.Id, run.Revision, 1);
+            var result = await handler.ExecuteAsync(new(run.Effect!.Id, run.Submission, arguments) { RunId = run.Id }, default);
+            store.CompleteEffect(run.Id, run.Effect.Id, result, 1);
+            var saved = store.GetEffectResult(run.Id, run.Effect.Id)!;
+            var data = saved.Data!.Value.Deserialize<WorkerWorkflowEffects.ToolData>(CerebralJson.Options)!;
+            var originalBytes = saved.Data.Value.GetRawText();
+            var observed = new WorkflowHostCommandObservation(ProjectionReceipt(), saved.State, null, saved);
+            var projected = WorkerPluginFeatureAdmission.ProjectOriginalReceipt(observed, new string('d', 64));
+            var expected = followUp ? "failed" : "succeeded";
+            if (projected.Status != expected || projected.OriginalOutcome != expected ||
+                (projected.Output is not null) != !followUp || data.Evidence?.Outcome != ToolExecutionOutcome.Succeeded ||
+                store.GetEffectResult(run.Id, run.Effect.Id)!.Data!.Value.GetRawText() != originalBytes || tools.Executions != (followUp ? 2 : 1))
+                throw new InvalidOperationException("Actual tool outcome/follow-up failure must remain authoritative without changing provider evidence or replay.");
+            checks++;
+        }
+        return checks;
+    }
+
+    private sealed class FeatureOutcomeTools : IToolDispatcher
+    {
+        public int Executions;
+        public bool InvalidFollowUp;
+        public Task<IReadOnlyList<ToolDescriptor>> ListAsync(AgentProfile profile, CancellationToken token) =>
+            Task.FromResult<IReadOnlyList<ToolDescriptor>>([new("feature.echo", "Controlled tool provider", FeatureFixturePlugin.Schema, "files")]);
+        public Task<ToolResult> ExecuteAsync(ToolCall call, ToolExecutionContext context, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested(); Executions++;
+            return Task.FromResult(new ToolResult(true, "{}", Generation: InvalidFollowUp
+                ? new("invalid\0follow-up", "feature.echo", WorkflowContract.EmptyObject) : null)
+                { Evidence = new(ToolExecutionOutcome.Succeeded, "feature.provider", RequestId: context.EffectId, State: "completed") });
+        }
+    }
+
+    private sealed class FeatureCaller(string conversation) : IWorkerPluginFeatureCaller
+    {
+        public WorkerPluginFeatureCallerIdentity Identity { get; } = new("desktop", "feature.consumer", "1.0.0", "fixture-generation",
+            "fixture-feature-origin", conversation, "fixture-chat-generation", "1");
+        public CancellationToken Lifetime => CancellationToken.None;
+        public bool Current = true;
+        public bool IsCurrent => Current;
+        private string? intent, digest;
+        public int Dispatches, Stored;
+        public string? LastEffect;
+        public void Commit(PluginFeatureProposalV1 value) { intent = value.IntentKey; digest = value.ProposalSha256; }
+        public void RequireCurrent() { if (!Current) throw new UnauthorizedAccessException("Fixture source retired."); }
+        public void RequireProposal(string key, string sha) { RequireCurrent(); if (intent != key || digest != sha) throw new UnauthorizedAccessException("Fixture action was not committed."); }
+        public void AcknowledgeStoredIntent() => Stored++;
+        public void AcknowledgeProviderDispatch(string requestId, string runId, string effectId)
+        { RequireCurrent(); Dispatches++; LastEffect = effectId; }
+    }
+    private sealed class FeatureNeverExecutor : IAgentExecutor
+    {
+        public Func<SubmitJobRequest, AgentJob>? SubmitHelper { get; set; }
+        public Func<bool>? ForegroundPending { get; set; }
+        public Task RunAsync(AgentJob job, CancellationToken token) =>
+            throw new InvalidOperationException("The feature fixture never starts the legacy executor.");
+    }
+    private sealed class FeatureTaskTools(string space) : IToolDispatcher
+    {
+        public int Executions;
+        private static JsonElement Fields(params string[] names) => Element(new
+            { type = "object", properties = names.ToDictionary(x => x, _ => new { type = "string" }) });
+        private static JsonElement TaskSchema()
+        {
+            var fields = new Dictionary<string, object>
+            {
+                ["action"] = new { type = "string", @enum = new[] { "create", "configureWorkflow", "claim", "claimNext", "submit",
+                    "reviewAccept", "reviewChanges", "recover", "reopen", "authorizeIndependent", "move", "dependencyAdd", "dependencyRemove", "list" } },
+                ["workflow"] = Fields("projectId", "planTaskId", "coordinatorTaskId", "kind", "acceptanceCriteria"),
+                ["submission"] = Fields("fullTask", "attemptId", "evidence"), ["review"] = Fields("submission", "attemptId", "verifiedEvidenceIds"),
+                ["selection"] = Element(new { type = "object", properties = new { projectId = new { type = "string" }, plan = Fields("namespace", "recordType", "recordId", "revision") } }),
+                ["limit"] = new { type = "integer", minimum = 1, maximum = 8 }
+            };
+            foreach (var field in new[] { "namespace", "taskId", "expectedRevision", "idempotencyKey", "participantTaskId", "attemptId", "beforeTaskId", "afterSiblingTaskId", "dependencyId" })
+                fields[field] = new { type = "string" };
+            return Element(new { type = "object", properties = fields });
+        }
+        private readonly ToolDescriptor[] descriptors = [new("mcp.cortex.cortex_task", "Synthetic task metadata", TaskSchema(), "mcp.cortex"),
+            new("mcp.cortex.cortex_read", "Synthetic exact-read metadata", Fields("namespace", "recordType", "recordId", "revision"), "mcp.cortex")];
+        public Task<IReadOnlyList<ToolDescriptor>> ListAsync(AgentProfile profile, CancellationToken token) => Task.FromResult<IReadOnlyList<ToolDescriptor>>(descriptors);
+        public Task<ToolResult> ExecuteAsync(ToolCall call, ToolExecutionContext context, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (call.Name != "mcp.cortex.cortex_task" || call.Arguments.GetProperty("action").GetString() != "list")
+                throw new InvalidOperationException("The feature fixture permits only its fixed synthetic read.");
+            var authority = context.TaskWorkflowAuthority ?? throw new UnauthorizedAccessException("Actual task authority required.");
+            authority.RequireDescriptor(descriptors[0]); authority.ConsumeDispatch("cortex_task", call.Arguments, context);
+            Executions++;
+            return Task.FromResult(new ToolResult(true, Element(new { structuredContent = new
+                { effectiveNamespaces = new[] { space }, items = Array.Empty<object>() } }).GetRawText()));
+        }
+    }
     private static string Text(ContextWindow window) => string.Join('\n', window.Contributions.SelectMany(x => x.Messages)
         .SelectMany(x => x.Content).OfType<TextContentPart>().Select(x => x.Text));
     private sealed class Tools : IToolDispatcher
@@ -614,6 +1098,153 @@ public static class WorkflowConversationEffectsTests
         public Task<ToolResult> ExecuteAsync(ToolCall call, ToolExecutionContext context, CancellationToken token)
         { Executions++; throw new InvalidOperationException("Lookup must not execute tools."); }
     }
+    private static async Task<int> StructuredRejectionEffectsAsync(string root)
+    {
+        var checks = 0;
+        void Check(bool condition, string label)
+        { if (!condition) throw new InvalidOperationException("Structured rejection effects: " + label); checks++; }
+        var store = new StateStore(Path.Combine(root, "data"));
+        var configuration = new Configuration(store);
+        _ = configuration.Get();
+        var profile = new AgentProfile
+        {
+            Id = "rejection-owner", Name = "Fixture owner", ModelId = "rejection-fixture",
+            FollowsModelBudgets = false, ContextTokens = 8192, ResponseTokens = 512,
+            ReasoningMode = "on", ReasoningTokens = 128, AutomaticCompaction = false,
+            TaskBudgetPolicy = new(1, 8192, 512, false), AllowedRoots = [root], AllowedTools = [], Capabilities = []
+        };
+        store.Put("agent", profile.Id, profile);
+        store.Put("model", profile.ModelId, new ModelRecord
+        {
+            Id = profile.ModelId, Path = Path.Combine(root, "fixture.gguf"), AutomaticContextSizing = false,
+            ContextTokens = 8192, MaximumContextTokens = 8192, RecommendedContextTokens = 8192
+        });
+        var tools = new Tools();
+        await using var meter = new ModelRuntime(store, configuration.Get, new EventHub());
+        var workflows = new WorkflowStore(new EventJournal(store.EngineDatabasePath));
+        async Task<(WorkflowCommandResult Result, RegisteredReasoningIntegrationChecks.ProtocolComposition Fixture)> Execute(
+            string id, int commandVersion, string edition, bool generic = false)
+        {
+            var fixture = new RegisteredReasoningIntegrationChecks.ProtocolComposition(meter, profile.ModelId);
+            try
+            {
+                var bridge = new WorkerWorkflowEffects(store, configuration,
+                    generic ? new RejectionShapedGenericAdapter() : fixture.Adapter, tools);
+                var snapshot = await WorkerExecutionSnapshot.CaptureAsync(store, profile, configuration, tools,
+                    [new(WorkerWorkflowEffects.ModuleId, WorkerWorkflowEffects.ModuleVersion, true, [])], default);
+                var run = workflows.Submit(new(id, id + "-chat", profile.Id, ConversationWorkflowContract.DefinitionId,
+                    edition, "Fixed public fixture request", null, Element(new { }), snapshot,
+                    Caller: new(EventActorKind.User, "owner")));
+                var args = Element(new WorkerWorkflowEffects.GenerateArguments(
+                    [new("user", [new TextContentPart("fixed fixture")])],
+                    ResponseLimit: 512, ResponseSchema: Element(new { type = "object" }),
+                    Context: new(0, 0, []), ContextLimit: 8192));
+                var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(
+                    JsonSerializer.SerializeToUtf8Bytes(args, new JsonSerializerOptions(CerebralJson.Options) { WriteIndented = false })));
+                var state = Element(new
+                {
+                    phase = "model", structuredRejectionRepair = new { schemaVersion = 1, runId = run.Id },
+                    pendingOwnerReplyRequestId = (string?)null, pendingArguments = (object?)null,
+                    pendingTaskBudgetGeneration = new { schemaVersion = 1, runId = run.Id,
+                        commandVersion, argumentsSha256 = digest }
+                });
+                var handler = bridge.Commands.Single(command => command.Descriptor.Id == WorkerWorkflowEffects.GenerateCommand &&
+                    command.Descriptor.Version == commandVersion);
+                run = workflows.TryClaim(run.Id)!;
+                run = workflows.ApplyStep(run.Id, run.Revision,
+                    new(state, new InvokeWorkflowCommand(WorkerWorkflowEffects.GenerateCommand, commandVersion, args)), handler.Descriptor);
+                run = workflows.DispatchEffect(run.Id, run.Revision);
+                var result = await handler.ExecuteAsync(new(run.Effect!.Id, run.Submission, args) { RunId = run.Id }, default);
+                return (result, fixture);
+            }
+            catch { await fixture.DisposeAsync(); throw; }
+        }
+        var known = await Execute("known-native-rejection", 5, ConversationAgentHarness.StructuredRejectionRepairVersion);
+        await using (known.Fixture)
+        {
+            var data = known.Result.Data!.Value.Deserialize<WorkerWorkflowEffects.GenerationData>(CerebralJson.Options)!;
+            Check(known.Result.State == WorkflowEffectState.Failed &&
+                data is { Generation.Finish: ModelGenerationFinish.Unknown, Generation.Text.Length: 0,
+                    OutputOmitted: false, Context.Status: ContextProjectionStatus.Ready } &&
+                data.Generation.GeneratedTokens == 7 && data.Generation.EvaluatedTokens == 3 &&
+                data.Generation.PromptCache is null && data.Context.Metadata == data.Prepared &&
+                known.Fixture.Protocol.Pool.AvailableCount == 1 && known.Fixture.Service.Observe().ActiveCallbacks == 0,
+                "only new accepted task-budget effect promotes actual fully settled native JSON rejection, preserving safe payload/usage");
+        }
+        var old = await Execute("old-command-rejection", 4, ConversationAgentHarness.StructuredRejectionRepairVersion);
+        await using (old.Fixture)
+            Check(old.Result.State == WorkflowEffectState.Unknown &&
+                old.Result.Data!.Value.GetProperty("generation").GetProperty("text").GetString() == "",
+                "version four retains the original Unknown behavior even on the new edition");
+        var wrongEdition = await Execute("wrong-edition-rejection", 5, ConversationAgentHarness.ContextContributionVersion);
+        await using (wrongEdition.Fixture)
+            Check(wrongEdition.Result.State == WorkflowEffectState.Failed && wrongEdition.Result.Data is null &&
+                wrongEdition.Fixture.Protocol.Generated is null,
+                "old accepted edition cannot invoke the new command or acquire native generation proof");
+        var external = await Execute("generic-rejection-shaped-error", 5, ConversationAgentHarness.StructuredRejectionRepairVersion, generic: true);
+        await using (external.Fixture)
+            Check(external.Result.State == WorkflowEffectState.Unknown && external.Fixture.Protocol.Generated is null,
+                "generic Unknown with identical safe error text never gains native rejection authority");
+
+        // Final cleanup is exercised with real native-parser/registry/configured preparations.
+        // These are deterministic HTTP fixtures, not native inference or business-run retries.
+        foreach (var knownReadinessFailure in new[] { true, false })
+        {
+            await using var fixture = new RegisteredReasoningIntegrationChecks.ProtocolComposition(meter, profile.ModelId);
+            var cleanup = new WorkflowGenerationCleanup();
+            var prepared = await cleanup.Track(fixture.Adapter).PrepareAsync(new(profile.ModelId,
+                [new("user", [new TextContentPart("fixed fixture")])], 8192, 512,
+                ResponseSchema: Element(new { type = "object" })) { ReasoningTokens = 128 }, default);
+            ModelGenerationResult? actual = null;
+            var result = await cleanup.RunPreparedAsync(prepared, async () =>
+            {
+                actual = await prepared.GenerateAsync(null, default);
+                var projection = new WorkerWorkflowEffects.GenerationData(actual with { PromptCache = null },
+                    prepared.Metadata, 1, null, Context: new(ContextProjectionStatus.Ready, 0, 0, [], [], prepared.Metadata));
+                cleanup.CaptureGeneration(prepared, actual, projection, new(0, 0, []));
+                return new(WorkflowEffectState.Unknown, Element(projection), Error: actual.Error);
+            });
+            Check(!cleanup.CanClassifyKnownOutputRejection(result, default),
+                "prepared settlement alone cannot classify before readiness cleanup");
+            result = cleanup.DisposeReadiness(null, result);
+            Check(actual?.PromptCache is not null && cleanup.CanClassifyKnownOutputRejection(result, default) &&
+                !cleanup.CanClassifyKnownOutputRejection(result with { Data = Element(new { generation = actual }) }, default),
+                "raw result identity survives only the exact host PromptCache-null projection");
+            Exception failure = knownReadinessFailure
+                ? new RegisteredNativeReadinessException(new IOException("fixed fixture readiness failure"),
+                    new("fixture-attempt", profile.ModelId, RegisteredNativeReadinessStage.Release,
+                        RegisteredNativeReadinessCleanup.KnownResident, "fixture-accounting", "fixture-runtime",
+                        fixture.Protocol.InstanceId, null, [], true))
+                : new IOException("fixed fixture unconfirmed readiness cleanup");
+            result = cleanup.DisposeReadiness(new RejectionReadinessFailure(failure), result);
+            Check(result.State == WorkflowEffectState.Unknown &&
+                cleanup.CleanupUnconfirmed == !knownReadinessFailure &&
+                !cleanup.CanClassifyKnownOutputRejection(result, default),
+                knownReadinessFailure ? "known readiness failure vetoes promotion despite confirmed native release" :
+                    "unconfirmed readiness cleanup vetoes promotion despite confirmed native release");
+        }
+        return checks;
+    }
+
+    private sealed class RejectionReadinessFailure(Exception error) : IDisposable
+    { public void Dispose() => throw error; }
+
+    private sealed class RejectionShapedGenericAdapter : IModelRuntimeAdapter
+    {
+        public ModelAdapterDescriptor Descriptor => LlamaPreparedReasoningGeneration.Adapter;
+        public Task<IPreparedModelGeneration> PrepareAsync(ModelGenerationRequest request, CancellationToken token) =>
+            Task.FromResult<IPreparedModelGeneration>(new GenericPreparation(request));
+        private sealed class GenericPreparation(ModelGenerationRequest request) : IPreparedModelGeneration
+        {
+            public PreparedModelMetadata Metadata { get; } = LlamaPreparedGeneration.ResolveBudget("generic-fixture",
+                LlamaPreparedReasoningGeneration.Adapter, request, 3, 8192, "Deterministic generic fixture, no native proof.");
+            public Task<ModelGenerationResult> GenerateAsync(Action<string>? onText, CancellationToken token) =>
+                Task.FromResult(new ModelGenerationResult(ModelGenerationFinish.Unknown, "", 7, 3,
+                    Error: "Reasoning did not return one structured JSON object; output was not adopted."));
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
     private sealed class Models : IModelRuntimeAdapter
     {
         public ModelAdapterDescriptor Descriptor { get; } = new("conversation-fixture", "1.0.0", ["text"]);
@@ -621,6 +1252,7 @@ public static class WorkflowConversationEffectsTests
         public int Generated;
         public int Disposed;
         public Func<CancellationToken, Task>? BeforePrepareAsync;
+        public Queue<string> Script { get; } = new();
         public async Task<IPreparedModelGeneration> PrepareAsync(ModelGenerationRequest request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested(); Last = request;
@@ -633,7 +1265,8 @@ public static class WorkflowConversationEffectsTests
             public PreparedModelMetadata Metadata { get; } = new("fixture", "conversation-fixture", "1.0.0", request.ModelId,
                 42, request.ContextLimit, request.ResponseLimit, "deterministic fixture");
             public Task<ModelGenerationResult> GenerateAsync(Action<string>? onText, CancellationToken token)
-            { token.ThrowIfCancellationRequested(); owner.Generated++; return Task.FromResult(new ModelGenerationResult(ModelGenerationFinish.Stop, "Fixture reply", 2, 42)
+            { token.ThrowIfCancellationRequested(); owner.Generated++; return Task.FromResult(new ModelGenerationResult(ModelGenerationFinish.Stop,
+                owner.Script.TryDequeue(out var scripted) ? scripted : "Fixture reply", 2, 42)
                 { PromptCache = new(42, 21, 21, 100) }); }
             public ValueTask DisposeAsync()
             { if (!disposed) { disposed = true; owner.Disposed++; } return ValueTask.CompletedTask; }

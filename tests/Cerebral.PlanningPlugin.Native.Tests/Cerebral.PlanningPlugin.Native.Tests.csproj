@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Cerebral.Desktop.Plugins/Cerebral.Desktop.Plugins.csproj" />
+    <ProjectReference Include="../../src/Cerebral.Contracts/Cerebral.Contracts.csproj" />
+    <ProjectReference Include="../../examples/Cerebral.PlanningPlugin/Native/Cerebral.PlanningPlugin.Native.csproj" />
+    <ProjectReference Include="../../examples/Cerebral.GoalCardPlugin/Cerebral.GoalCardPlugin.csproj" />
+    <None Include="../../examples/Cerebral.PlanningPlugin/Native/desktop-plugin.json" Link="planning-native-manifest.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../examples/Cerebral.GoalCardPlugin/desktop-plugin.json" Link="goal-card-manifest.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

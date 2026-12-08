@@ -382,7 +382,7 @@ public static class ProgrammingToolContextProjectionTests
         public WorkflowContextFacts Facts { get; } = new(new("fixture-run", "fixture-conversation", "fixture-profile",
             "pegasus.conversation:chat", definitionVersion, null, null), "helper", 1, "local", "fixture-installation") { ToolReceiptConsumer = new(1, true) };
         public string Root => Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "build", "Core", "OwnerQuiescence",
-            "ConversationProgress-sample-source", "InferenceStatsSummary"));
+            "ConversationProgress-01a12d3b", "InferenceStatsSummary"));
         public JsonElement? Prior { get; private set; }
         public ContextProviderSource? Active { get; private set; }
         public long? Revision { get; private set; }

@@ -17,7 +17,7 @@ internal sealed class ChatPluginInstallRuntime(StateStore store, WorkflowStore w
 {
     internal static ChatPluginInstallRuntime? ForExisting(StateStore store, EventHub events, Func<bool> fullAccess)
     {
-        var database = Path.Combine(store.DirectoryPath, "engine.db");
+        var database = store.EngineDatabasePath;
         // Match the existing WorkflowUiOrigin retained-store route; never create an engine database.
         return File.Exists(database) ? new(store, new WorkflowStore(new EventJournal(database)), events, fullAccess) : null;
     }

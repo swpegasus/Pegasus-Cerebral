@@ -354,7 +354,7 @@ internal sealed class AdapterRegistry
             throw new RegistryException("prepared_identity_mismatch");
     }
 
-    public class RegistryLease : IPreparedModelGeneration
+    public class RegistryLease : IPreparedModelGeneration, INativeOutputRejectionSource
     {
         private readonly AdapterRegistry registry;
         private readonly Entry entry;
@@ -371,6 +371,13 @@ internal sealed class AdapterRegistry
             PreparedModelMetadata validatedMetadata)
         { this.registry = registry; this.entry = entry; this.inner = inner; Binding = binding; Metadata = validatedMetadata; }
         public LeaseObservation Observe() { lock (leaseGate) return new(started, retired, disposeReturned, finish, cancellationConfirmed); }
+        public LlamaPreparedReasoningGeneration.OutputRejectionProof? ObserveOutputRejection()
+        {
+            lock (leaseGate)
+                return started && retired && disposeReturned && generation?.IsCompletedSuccessfully == true &&
+                    disposal?.IsCompletedSuccessfully == true
+                    ? (inner as INativeOutputRejectionSource)?.ObserveOutputRejection() : null;
+        }
         public Task<ModelGenerationResult> GenerateAsync(Action<string>? onText, CancellationToken token)
         {
             lock (leaseGate)
@@ -477,6 +484,9 @@ internal sealed class AdapterCommandDispatch(AdapterRegistry registry)
     public Task<ModelGenerationResult> GenerateAsync(Preparation handle, AdapterBinding admittedBinding,
         Action<string>? onText, CancellationToken token)
     { RequireOwned(handle, admittedBinding); return handle.Lease.GenerateAsync(onText, token); }
+    internal LlamaPreparedReasoningGeneration.OutputRejectionProof? ObserveOutputRejection(
+        Preparation handle, AdapterBinding admittedBinding)
+    { RequireOwned(handle, admittedBinding); return handle.Lease.ObserveOutputRejection(); }
     public ValueTask ReleaseAsync(Preparation handle, AdapterBinding admittedBinding)
     { RequireOwned(handle, admittedBinding); return handle.Lease.DisposeAsync(); }
     private void RequireOwned(Preparation handle, AdapterBinding binding)

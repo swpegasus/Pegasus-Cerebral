@@ -1,3 +1,4 @@
+using Cerebral.Engine.Workflows;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -40,16 +41,39 @@ public sealed partial class WorkflowStore
     }
 
     /// <summary>Applies one exact source guard and title CAS, or records a known immutable skip.</summary>
-    public SourceBoundConditionalRenameResult RenameConversationFromSource(SourceBoundConversationRenameGuard guard)
+    public SourceBoundConditionalRenameResult RenameConversationFromSource(SourceBoundConversationRenameGuard guard) =>
+        RenameConversationFromSourceCore(guard, null);
+    public SourceBoundConditionalRenameResult RenameConversationFromSource(SourceBoundConversationRenameGuard guard,
+        WorkflowResourceSelection selection) => RenameConversationFromSourceCore(guard, selection ?? throw new ArgumentNullException(nameof(selection)));
+    private SourceBoundConditionalRenameResult RenameConversationFromSourceCore(SourceBoundConversationRenameGuard guard, WorkflowResourceSelection? selection)
     {
         ValidateSourceBoundRenameGuard(guard);
-        return journal.Transact((connection, transaction) =>
+        if (UsesSlots && selection is null) throw EpochDenied(Admission.Snapshot!.Binding);
+        if (!UsesSlots && selection is not null) throw new InvalidOperationException("Addressed selection requires slot mode.");
+        return AdmissionTransact((connection, transaction) =>
         {
-            var known = ReadGuardedRenameReceipt(connection, transaction, guard, out var found);
-            if (found) return known ?? new(SourceBoundConditionalRenameDisposition.Skipped, SkipCode: "rename-request-conflict");
+            GuardMutation(connection, transaction, guard.WorkRequestId);
+            if (UsesSlotsIn(transaction))
+            {
+                RequireSelectionNamespace(transaction, selection!, new(guard.Rename.ConversationId,
+                    WorkflowRetainedResourceKind.ConversationTitle, guard.Rename.ConversationId));
+                var addressed = ReadSlotRenameReceipt<SourceBoundConditionalRenameResult>(connection, transaction,
+                    new(SlotRenameOrigin, selection!, guard.Rename, guard), out var receiptExists);
+                if (receiptExists) return addressed! with { Disposition = addressed!.Disposition == SourceBoundConditionalRenameDisposition.Applied
+                    ? SourceBoundConditionalRenameDisposition.AlreadyApplied : addressed.Disposition };
+                ValidateSelection(connection, transaction, selection!, new(guard.Rename.ConversationId,
+                    WorkflowRetainedResourceKind.ConversationTitle, guard.Rename.ConversationId));
+            }
+            else
+            {
+                var known = ReadGuardedRenameReceipt(connection, transaction, guard, out var found);
+                if (found) return known ?? new(SourceBoundConditionalRenameDisposition.Skipped, SkipCode: "rename-request-conflict");
+            }
+            SourceBoundConditionalRenameResult StoreResult(SourceBoundConditionalRenameResult result) => UsesSlotsIn(transaction)
+                ? SaveSlotRenameReceipt(connection, transaction, new(SlotRenameOrigin, selection!, guard.Rename, guard), result)
+                : StoreGuardedRenameReceipt(connection, transaction, guard, result);
             SourceBoundConditionalRenameResult Skip(string code) =>
-                StoreGuardedRenameReceipt(connection, transaction, guard,
-                    new(SourceBoundConditionalRenameDisposition.Skipped, SkipCode: code));
+                StoreResult(new(SourceBoundConditionalRenameDisposition.Skipped, SkipCode: code));
 
             if (guard.Rename.ConversationId != guard.SourceConversationId ||
                 guard.Rename.DefinitionId != guard.SourceDefinitionId ||
@@ -108,14 +132,21 @@ public sealed partial class WorkflowStore
                 }
             }
             if (!exists) return Skip("source-missing");
+            if (UsesSlotsIn(transaction))
+            {
+                var projected = SelectSlot(connection, transaction, Mutation(transaction).Owner.Snapshot!, guard.SourceConversationId,
+                    WorkflowRetainedResourceKind.ConversationTitle, guard.SourceConversationId, Mutation(transaction).ReadBudget);
+                revision = projected.Selection.EffectiveRevision;
+                title = projected.Body is null ? ReadDefaultTitle(connection, transaction, guard.SourceConversationId, guard.SourceDefinitionId) :
+                    ((string)projected.Body[1]!).Replace('\r', ' ').Replace('\n', ' ');
+            }
             if (profile != source.ProfileId) return Skip("source-mismatch");
             if (project != guard.SourceProjectId) return Skip("source-project-changed");
             if (revision != guard.CapturedTitleRevision || !string.Equals(title, guard.CapturedSourceTitle, StringComparison.Ordinal))
                 return Skip("title-changed");
 
             var renamed = WriteConversationTitle(connection, transaction, guard.Rename, revision);
-            return StoreGuardedRenameReceipt(connection, transaction, guard,
-                new(SourceBoundConditionalRenameDisposition.Applied, renamed));
+            return StoreResult(new(SourceBoundConditionalRenameDisposition.Applied, renamed));
         });
     }
 
@@ -128,6 +159,16 @@ public sealed partial class WorkflowStore
         var known = ReadGuardedRenameReceipt(connection, transaction, guard, out _);
         transaction.Commit();
         return known;
+    }
+
+    /// <summary>Exact historical addressed receipt read; no current selection or provider reconciliation.</summary>
+    public SourceBoundConditionalRenameResult? ReadSourceBoundConversationRenameReceipt(SourceBoundConversationRenameGuard guard,
+        WorkflowResourceSelection selection)
+    {
+        ValidateSourceBoundRenameGuard(guard); ArgumentNullException.ThrowIfNull(selection);
+        using var connection = journal.Open(); using var transaction = connection.BeginTransaction(deferred: true);
+        return ReadSlotRenameReceipt<SourceBoundConditionalRenameResult>(connection, transaction,
+            new(SlotRenameOrigin, selection, guard.Rename, guard), out _);
     }
 
     private static CommittedRootUserInputReceipt? ReadVerifiedFirstRootUserInput(SqliteConnection connection,

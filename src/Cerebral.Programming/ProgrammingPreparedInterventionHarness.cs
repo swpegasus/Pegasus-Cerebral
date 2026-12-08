@@ -39,12 +39,12 @@ public sealed class ProgrammingPreparedInterventionHarness : IAgentHarness, IAge
 public sealed partial class ProgrammingAgentHarness
 {
     // Avoid depending on static-field initialization order across partial declarations.
-    private static readonly JsonSerializerOptions PreparedSignalJson = new(CerebralJson.Options)
+    private static readonly JsonSerializerOptions PreparedSignalJson = ProgrammingJson.Create(options =>
     {
-        WriteIndented = false,
-        PropertyNameCaseInsensitive = false,
-        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
-    };
+        options.WriteIndented = false;
+        options.PropertyNameCaseInsensitive = false;
+        options.UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow;
+    });
 
     internal static bool IsPreparedInterventionEdition(AgentHarnessSnapshot snapshot) =>
         snapshot.Submission.DefinitionId == Id &&

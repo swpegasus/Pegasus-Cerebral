@@ -86,11 +86,13 @@ internal static class LocalModelExecutionPolicy
 
     private class PolicyPreparedView(IPreparedModelGeneration inner, ModelExecutionPolicy policy)
         : IPreparedModelGeneration, IModelExecutionPolicyFacet, IBoundGenerationTelemetry,
-            IBoundGenerationDraft, IProviderGenerationTelemetry, IModelReleaseObservation
+            IBoundGenerationDraft, IProviderGenerationTelemetry, IModelReleaseObservation, INativeOutputRejectionSource
     {
         public ModelExecutionPolicy ExecutionPolicy { get; } = policy;
         public PreparedModelMetadata Metadata => inner.Metadata;
         public bool ReleaseConfirmed => inner is IModelReleaseObservation released && released.ReleaseConfirmed;
+        public LlamaPreparedReasoningGeneration.OutputRejectionProof? ObserveOutputRejection() =>
+            (inner as INativeOutputRejectionSource)?.ObserveOutputRejection();
         public Task<ModelGenerationResult> GenerateAsync(Action<string>? onText, CancellationToken token) =>
             inner.GenerateAsync(onText, token);
         public ValueTask DisposeAsync() => inner.DisposeAsync();

@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/Cerebral.Contracts/**/*.cs" Exclude="../../src/Cerebral.Contracts/obj/**;../../src/Cerebral.Contracts/bin/**;../../src/Cerebral.Contracts/.tmp/**" LinkBase="Contracts" />
+    <Compile Include="../../src/Cerebral.Core/ModelResourceProfiles.cs" Link="ModelResourceProfiles.cs" />
+    <Compile Include="../../src/Cerebral.Worker/ModelOperations/ModelSyntheticBenchmark.cs" Link="ModelSyntheticBenchmark.cs" />
+    <Compile Include="../../src/Cerebral.Worker/ModelOperations/ModelOperationAdmission.cs" Link="ModelOperationAdmission.cs" />
+    <Compile Include="../../src/Cerebral.Worker/ModelOperations/WorkerModelOperationAdmission.cs" Link="WorkerModelOperationAdmission.cs" />
+    <Compile Include="../../src/Cerebral.Worker/ModelOperations/ModelResidencyTurn.cs" Link="ModelResidencyTurn.cs" />
+    <Compile Include="../../src/Cerebral.Worker/ModelOperations/ModelResidencyDrain.cs" Link="ModelResidencyDrain.cs" />
+    <Compile Include="../../src/Cerebral.Worker/ModelOperations/ModelResidencyRecoveryRegistry.cs" Link="ModelResidencyRecoveryRegistry.cs" />
+    <Compile Include="../../src/Cerebral.Worker/ModelOperations/ModelOperationCommandInput.cs" Link="ModelOperationCommandInput.cs" />
+    <Compile Include="../../src/Cerebral.Worker/ModelOperations/ModelOperationRuntimeRegistry.cs" Link="ModelOperationRuntimeRegistry.cs" />
+  </ItemGroup>
+</Project>

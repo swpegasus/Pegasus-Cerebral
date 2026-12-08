@@ -72,6 +72,65 @@ public sealed partial class OrchestratorWindow
         return await ExecuteNativeSteering(control, new(input.RequestId, run.Id, input.Text), token);
     }
 
+    private async Task<DesktopOperationResult> OwnerMessageNativeDesktopInput(DesktopSubmission input, CancellationToken token)
+    {
+        if (input.Binding != PluginBinding() || !IsNativeChat || durableConversationId is null)
+            return new(DesktopOperationState.Rejected, "The conversation changed.", input.RequestId);
+        if (conversationControl?.Snapshot is { Uncertain: true, OwnerMessage: { } retained })
+        {
+            if (retained.RequestId != input.RequestId || retained.Text != input.Text || !IsCurrentConversationControl)
+                return new(DesktopOperationState.Rejected, "Retry the retained owner message unchanged.", input.RequestId);
+            return await ExecuteNativeOwnerMessage(conversationControl, retained, token);
+        }
+        if (ControlUncertain || NativeMutationPending || NativeMutationUncertain)
+            return new(DesktopOperationState.Rejected, "Resolve the pending conversation action first.", input.RequestId);
+        if (nativeChat?.Snapshot?.Run is not { Status: WorkflowStatus.Waiting, Questions: null,
+            CancelRequested: false, EffectState: null } run ||
+            run.DefinitionId != ConversationControlClient.ChatDefinitionId ||
+            (run.DefinitionVersion != ConversationControlClient.ChatDefinitionVersion &&
+             run.DefinitionVersion != NormalMainChatDefinitionVersion &&
+             run.DefinitionVersion != DetailedToolFeedbackDefinitionVersion &&
+             run.DefinitionVersion != StructuredRejectionRepairDefinitionVersion))
+            return new(DesktopOperationState.Rejected,
+                "Main can reply only while its current Coordinator work is waiting without a question or uncertain effect.", input.RequestId);
+        var control = BeginConversationControl(durableConversationId, input.Text);
+        return await ExecuteNativeOwnerMessage(control,
+            new(input.RequestId, run.Id, run.Revision, input.Text), token);
+    }
+
+    private async Task<DesktopOperationResult> ExecuteNativeOwnerMessage(ConversationControlClient control,
+        WorkflowOwnerMessageRequest request, CancellationToken token)
+    {
+        if (control != conversationControl || !IsCurrentConversationControl)
+            throw new InvalidOperationException("The retained owner message belongs to another conversation or service.");
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, Lifetime.Token);
+            var receiptTask = control.OwnerMessageAsync(request, linked.Token);
+            UpdateNativeChatState();
+            var receipt = await receiptTask;
+            if (IsCurrentConversationControl && conversationControlDraftRevision == pluginDraftRevision &&
+                prompt.Text == conversationControlDraftText) prompt.Clear();
+            return new(DesktopOperationState.Accepted,
+                "Main's reply was queued on the current run; the Coordinator continues independently.",
+                receipt.RequestId, receipt.RunId);
+        }
+        catch (WorkflowConversationCommandException error)
+        {
+            return new(control.Snapshot.Uncertain ? DesktopOperationState.Uncertain : DesktopOperationState.Rejected,
+                control.Snapshot.Uncertain ? "The original owner message remains unconfirmed; retry it unchanged. " + error.Message : error.Message,
+                request.RequestId, request.RunId);
+        }
+        catch (Exception error) when (error is HttpRequestException or IOException or InvalidDataException or
+            OperationCanceledException or TimeoutException or System.Text.Json.JsonException)
+        {
+            return new(DesktopOperationState.Uncertain,
+                "Owner message acceptance is unconfirmed. Use Retry pending action with the retained request. " + error.Message,
+                request.RequestId, request.RunId);
+        }
+        finally { ReleaseConversationControl(); UpdateNativeChatState(); }
+    }
+
     private async Task<DesktopOperationResult> ExecuteNativeSteering(ConversationControlClient control, WorkflowSteeringRequest request, CancellationToken token)
     {
         if (control != conversationControl || !IsCurrentConversationControl)
@@ -113,6 +172,11 @@ public sealed partial class OrchestratorWindow
         if (control.Snapshot.Steering is { } steering)
         {
             var result = await ExecuteNativeSteering(control, steering, Lifetime.Token);
+            SetStatus(result.Message ?? result.State.ToString(), result.State != DesktopOperationState.Accepted);
+        }
+        else if (control.Snapshot.OwnerMessage is { } ownerMessage)
+        {
+            var result = await ExecuteNativeOwnerMessage(control, ownerMessage, Lifetime.Token);
             SetStatus(result.Message ?? result.State.ToString(), result.State != DesktopOperationState.Accepted);
         }
         else if (control.Snapshot.Rename is { } rename) await ExecuteNativeRename(control, rename, Lifetime.Token);

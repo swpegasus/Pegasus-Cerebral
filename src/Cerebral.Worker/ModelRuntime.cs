@@ -52,6 +52,7 @@ public sealed partial class ModelRuntime(StateStore store, Func<HostSettings> se
         public readonly ModelIdleHold Idle = new(clock);
         public DateTimeOffset LastUsed => Idle.LastUsed;
         public ConcurrentQueue<string> Log = new();
+        public readonly NativeLayerObservation NativeLayers = new();
         public ModelCapacityPlan CapacityPlan = capacityPlan;
         public ResourceInfo MemoryBeforeLoad = memoryBeforeLoad;
         public ResourceInfo? MemoryAfterLoad;
@@ -87,6 +88,7 @@ public sealed partial class ModelRuntime(StateStore store, Func<HostSettings> se
     internal async Task<ModelLoadResult> LoadTrackedAsync(string id, CancellationToken token, bool allowResourceResume = false,
         IReadOnlySet<string>? deferredProfileBudgetIds = null)
     {
+        using var resourceTurn = await EnterNativeResourceTurnAsync(token).ConfigureAwait(false);
         using var ownership = Accounting.Begin(ModelOwnershipKind.LocalLoad, id);
         var gateHeld = false;
         try
@@ -213,11 +215,30 @@ public sealed partial class ModelRuntime(StateStore store, Func<HostSettings> se
         finally { lifecycle.Release(); }
     }
 
-    private static void AddLog(Instance instance, string? line)
+    // Numeric telemetry belongs to this exact native instance, not its requested placement.
+    // Publish one immutable pair so concurrent stdout/stderr callbacks cannot expose torn counts.
+    internal sealed record NativeLayerCount(int Resolved, int Total);
+    internal sealed class NativeLayerObservation
+    {
+        private NativeLayerCount? observed;
+        internal NativeLayerCount? Snapshot => Volatile.Read(ref observed);
+        internal void Observe(string boundedLine)
+        {
+            if (ParseGpuLayers(boundedLine) is { } value) Volatile.Write(ref observed, value);
+        }
+    }
+
+    private static void AddLog(Instance instance, string? line) =>
+        AppendNativeLog(instance.Log, instance.NativeLayers, line);
+
+    // The production callback and captured-text controls share the same ingress and raw-log bounds.
+    internal static void AppendNativeLog(ConcurrentQueue<string> log, NativeLayerObservation layers, string? line)
     {
         if (line is null) return;
-        instance.Log.Enqueue(line.Length > 1000 ? line[..1000] : line);
-        while (instance.Log.Count > 60) instance.Log.TryDequeue(out _);
+        var boundedLine = line.Length > 1000 ? line[..1000] : line;
+        layers.Observe(boundedLine);
+        log.Enqueue(boundedLine);
+        while (log.Count > 60) log.TryDequeue(out _);
     }
     private async Task<(Instance Instance, ModelRecord Model)> StartInstanceAsync(ModelRecord model, HostSettings configuration,
         ModelCapacityPlan capacityPlan, ResourceInfo memoryBeforeLoad, long fitTargetMb, CancellationToken token,
@@ -387,14 +408,14 @@ public sealed partial class ModelRuntime(StateStore store, Func<HostSettings> se
     private void Save(ModelRecord model) { store.Put("model", model.Id, model); events.Publish("model.updated", null, model); }
     public object Diagnostics() => instances.Select(x =>
     {
-        var (resolvedLayers, totalLayers) = ParseGpuLayers(x.Value.Log);
+        var layers = x.Value.NativeLayers.Snapshot;
         return new
         {
             Id = x.Key,
             ProcessId = x.Value.Process.Id,
             WorkingSetMb = WorkingSetMb(x.Value.Process),
-            ResolvedGpuLayers = resolvedLayers,
-            TotalGpuLayers = totalLayers,
+            ResolvedGpuLayers = layers?.Resolved,
+            TotalGpuLayers = layers?.Total,
             Busy = x.Value.Busy,
             AvailableSlots = x.Value.Slots.AvailableCount,
             QuarantinedSlots = x.Value.Slots.Quarantined,
@@ -412,15 +433,13 @@ public sealed partial class ModelRuntime(StateStore store, Func<HostSettings> se
         catch (InvalidOperationException) { return null; }
     }
 
-    private static (int? Resolved, int? Total) ParseGpuLayers(IEnumerable<string> lines)
+    private static NativeLayerCount? ParseGpuLayers(string line)
     {
-        foreach (var line in lines.Reverse())
-        {
-            var match = Regex.Match(line, @"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-            if (match.Success && int.TryParse(match.Groups[1].Value, out var resolved) && int.TryParse(match.Groups[2].Value, out var total))
-                return (resolved, total);
-        }
-        return (null, null);
+        var match = Regex.Match(line, @"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (match.Success && int.TryParse(match.Groups[1].Value, out var resolved) &&
+            int.TryParse(match.Groups[2].Value, out var total) && total > 0 && resolved <= total)
+            return new(resolved, total);
+        return null;
     }
     public async Task UnloadAsync(string id, CancellationToken token, bool force = false)
     {
@@ -437,7 +456,7 @@ public sealed partial class ModelRuntime(StateStore store, Func<HostSettings> se
         }
         finally { lifecycle.Release(); }
     }
-    private async Task StopAsync(string id, Instance instance)
+    private async Task StopAsync(string id, Instance instance, Cerebral.Worker.ModelOperations.NativeStopRecoveryState? recovery = null)
     {
         // Do not let cleanup of an observed stale process remove a newer instance installed
         // under the same model id. All normal callers hold lifecycle; the exact remove also
@@ -448,16 +467,23 @@ public sealed partial class ModelRuntime(StateStore store, Func<HostSettings> se
         instance.Ownership?.Phase(ModelOwnershipPhase.Stopping);
         RemoveOwnerObservedInstance(id, instance);
         instance.Slots.Complete();
-        var confirmed = false;
+        var confirmed = recovery?.PhysicalConfirmed == true;
         var errors = new List<Exception>();
-        try { confirmed = await instance.Child.StopAndConfirmAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
+        try
+        {
+            if (!confirmed) confirmed = await instance.Child.StopAndConfirmAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+            if (recovery is not null) recovery.PhysicalConfirmed = confirmed;
+        }
         catch (Exception error) { errors.Add(error); }
         finally
         {
             instance.Stopped = true;
-            try { instance.Images?.Dispose(); } catch (Exception error) { errors.Add(error); }
-            try { instance.Http.Dispose(); } catch (Exception error) { errors.Add(error); }
-            try { instance.Child.Dispose(); } catch (Exception error) { errors.Add(error); }
+            try { if (recovery?.ImagesDisposed != true) { instance.Images?.Dispose(); if (recovery is not null) recovery.ImagesDisposed = true; } } catch (Exception error) { errors.Add(error); }
+            try { if (recovery?.HttpDisposed != true) { instance.Http.Dispose(); if (recovery is not null) recovery.HttpDisposed = true; } } catch (Exception error) { errors.Add(error); }
+            // Residency recovery keeps the original job handle when physical stop is unknown.
+            // Other callers retain their existing disposal behavior.
+            try { if ((recovery is null || confirmed) && recovery?.ChildDisposed != true)
+                { instance.Child.Dispose(); if (recovery is not null) recovery.ChildDisposed = true; } } catch (Exception error) { errors.Add(error); }
             if (confirmed && errors.Count == 0)
             {
                 Accounting.CompleteStoppedInstance(instance.Id);
@@ -592,15 +618,18 @@ public sealed partial class ModelRuntime(StateStore store, Func<HostSettings> se
     {
         while (true)
         {
-            await LoadAsync(id, token); await lifecycle.WaitAsync(token);
+            using var resourceTurn = await EnterNativeResourceTurnAsync(token).ConfigureAwait(false);
+            using var loading = Accounting.Begin(ModelOwnershipKind.LocalLoad, id);
+            await lifecycle.WaitAsync(token);
             try
             {
+                await LoadTrackedUnderLifecycleAsync(id, token, loading).ConfigureAwait(false);
                 ThrowIfOwnerRuntimeDisposed();
                 if (resourcePauseRequested)
                     throw new InvalidOperationException("Local model admission is paused while this installation reserves its GPU.");
                 if (instances.TryGetValue(id, out var instance) && !instance.Process.HasExited) { Interlocked.Increment(ref instance.Busy); return instance; }
             }
-            finally { lifecycle.Release(); }
+            finally { loading.Complete(); lifecycle.Release(); }
         }
     }
     private async Task CleanupExitedInstanceAsync(string id, Instance observed, CancellationToken token)

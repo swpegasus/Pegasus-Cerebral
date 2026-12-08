@@ -44,6 +44,7 @@ public sealed partial class ServicePackageLifecycle
     private const string PackagesDirectoryName = ".packages";
     private readonly object gate = new();
     private readonly string root;
+    private readonly string? fallbackRoot;
     private readonly ServicePluginRuntime observedRuntime;
     private readonly EventHub events;
     private readonly IReadOnlyDictionary<string, ServicePluginPackageBinding> hostBuiltInPackages;
@@ -61,9 +62,13 @@ public sealed partial class ServicePackageLifecycle
     public static IReadOnlyList<WorkerWorkflows.OperationDescriptor> OperationDescriptors { get; } = BuildOperationDescriptors();
 
     public ServicePackageLifecycle(string repositoryRoot, ServicePluginRuntime observedRuntime, EventHub events,
-        IReadOnlyList<ServicePluginPackageBinding>? hostBuiltInPackages = null)
+        IReadOnlyList<ServicePluginPackageBinding>? hostBuiltInPackages = null, string? fallbackRepositoryRoot = null)
     {
         root = Path.GetFullPath(repositoryRoot);
+        fallbackRoot = fallbackRepositoryRoot is null ? null : Path.GetFullPath(fallbackRepositoryRoot);
+        if (fallbackRoot is not null && (ScopedFilePolicy.IsWithin(root, fallbackRoot) ||
+            ScopedFilePolicy.IsWithin(fallbackRoot, root) || root.Equals(fallbackRoot, ScopedFilePolicy.PathComparison)))
+            throw new ArgumentException("Primary and bundled service repositories must not overlap.");
         this.observedRuntime = observedRuntime;
         this.events = events;
         var builtIns = (hostBuiltInPackages ?? []).ToArray();
@@ -103,6 +108,63 @@ public sealed partial class ServicePackageLifecycle
             return loaded is null || !IsCurrentLoadedSelection(loaded) ? status :
                 status with { WorkflowSettings = InspectWorkflowSettings(store!, id) };
         }
+    }
+
+    /// <summary>Code-free owner review. Returned hashes are current retained files, not mapped-image attestation.</summary>
+    public ServiceComponentPackageReview Review(string manifestPath, string expectedId)
+    {
+        lock (gate)
+        {
+            ServicePluginRuntime.ValidatePackageId(expectedId);
+            var sourceManifest = Path.GetFullPath(manifestPath);
+            if (!Path.GetFileName(sourceManifest).Equals(ServicePluginRuntime.ManifestFileName, StringComparison.Ordinal))
+                throw new InvalidDataException("Select the package's exact service-plugin.json file.");
+            var source = Path.GetDirectoryName(sourceManifest)!;
+            ValidateExternalSource(source);
+            var manifest = ServicePluginRuntime.InspectPackage(source, sourceManifest, expectedId, requireMatchingDirectory: false);
+            var state = ReadState(expectedId) ?? InitialState(expectedId);
+            var status = Status(expectedId, state);
+            var selected = ResolveRepository(root, fallbackRoot).SingleOrDefault(item => item.Id == expectedId);
+            string? desiredCurrent = null;
+            if (state.DesiredActive && selected is { Error: null } && selected.Generation == state.DesiredGeneration)
+                desiredCurrent = FingerprintPackage(selected.Directory);
+            var stagedCurrent = state.StagedGeneration is null ? null : FingerprintPackage(GenerationDirectory(expectedId, state.StagedGeneration));
+            var loaded = observedRuntime.LoadedWorkflowPortableSettingsForPackage(expectedId);
+            var preload = loaded is not null && loaded.PackageVersion == status.ObservedVersion &&
+                NormalizeGeneration(loaded.LoadedGeneration) == NormalizeGeneration(status.ObservedGeneration)
+                ? loaded.PackageFingerprint : null;
+            var migration = HasFallbackLifecycle(expectedId);
+            var error = migration ? "The bundled service package has managed lifecycle state. Review a pinned migration before updating this component." : status.Error;
+            var selection = new ServiceComponentSelection(status.Revision, status.DesiredActive,
+                status.DesiredVersion, status.DesiredGeneration, desiredCurrent,
+                status.StagedVersion, status.StagedGeneration, stagedCurrent,
+                status.ObservedLoaded, status.ObservedVersion, status.ObservedGeneration, preload,
+                status.ActiveRuns, status.RestartRequired, status.State, error);
+            return new(ServiceComponentPackageReview.CurrentContract,
+                fallbackRoot is null ? "single-repository" : "installed-user-overlay",
+                manifest.Id, manifest.Name, manifest.Version, FingerprintPackage(source),
+                fallbackRoot is not null && !migration, selection);
+        }
+    }
+
+    private bool HasFallbackLifecycle(string id) => fallbackRoot is not null && ReadStateAt(fallbackRoot, id) is not null;
+
+    private void RequireWritableSelection(string id)
+    {
+        if (HasFallbackLifecycle(id))
+            throw new InvalidOperationException("The bundled service package has managed lifecycle state. Review a pinned migration before updating this component.");
+    }
+
+    private void RequireComponentMode(string? expectedFingerprint)
+    {
+        if (expectedFingerprint is not null && fallbackRoot is null)
+            throw new InvalidOperationException("Reviewed component service updates require the admitted ordinary installed-user repository. Protected, source and portable modes retain their separate manual package workflow.");
+    }
+
+    private static void RequireFingerprint(string expected)
+    {
+        if (expected.Length != 64 || expected.Any(character => character is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new ArgumentException("A reviewed service package fingerprint must be 64 lowercase hexadecimal characters.");
     }
 
     /// <summary>Owner review facts come only from a successfully published loaded package.</summary>
@@ -242,18 +304,29 @@ public sealed partial class ServicePackageLifecycle
         Stage(manifestPath, expectedRevision, null);
 
     // A reviewed ID constrains the manifest before any staging write. It does not pin all package bytes.
-    public ServicePackageLifecycleStatus Stage(string manifestPath, long expectedRevision, string? expectedId)
+    public ServicePackageLifecycleStatus Stage(string manifestPath, long expectedRevision, string? expectedId) =>
+        Stage(manifestPath, expectedRevision, expectedId, null);
+
+    public ServicePackageLifecycleStatus Stage(string manifestPath, long expectedRevision, string? expectedId, string? expectedFingerprint)
     {
         lock (gate)
         {
+            RequireComponentMode(expectedFingerprint);
             var sourceManifest = Path.GetFullPath(manifestPath);
             if (!Path.GetFileName(sourceManifest).Equals(ServicePluginRuntime.ManifestFileName, StringComparison.Ordinal))
                 throw new InvalidDataException("Select the package's exact service-plugin.json file.");
             var source = Path.GetDirectoryName(sourceManifest)!;
             ValidateExternalSource(source);
             var manifest = ServicePluginRuntime.InspectPackage(source, sourceManifest, expectedId, requireMatchingDirectory: false);
+            RequireWritableSelection(manifest.Id);
             var current = ReadState(manifest.Id) ?? InitialState(manifest.Id);
             RequireRevision(current, expectedRevision);
+            if (expectedFingerprint is not null)
+            {
+                RequireFingerprint(expectedFingerprint);
+                if (FingerprintPackage(source) != expectedFingerprint)
+                    throw new IOException("The reviewed service package bytes changed before staging.");
+            }
             var baseline = current.DesiredVersion ?? Observed(manifest.Id)?.Version;
             if (baseline is not null && PluginVersion.Parse(manifest.Version).CompareTo(PluginVersion.Parse(baseline)) < 0)
                 throw new InvalidOperationException("A staged service package cannot lower the selected version. Remove it explicitly before installing an older version.");
@@ -276,6 +349,8 @@ public sealed partial class ServicePackageLifecycle
                     Path.Combine(incoming, ServicePluginRuntime.ManifestFileName), manifest.Id, requireMatchingDirectory: false);
                 if (copied.Id != manifest.Id || copied.Version != manifest.Version)
                     throw new IOException("The service package changed while it was being staged. Review it again.");
+                if (expectedFingerprint is not null && FingerprintPackage(incoming) != expectedFingerprint)
+                    throw new IOException("The copied service package does not match the reviewed bytes.");
                 var generation = SafeGeneration(manifest.Version + "-" + Guid.NewGuid().ToString("N"));
                 var packageStore = PackageStore(manifest.Id);
                 Directory.CreateDirectory(packageStore);
@@ -303,12 +378,16 @@ public sealed partial class ServicePackageLifecycle
         }
     }
 
-    public ServicePackageLifecycleStatus Activate(string id, long expectedRevision)
+    public ServicePackageLifecycleStatus Activate(string id, long expectedRevision) => Activate(id, expectedRevision, null);
+
+    public ServicePackageLifecycleStatus Activate(string id, long expectedRevision, string? expectedFingerprint)
     {
         lock (gate)
         {
+            RequireComponentMode(expectedFingerprint);
             RequireWorkflowStore();
             ServicePluginRuntime.ValidatePackageId(id);
+            RequireWritableSelection(id);
             var current = ReadState(id) ?? throw new InvalidOperationException("Stage a service package before activating it.");
             RequireRevision(current, expectedRevision);
             if (current.StagedVersion is null || current.StagedGeneration is null)
@@ -321,6 +400,12 @@ public sealed partial class ServicePackageLifecycle
                 Path.Combine(candidateDirectory, ServicePluginRuntime.ManifestFileName), id, requireMatchingDirectory: false);
             if (manifest.Id != id || manifest.Version != current.StagedVersion)
                 throw new InvalidDataException("The staged service package no longer matches its retained lifecycle state.");
+            if (expectedFingerprint is not null)
+            {
+                RequireFingerprint(expectedFingerprint);
+                if (FingerprintPackage(candidateDirectory) != expectedFingerprint)
+                    throw new IOException("The selected service package no longer matches the reviewed bytes.");
+            }
             ValidateCandidateGraph(manifest);
             var next = current with
             {
@@ -345,6 +430,7 @@ public sealed partial class ServicePackageLifecycle
         {
             RequireWorkflowStore();
             ServicePluginRuntime.ValidatePackageId(id);
+            RequireWritableSelection(id);
             var current = ReadState(id) ?? InitialState(id);
             RequireRevision(current, expectedRevision);
             if (UsesBuiltInDefault(id, current))
@@ -367,6 +453,7 @@ public sealed partial class ServicePackageLifecycle
         {
             RequireWorkflowStore();
             ServicePluginRuntime.ValidatePackageId(id);
+            RequireWritableSelection(id);
             var current = ReadState(id) ?? InitialState(id);
             RequireRevision(current, expectedRevision);
             var discardBuiltInCandidate = UsesBuiltInDefault(id, current) && current.StagedGeneration is not null;
@@ -396,6 +483,17 @@ public sealed partial class ServicePackageLifecycle
             }
             var statePath = StatePath(id);
             RejectLinks(Path.GetDirectoryName(statePath)!);
+            if (fallbackRoot is not null && !discardBuiltInCandidate)
+            {
+                // A durable inactive state masks current and future bundled fallback.
+                // Deleting this state would resurrect a removed package on restart.
+                var tombstone = current with { Revision = checked(current.Revision + 1), DesiredActive = false,
+                    StagedVersion = null, StagedGeneration = null };
+                WriteState(tombstone);
+                var removed = Status(id, tombstone) with { State = "removed" };
+                events.Publish("service-packages.updated", null, removed);
+                return removed;
+            }
             if (File.Exists(statePath)) File.Delete(statePath);
             var status = discardBuiltInCandidate
                 ? Status(id, InitialState(id) with { Revision = checked(current.Revision + 1) })
@@ -617,38 +715,28 @@ public sealed partial class ServicePackageLifecycle
     // are framed in a sorted bounded closure before this identity can be owner-approved.
     internal static string FingerprintPackage(string directory)
     {
-        var root = Path.GetFullPath(directory);
-        var files = PackageFiles(root).Select(path => new
+        var exactRoot = Path.GetFullPath(directory);
+        var retained = new List<KeyValuePair<string, Stream>>();
+        Exception? primary = null;
+        try
         {
-            AbsolutePath = path,
-            RelativePath = Path.GetRelativePath(root, path).Replace('\\', '/')
-        }).OrderBy(item => item.RelativePath, StringComparer.Ordinal).ToArray();
-        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        AppendInt32(digest, files.Length);
-        long totalBytes = 0;
-        foreach (var file in files)
-        {
-            var pathBytes = Encoding.UTF8.GetBytes(file.RelativePath);
-            AppendInt32(digest, pathBytes.Length);
-            digest.AppendData(pathBytes);
-            using var input = File.OpenRead(file.AbsolutePath);
-            totalBytes = checked(totalBytes + input.Length);
-            if (totalBytes > 268_435_456)
-                throw new IOException("Service package bytes exceed the bounded package closure.");
-            AppendInt64(digest, input.Length);
-            var contentHash = SHA256.HashData(input);
-            if (input.Position != input.Length)
-                throw new IOException("A service package file changed during fingerprinting.");
-            digest.AppendData(contentHash);
+            foreach (var path in PackageFiles(exactRoot))
+                retained.Add(new(Path.GetRelativePath(exactRoot, path).Replace('\\', '/'), File.OpenRead(path)));
+            return ServiceComponentPackageFingerprint.Compute(retained);
         }
-        return Convert.ToHexStringLower(digest.GetHashAndReset());
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            var cleanup = new List<Exception>();
+            foreach (var file in retained.AsEnumerable().Reverse())
+                try { file.Value.Dispose(); } catch (Exception failure) { cleanup.Add(failure); }
+            if (cleanup.Count != 0)
+            {
+                if (primary is not null) cleanup.Insert(0, primary);
+                throw new AggregateException("Service fingerprint custody cleanup failed.", cleanup);
+            }
+        }
     }
-
-    private static void AppendInt32(IncrementalHash digest, int value) =>
-        digest.AppendData(BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(value)));
-
-    private static void AppendInt64(IncrementalHash digest, long value) =>
-        digest.AppendData(BitConverter.GetBytes(System.Net.IPAddress.HostToNetworkOrder(value)));
 
     private void Prune(string id, LifecycleState state)
     {
@@ -729,20 +817,45 @@ public sealed partial class ServicePackageLifecycle
             throw new InvalidOperationException("Service package lifecycle state changed. Refresh it before applying this operation.");
     }
 
-    internal static IReadOnlyList<RepositorySelection> ResolveRepository(string repositoryRoot)
+    internal static IReadOnlyList<RepositorySelection> ResolveRepository(string repositoryRoot) =>
+        ResolveRepository(repositoryRoot, null);
+
+    internal static IReadOnlyList<RepositorySelection> ResolveRepository(string repositoryRoot, string? fallbackRepositoryRoot)
+        => ResolveRepositoryCore(repositoryRoot, fallbackRepositoryRoot, false, null);
+
+    // Observation includes disabled selections without ever passing them to executable load candidates.
+    internal static IReadOnlyList<RepositorySelection> ObserveRepository(string repositoryRoot, string? fallbackRepositoryRoot,
+        IReadOnlyCollection<string>? declaredIds = null)
+    {
+        if (declaredIds is not null && declaredIds.Count > 33) throw new InvalidDataException("Too many dependency observation coordinates.");
+        if (declaredIds is not null) foreach (var id in declaredIds) ServicePluginRuntime.ValidatePackageId(id);
+        return ResolveRepositoryCore(repositoryRoot, fallbackRepositoryRoot, true,
+            declaredIds is null ? null : new HashSet<string>(declaredIds, StringComparer.Ordinal));
+    }
+
+    private static IReadOnlyList<RepositorySelection> ResolveRepositoryCore(string repositoryRoot, string? fallbackRepositoryRoot, bool observeDisabled, IReadOnlySet<string>? declaredIds)
     {
         var root = Path.GetFullPath(repositoryRoot);
-        var selections = new Dictionary<string, RepositorySelection>(StringComparer.Ordinal);
+        var inherited = fallbackRepositoryRoot is null
+            ? new Dictionary<string, RepositorySelection>(StringComparer.Ordinal)
+            : ResolveRepositoryCore(fallbackRepositoryRoot, null, observeDisabled, declaredIds).ToDictionary(item => item.Id, StringComparer.Ordinal);
+        var selections = new Dictionary<string, RepositorySelection>(inherited, StringComparer.Ordinal);
         if (Directory.Exists(root))
-            foreach (var directory in Directory.EnumerateDirectories(root).Where(path => !Path.GetFileName(path).StartsWith('.')))
+        {
+            RejectLinks(root);
+            foreach (var directory in (declaredIds is null ? Directory.EnumerateDirectories(root) :
+                         declaredIds.Select(id => Path.Combine(root, id)).Where(Directory.Exists))
+                         .Where(path => !Path.GetFileName(path).StartsWith('.')))
             {
                 var id = Path.GetFileName(directory);
                 selections[id] = new(id, directory, LegacyGeneration, null);
             }
+        }
         var states = Path.Combine(root, LifecycleDirectoryName);
         if (!Directory.Exists(states)) return selections.Values.OrderBy(item => item.Id, StringComparer.Ordinal).ToArray();
         RejectLinks(states);
-        foreach (var path in Directory.EnumerateFiles(states, "*.json", SearchOption.TopDirectoryOnly).Order(StringComparer.Ordinal))
+        foreach (var path in (declaredIds is null ? Directory.EnumerateFiles(states, "*.json", SearchOption.TopDirectoryOnly) :
+                     declaredIds.Select(id => Path.Combine(states, id + ".json")).Where(File.Exists)).Order(StringComparer.Ordinal))
         {
             var id = Path.GetFileNameWithoutExtension(path);
             try
@@ -750,15 +863,27 @@ public sealed partial class ServicePackageLifecycle
                 ServicePluginRuntime.ValidatePackageId(id);
                 var state = ReadStateAt(root, id) ?? throw new InvalidDataException("Lifecycle state is empty.");
                 selections.Remove(id);
-                if (!state.DesiredActive) continue;
-                var directory = state.DesiredGeneration == LegacyGeneration ? Path.Combine(root, id) :
-                    Path.Combine(root, PackagesDirectoryName, id, state.DesiredGeneration!);
+                if (!state.DesiredActive)
+                {
+                    if (observeDisabled)
+                        selections[id] = new(id, "", state.DesiredGeneration ?? "", null) { ObservationCode = "disabled" };
+                    continue;
+                }
+                string directory;
+                if (state.DesiredGeneration == LegacyGeneration)
+                {
+                    directory = Path.Combine(root, id);
+                    if (!Directory.Exists(directory) && inherited.TryGetValue(id, out var bundled) &&
+                        bundled.Error is null && bundled.Generation == LegacyGeneration)
+                        directory = bundled.Directory;
+                }
+                else directory = Path.Combine(root, PackagesDirectoryName, id, state.DesiredGeneration!);
                 if (!Directory.Exists(directory)) throw new DirectoryNotFoundException("The selected service package generation is unavailable.");
                 selections[id] = new(id, directory, state.DesiredGeneration!, null);
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or ArgumentException)
             {
-                selections[id] = new(id, "", "", error.Message);
+                selections[id] = new(id, "", "", error.Message) { ObservationCode = error is DirectoryNotFoundException ? "blocked" : "unknown" };
             }
         }
         return selections.Values.OrderBy(item => item.Id, StringComparer.Ordinal).ToArray();
@@ -784,7 +909,10 @@ public sealed partial class ServicePackageLifecycle
                 throw new IOException("Service package repositories cannot traverse links or junctions.");
     }
 
-    internal sealed record RepositorySelection(string Id, string Directory, string Generation, string? Error);
+    internal sealed record RepositorySelection(string Id, string Directory, string Generation, string? Error)
+    {
+        public string? ObservationCode { get; init; }
+    }
     private sealed record LifecycleState(int SchemaVersion, string Id, long Revision, bool DesiredActive,
         string? DesiredVersion, string? DesiredGeneration, string? StagedVersion, string? StagedGeneration);
 
@@ -798,19 +926,24 @@ public sealed partial class ServicePackageLifecycle
         }
         const string id = "\"id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100}";
         const string revision = "\"expectedRevision\":{\"type\":\"integer\",\"minimum\":0}";
+        const string fingerprint = "\"expectedFingerprint\":{\"type\":[\"string\",\"null\"],\"pattern\":\"^[0-9a-f]{64}$\",\"minLength\":64,\"maxLength\":64}";
         return Array.AsReadOnly(new[]
         {
             new WorkerWorkflows.OperationDescriptor("service-packages.inspect", 1,
                 "Inspect one service package's staged, desired and currently observed version/generation without loading code.",
                 Schema(id, "\"id\""), true),
+            new WorkerWorkflows.OperationDescriptor("service-packages.review", 1,
+                "Read bounded candidate identity and current selection for owner review without staging or loading code.",
+                Schema("\"manifestPath\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096},\"expectedId\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100}",
+                    "\"manifestPath\",\"expectedId\""), true),
             new WorkerWorkflows.OperationDescriptor("service-packages.stage", 1,
-                "Copy and validate one local service-plugin.json package into an immutable candidate generation. Optional expectedId binds the reviewed identity; omitted or null preserves legacy behavior. It does not pin all package bytes or activate code.",
+                "Copy and validate one local service-plugin.json package into an immutable candidate generation. Optional expectedId and expectedFingerprint pin reviewed identity and exact copied bytes; omitted or null preserves legacy behavior. Staging does not activate code.",
                 Schema("\"manifestPath\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096}," +
-                    "\"expectedId\":{\"type\":[\"string\",\"null\"],\"minLength\":1,\"maxLength\":100}," + revision,
+                    "\"expectedId\":{\"type\":[\"string\",\"null\"],\"minLength\":1,\"maxLength\":100}," + revision + "," + fingerprint,
                     "\"manifestPath\",\"expectedRevision\""), true),
             new WorkerWorkflows.OperationDescriptor("service-packages.activate", 1,
                 "Select the staged service generation after active durable pins drain. A normal Worker restart is required before it is observed.",
-                Schema(id + "," + revision, "\"id\",\"expectedRevision\""), true),
+                Schema(id + "," + revision + "," + fingerprint, "\"id\",\"expectedRevision\""), true),
             new WorkerWorkflows.OperationDescriptor("service-packages.deactivate", 1,
                 "Block fresh admissions and select inactive state after active durable pins drain. Restart before removal.",
                 Schema(id + "," + revision, "\"id\",\"expectedRevision\""), true),

@@ -1,6 +1,10 @@
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
+using System.ComponentModel;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Data;
 using Cerebral.Desktop;
 using Cerebral.Client;
 using Cerebral.Contracts;
@@ -16,6 +20,7 @@ public sealed partial class OrchestratorWindow
     internal async Task<int> CheckTeamViewsUiAsync()
     {
         var checks = CheckEmbeddedActivityScopeContracts();
+        checks += CheckDockSourceReconciliation();
         void Check(bool condition, string message)
         { if (!condition) throw new InvalidOperationException(message); checks++; }
         static CollaborationViewTask TaskRow(string id, long revision) =>
@@ -192,13 +197,37 @@ public sealed partial class OrchestratorWindow
 
         checks += await CheckDockAwaitAndReadContractsAsync();
         teamRefreshTimer.Start();
+        var retiringLayout = Content as FrameworkElement ?? throw new InvalidOperationException("The reset fixture requires its current content root.");
+        var retiringMonitor = teamMonitorSurface ?? throw new InvalidOperationException("The reset fixture requires its current monitor body.");
+        var retiringBodies = teamWorkPanels.Values.Select(panel => panel.Body).Append(retiringMonitor).Distinct().ToArray();
+        Check(ReferenceEquals(Content, retiringLayout) && retiringBodies.Any(body => body.IsDescendantOf(retiringLayout)),
+            "Connection reset starts with an actual per-run body mounted in this window's current content root.");
         ConnectionChanged();
-        Check(!teamMonitorActive && teamGraph is null && teamTasks.Count == 0 &&
-              teamSelectedRunId is null && teamMonitorSurface.Content is null &&
-              teamMonitorSurface.Visibility == Visibility.Collapsed && teamSidePane?.Visibility == Visibility.Collapsed &&
-              teamPresenterConnection is null && teamPresenterClient is null && !teamRefreshTimer.IsEnabled &&
-              teamReadPositions.Count == 0 && teamInspectionStates.Count == 0,
-            "Changing the actual service connection detaches the old monitor and clears reader coordinates.");
+        var resetTerms = new (string Name, bool Passed)[]
+        {
+            ("contentRootRetained", ReferenceEquals(Content, retiringLayout)),
+            ("monitorInactive", !teamMonitorActive),
+            ("graphCleared", teamGraph is null),
+            ("tasksCleared", teamTasks.Count == 0),
+            ("selectedRunCleared", teamSelectedRunId is null),
+            ("monitorContentCleared", teamMonitorSurface is { Content: null }),
+            ("retiringBodyContentCleared", retiringBodies.All(body => body.Content is null)),
+            ("retiringBodiesDetached", retiringBodies.All(body => !body.IsDescendantOf(retiringLayout))),
+            ("legacySidePaneCollapsed", teamSidePane?.Visibility == Visibility.Collapsed),
+            ("workPanelsCleared", teamWorkPanels.Count == 0),
+            ("presentersCleared", teamPresenters.Count == 0),
+            ("presenterScopesCleared", teamPresenterScopes.Count == 0),
+            ("taskRowsCleared", taskDockRows.Count == 0),
+            ("workerRowsCleared", workerDockRows.Count == 0),
+            ("presenterConnectionCleared", teamPresenterConnection is null),
+            ("presenterClientCleared", teamPresenterClient is null),
+            ("refreshTimerStopped", !teamRefreshTimer.IsEnabled),
+            ("readCoordinatesCleared", teamReadPositions.Count == 0),
+            ("inspectionCoordinatesCleared", teamInspectionStates.Count == 0)
+        };
+        Check(resetTerms.All(term => term.Passed),
+            "Changing the actual service connection detaches the old monitor and clears reader coordinates. Failed reset terms: " +
+            string.Join(", ", resetTerms.Where(term => !term.Passed).Select(term => term.Name)));
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             success = true, teamViewStateChecks = checks,
@@ -207,6 +236,104 @@ public sealed partial class OrchestratorWindow
         }));
         return 0;
     }
+    private static int CheckDockSourceReconciliation()
+    {
+        var checks = 0;
+        void Check(bool value, string message)
+        { if (!value) throw new InvalidOperationException(message); checks++; }
+
+        void Exercise<T>(string label, T kept, T removed, T replaced, T added, Func<T, string> key,
+            Action<CollectionView>? sort, string[] finalOrder) where T : class
+        {
+            var rows = new ObservableCollection<T> { kept, removed };
+            var grid = new DataGrid
+            {
+                AutoGenerateColumns = false, IsReadOnly = true, CanUserAddRows = false, CanUserDeleteRows = false,
+                SelectionMode = DataGridSelectionMode.Single, SelectionUnit = DataGridSelectionUnit.FullRow,
+                ItemsSource = rows
+            };
+            var view = (CollectionView)CollectionViewSource.GetDefaultView(rows);
+            var actions = new HashSet<NotifyCollectionChangedAction>();
+            var notifications = 0;
+            // Read during the actual synchronous source event, not only after reconciliation.
+            // The former DeferRefresh scope makes these accesses throw on the first mutation.
+            NotifyCollectionChangedEventHandler changed = (_, args) =>
+            {
+                notifications++; actions.Add(args.Action);
+                var count = view.Count;
+                var contains = rows.All(row => view.Contains(row));
+                _ = view.CurrentItem;
+                Check(count == rows.Count && contains, label + " notifications expose the current bound view.");
+            };
+            rows.CollectionChanged += changed;
+            try
+            {
+                sort?.Invoke(view);
+                grid.SelectedItem = kept;
+                view.MoveCurrentTo(kept);
+                void Apply(IReadOnlyList<T> next)
+                {
+                    var selectedId = grid.SelectedItem is T selected ? key(selected) : null;
+                    ReconcileDockRows(rows, next, key);
+                    // Match the existing callers' key-based selection restoration, then worker sorting.
+                    if (selectedId is not null) grid.SelectedItem = rows.FirstOrDefault(row => key(row) == selectedId);
+                    sort?.Invoke(view);
+                    Check(ReferenceEquals(grid.ItemsSource, rows) && grid.SelectedItem is T current && key(current) == key(kept),
+                        label + " reconciliation retains the same bound collection and selected identity.");
+                }
+                Apply([kept, removed, added]);
+                Check(notifications == 1 && actions.SetEquals([NotifyCollectionChangedAction.Add]),
+                    label + " add performs one real source mutation while a row is selected.");
+                Apply([kept, added]);
+                Check(notifications == 2 && actions.Contains(NotifyCollectionChangedAction.Remove),
+                    label + " removal performs a real source mutation without replacing the selected identity.");
+                Apply([replaced, added]);
+                Check(notifications == 3 && actions.SetEquals([
+                        NotifyCollectionChangedAction.Add, NotifyCollectionChangedAction.Remove, NotifyCollectionChangedAction.Replace]) &&
+                    ReferenceEquals(grid.SelectedItem, replaced) && ReferenceEquals(rows[0], replaced) && ReferenceEquals(rows[1], added),
+                    label + " replacement restores selection to the new row object with the same key.");
+                Check(rows.Select(key).SequenceEqual([key(kept), key(added)]) &&
+                    view.Cast<T>().Select(key).SequenceEqual(finalOrder) &&
+                    (view.CurrentItem is null || view.Contains(view.CurrentItem)),
+                    label + " final rows, sort order and current-item membership remain valid.");
+                Apply(rows.ToArray());
+                Check(notifications == 3, label + " unchanged reconciliation produces no source notifications.");
+                var refused = false;
+                try { ReconcileDockRows(rows, new[] { replaced, replaced }, key); }
+                catch (System.IO.InvalidDataException) { refused = true; }
+                Check(refused && notifications == 3 && ReferenceEquals(grid.ItemsSource, rows) &&
+                    ReferenceEquals(grid.SelectedItem, replaced) && ReferenceEquals(rows[0], replaced) && ReferenceEquals(rows[1], added),
+                    label + " duplicate keys refuse before altering rows, selection or the source collection.");
+                Check(!grid.IsLoaded && !grid.IsVisible && PresentationSource.FromVisual(grid) is null,
+                    label + " bound-grid checks remain unshown without a presentation source.");
+            }
+            finally
+            {
+                rows.CollectionChanged -= changed;
+                grid.ItemsSource = null;
+            }
+        }
+
+        var at = DateTimeOffset.UnixEpoch.AddSeconds(10);
+        var keptTask = new TaskDockRow("main", new("task-kept", 1, CollaborationTaskStatus.Running,
+            "coordinator-chat", "lead", null, "coordinator-run", 1, at), "Lead");
+        var removedTask = keptTask with { Record = keptTask.Record with { TaskId = "task-removed" } };
+        var replacedTask = keptTask with { Record = keptTask.Record with { Revision = 2 } };
+        var addedTask = keptTask with { Record = keptTask.Record with { TaskId = "task-added" } };
+        Exercise("Tasks", keptTask, removedTask, replacedTask, addedTask, row => row.TaskId, null,
+            [keptTask.TaskId, addedTask.TaskId]);
+
+        var keptWorker = new WorkerDockRow("task", new("worker-kept", "context-kept", "helper", null,
+            "coordinator", WorkflowStatus.Running, 1), "Zeta", null);
+        var removedWorker = keptWorker with { Coordinate = keptWorker.Coordinate with { RunId = "worker-removed", ConversationId = "context-removed" }, Agent = "Beta" };
+        var replacedWorker = keptWorker with { Coordinate = keptWorker.Coordinate with { Status = WorkflowStatus.Completed, Revision = 2 }, CompletedAt = at };
+        var addedWorker = keptWorker with { Coordinate = keptWorker.Coordinate with { RunId = "worker-added", ConversationId = "context-added" }, Agent = "Alpha" };
+        Exercise("Workers", keptWorker, removedWorker, replacedWorker, addedWorker, row => row.RunId,
+            view => WorkerDockProjection.Sort(view, true, nameof(WorkerDockRow.Agent), ListSortDirection.Ascending),
+            [addedWorker.RunId, keptWorker.RunId]);
+        return checks;
+    }
+
     private async Task<int> CheckDockAwaitAndReadContractsAsync()
     {
         if (IsConnected || teamPresenters.Count != 0)

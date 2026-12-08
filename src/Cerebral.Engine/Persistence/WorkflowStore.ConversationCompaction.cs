@@ -1,3 +1,4 @@
+using Cerebral.Engine.Workflows;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Workflows;
 using Microsoft.Data.Sqlite;
@@ -6,7 +7,11 @@ namespace Cerebral.Engine.Persistence;
 
 public sealed partial class WorkflowStore
 {
-    public ConversationCompactionReceipt RequestConversationCompaction(ConversationCompactionRequest request)
+    public ConversationCompactionReceipt RequestConversationCompaction(ConversationCompactionRequest request) =>
+        RequestConversationCompactionCore(request, null);
+    public ConversationCompactionReceipt RequestConversationCompaction(ConversationCompactionRequest request,
+        WorkflowResourceSelection selection) => RequestConversationCompactionCore(request, selection ?? throw new ArgumentNullException(nameof(selection)));
+    private ConversationCompactionReceipt RequestConversationCompactionCore(ConversationCompactionRequest request, WorkflowResourceSelection? selection)
     {
         ArgumentNullException.ThrowIfNull(request);
         Identifier(request.RequestId, nameof(request.RequestId));
@@ -15,8 +20,11 @@ public sealed partial class WorkflowStore
         if (request.ExpectedConversationRevision < 0)
             throw new ArgumentOutOfRangeException(nameof(request.ExpectedConversationRevision));
 
-        return journal.Transact((connection, transaction) =>
+        if (UsesSlots && selection is null) throw EpochDenied(Admission.Snapshot!.Binding);
+        if (!UsesSlots && selection is not null) throw new InvalidOperationException("Addressed selection requires slot mode.");
+        return AdmissionTransact((connection, transaction) =>
         {
+            if (UsesSlotsIn(transaction)) return RequestSlotCompaction(connection, transaction, request, selection!);
             if (ReadCompactionRequest(connection, transaction, request.RequestId) is { } prior)
             {
                 if (prior.ConversationId != request.ConversationId ||
@@ -32,8 +40,9 @@ public sealed partial class WorkflowStore
                 if ((long)owner.ExecuteScalar()! == 0)
                     throw new KeyNotFoundException("Conversation was not found.");
             }
-            using (var active = EventJournal.Command(connection, transaction, """
+            using (var active = EventJournal.Command(connection, transaction, $"""
                 SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE conversation_id=$conversation
+                    AND ({EpochEligibility(Admission, "workflow_runs")})
                     AND status NOT IN ('Completed','Failed','Cancelled'));
                 """))
             {
@@ -55,6 +64,8 @@ public sealed partial class WorkflowStore
                     throw Conflict("This conversation already has a pending one-time compaction request.");
             }
 
+            GuardResource(connection, transaction, request.ConversationId,
+                WorkflowRetainedResourceKind.CompactionRequest, request.RequestId);
             var at = DateTimeOffset.UtcNow;
             using (var insert = EventJournal.Command(connection, transaction, """
                 INSERT INTO conversation_compaction_requests
@@ -82,6 +93,7 @@ public sealed partial class WorkflowStore
     public ConversationCompactionReceipt? GetPendingConversationCompaction(string conversationId)
     {
         Identifier(conversationId, nameof(conversationId));
+        if (UsesSlots) return ReadPendingCompactionSlot(conversationId);
         using var connection = journal.Open();
         using var command = EventJournal.Command(connection, null, """
             SELECT request_id,conversation_id,expected_revision,requested_at,consumed_by_run_id
@@ -114,6 +126,9 @@ public sealed partial class WorkflowStore
         WorkflowSubmission submission, DateTimeOffset consumedAt)
     {
         if (submission.ConversationCompactionRequestId is not { } requestId) return;
+        if (UsesSlotsIn(transaction)) { ConsumeSlotCompaction(connection, transaction, submission, requestId, consumedAt); return; }
+        GuardResource(connection, transaction, submission.ConversationId,
+            WorkflowRetainedResourceKind.CompactionRequest, requestId);
         using var update = EventJournal.Command(connection, transaction, """
             UPDATE conversation_compaction_requests
             SET consumed_by_run_id=$run,consumed_at=$at

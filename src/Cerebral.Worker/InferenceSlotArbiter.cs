@@ -10,7 +10,8 @@ internal sealed class InferenceSlotArbiter
     private readonly List<int> available;
     private readonly LocalContextAffinityKey?[] owners;
     private readonly bool[] borrowed;
-    private readonly LinkedList<Waiter> interactive = new(), normal = new();
+    private readonly LinkedList<Waiter> interactive = new(), coordinator = new(), normal = new();
+    private readonly WorkerReadyFairness fairness = new();
     private Exception? closed;
 
     internal InferenceSlotArbiter(int count)
@@ -39,9 +40,11 @@ internal sealed class InferenceSlotArbiter
                         if (owners[available[i]] == key) { at = i; break; }
                 var id = available[at]; available.RemoveAt(at);
                 borrowed[id] = true; owners[id] = owner;
+                fairness.RecordGrant(priority, false, false);
                 return Task.FromResult(id);
             }
-            var queue = priority == InferencePriority.Interactive ? interactive : normal;
+            var queue = priority == InferencePriority.Interactive ? interactive :
+                priority == InferencePriority.Coordinator ? coordinator : normal;
             var waiter = new Waiter(queue, owner); waiter.Node = queue.AddLast(waiter);
             waiter.Cancellation = token.Register(() => Cancel(waiter, token));
             if (waiter.Node is null) waiter.Cancellation.Unregister();
@@ -66,11 +69,16 @@ internal sealed class InferenceSlotArbiter
             if (closed is not null) return;
             if ((uint)id >= (uint)owners.Length) throw new ArgumentOutOfRangeException(nameof(id));
             if (!borrowed[id]) throw new InvalidOperationException("Inference slot is not borrowed.");
-            var waiter = interactive.First?.Value ?? normal.First?.Value;
-            if (waiter is null) { borrowed[id] = false; available.Add(id); return; }
-            // Keep the exact previous priority/FIFO waiter policy. Matching a different waiter
-            // is not a reason to bypass the head; ownership changes to the admitted borrower.
+            if (interactive.Count == 0 && coordinator.Count == 0 && normal.Count == 0)
+            { borrowed[id] = false; available.Add(id); return; }
+            var priority = fairness.Select(interactive.Count > 0, coordinator.Count > 0, normal.Count > 0);
+            var queue = priority == InferencePriority.Interactive ? interactive :
+                priority == InferencePriority.Coordinator ? coordinator : normal;
+            var waiter = queue.First!.Value;
+            // FIFO within a host priority class; bounded accepted grants prevent lower-class
+            // starvation. Context affinity never bypasses a waiter or releases quarantine.
             Remove(waiter); owners[id] = waiter.Owner;
+            fairness.RecordGrant(priority, coordinator.Count > 0, normal.Count > 0);
             waiter.Completion.TrySetResult(id);
         }
     }
@@ -80,7 +88,7 @@ internal sealed class InferenceSlotArbiter
         {
             if (closed is not null) return;
             closed = error ?? new ChannelClosedException(); available.Clear(); Array.Clear(owners);
-            foreach (var waiter in interactive.Concat(normal).ToArray())
+            foreach (var waiter in interactive.Concat(coordinator).Concat(normal).ToArray())
             { Remove(waiter); waiter.Completion.TrySetException(closed); }
         }
     }

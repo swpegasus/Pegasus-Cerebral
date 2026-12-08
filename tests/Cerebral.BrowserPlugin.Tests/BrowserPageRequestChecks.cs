@@ -1,10 +1,9 @@
-using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Cerebral.BrowserPlugin;
 using Cerebral.Core;
+using Cerebral.BrowserPlugin.Tests;
 
 internal static class BrowserPageRequestChecks
 {
@@ -25,8 +24,15 @@ internal static class BrowserPageRequestChecks
         plugin.Initialize(new PageHost(Path.Combine(root, "page-requests")));
         object Args(string id, string path, int maximumBytes = 65536, int maximumTextBytes = 12000) =>
             new { requestId = id, url = site.Url + path, maximumBytes, maximumTextBytes };
-        Task<ToolResult> Call(object input, ToolExecutionContext? selected = null, CancellationToken token = default) =>
-            plugin.ExecuteAsync(new("browser.request", E(input)), selected ?? context, token);
+        Task<ToolResult> Call(object input, ToolExecutionContext? selected = null, CancellationToken token = default)
+        {
+            var arguments = E(input);
+            var source = selected ?? context;
+            var requestId = arguments.TryGetProperty("requestId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : "invalid";
+            var invocation = source with { EffectId = source.EffectId ?? "synthetic-" + requestId };
+            invocation = BrowserManagedInternetChecks.WithFakeInternet(invocation, "browser.request", site.SendAsync);
+            return plugin.ExecuteAsync(new("browser.request", arguments), invocation, token);
+        }
 
         var input = Args("read-once", "ok?token=fixture-marker#fragment-marker");
         var read = await Call(input, effectContext);
@@ -65,20 +71,20 @@ internal static class BrowserPageRequestChecks
             new { requestId = "user-info", url = site.Url.Replace("http://", "http://user:fixture@", StringComparison.Ordinal) }
         })
             Check(!(await Call(invalid)).Success, "closed read-only request boundary rejects unsupported input");
-        Check(site.Total == total, "invalid inputs dispatch no network traffic");
+        Check(site.Total == total, "invalid inputs make no fake broker sends");
 
         read = await Call(Args("redirect-ok", "redirect"));
         Check(read.Success && Data(read).GetProperty("redirects").GetInt32() == 1, "allowed relative redirect follows GET");
         denied = await Call(Args("redirect-denied", "outside"));
         Check(!denied.Success && denied.Content.Contains("outside-domain") && site.Count("/forbidden") == 0,
-            "redirect domain revalidated before target connection");
+            "redirect domain revalidated before another fake send");
         denied = await Call(Args("redirect-loop", "loop"));
         Check(!denied.Success && denied.Content.Contains("redirect-limit") && site.Count("/loop") == 6, "redirect chain is fixed and bounded");
         denied = await Call(Args("known-large", "large", 1024));
         Check(!denied.Success && denied.Content.Contains("response-byte-limit") && denied.EffectiveOutcome == ToolExecutionOutcome.Unknown,
-            "declared response byte quota is enforced without claiming an unsent request");
+            "synthetic host byte-limit refusal retains its dispatched Unknown outcome");
         denied = await Call(Args("chunked-large", "chunked", 1024));
-        Check(!denied.Success && denied.Content.Contains("response-byte-limit"), "streaming byte quota does not trust absent content length");
+        Check(!denied.Success && denied.Content.Contains("response-byte-limit"), "synthetic host refusal without content-length evidence remains rejected");
         read = await Call(Args("utf8-clip", "unicode", 65536, 256));
         var clipped = Data(read);
         Check(read.Success && clipped.GetProperty("truncated").GetBoolean() &&
@@ -103,7 +109,7 @@ internal static class BrowserPageRequestChecks
         }
         var slow = site.Count("/slow");
         replay = await Call(Args("cancelled-once", "slow"));
-        Check(replay.Content == denied.Content && site.Count("/slow") == slow, "unknown delivery never repeats GET");
+        Check(replay.Content == denied.Content && site.Count("/slow") == slow, "unknown delivery never repeats the fake GET");
         var timedOut = await Call(Args("timeout-once", "slow"));
         Check(!timedOut.Success && timedOut.EffectiveOutcome == ToolExecutionOutcome.Unknown, "HTTP timeout produces retained Unknown");
         Check(site.Count("/slow") == slow + 1, "distinct explicit request gets one attempt");
@@ -154,7 +160,7 @@ internal static class BrowserPageRequestChecks
         Check(metrics.GetProperty("current").GetProperty("jobs").GetInt32() == 0 &&
             metrics.GetProperty("current").GetProperty("tabs").GetInt32() == 0, "owned HTTP sessions close without a browser process");
         Console.WriteLine(JsonSerializer.Serialize(new { suite = "browser-page-request", checks,
-            evidence = "real isolated loopback HTTP plus deterministic address/correlation boundaries; no external page, browser launch, model or Source" }));
+            evidence = "public BrowserServicePlugin entrypoint with explicit fake managed authority/responses; no socket, DNS, browser, actual Main, model or installed acceptance" }));
         return checks;
     }
 
@@ -166,72 +172,60 @@ internal static class BrowserPageRequestChecks
         public void Publish(string eventType, string? jobId, object? data) { }
     }
 
+    // A fake host response source, not an HTTP listener or the production network broker.
     private sealed class PageSite : IAsyncDisposable
     {
-        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
-        private readonly CancellationTokenSource stop = new();
-        private readonly ConcurrentBag<Task> connections = [];
-        private readonly ConcurrentDictionary<string, int> counts = new();
-        private readonly Task loop;
-        public string Url { get; }
+        private readonly Dictionary<string, int> counts = new(StringComparer.Ordinal);
+        private bool disposed;
+        private int active;
+        public string Url => "http://127.0.0.1:43123/";
         public int SensitiveHeaders;
         public int Total => counts.Values.Sum();
         public int Count(string path) => counts.GetValueOrDefault(path);
         public TaskCompletionSource SlowEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public PageSite() { listener.Start(); Url = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/"; loop = ServeAsync(); }
-        private async Task ServeAsync()
+        public async Task<ManagedInternetResponse> SendAsync(ManagedInternetRequest request, CancellationToken token)
         {
-            try { while (!stop.IsCancellationRequested) connections.Add(HandleAsync(await listener.AcceptTcpClientAsync(stop.Token))); }
-            catch (OperationCanceledException) { }
-            catch (SocketException) when (stop.IsCancellationRequested) { }
-            await Task.WhenAll(connections);
-        }
-        private async Task HandleAsync(TcpClient client)
-        {
-            using (client)
+            ObjectDisposedException.ThrowIf(disposed, this);
+            token.ThrowIfCancellationRequested();
+            if (request.Method != "GET" || request.Url.Scheme != "http" || request.Url.Host != "127.0.0.1" || request.Url.Port != 43123 ||
+                request.Body is not null || request.FollowRedirects)
+                throw new InvalidOperationException("The fake fixture accepts only its own bounded GET calls.");
+            var path = request.Url.AbsolutePath;
+            counts[path] = Count(path) + 1;
+            if (request.Headers?.Keys.Any(name => name.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Authorization", StringComparison.OrdinalIgnoreCase) || name.StartsWith("X-", StringComparison.OrdinalIgnoreCase)) == true)
+                SensitiveHeaders++;
+            active++;
+            try
             {
-                try
+                if (path == "/slow") { SlowEntered.TrySetResult(); await Task.Delay(Timeout.Infinite, token); }
+                var status = 200;
+                var headers = new Dictionary<string, string[]> { ["Content-Type"] = ["text/plain; charset=utf-8"] };
+                var body = Encoding.UTF8.GetBytes("Browser HTTP source");
+                if (path is "/redirect" or "/outside" or "/loop")
                 {
-                    await using var stream = client.GetStream();
-                    using var reader = new StreamReader(stream, Encoding.ASCII, false, 1024, leaveOpen: true);
-                    var first = await reader.ReadLineAsync(stop.Token) ?? "";
-                    var path = first.Split(' ').ElementAtOrDefault(1)?.Split('?')[0] ?? "/";
-                    counts.AddOrUpdate(path, 1, (_, current) => current + 1);
-                    var headerBytes = first.Length;
-                    while (await reader.ReadLineAsync(stop.Token) is { Length: > 0 } header)
-                    {
-                        headerBytes += header.Length; if (headerBytes > 65536) return;
-                        if (header.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase) || header.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase) ||
-                            header.StartsWith("X-", StringComparison.OrdinalIgnoreCase)) Interlocked.Increment(ref SensitiveHeaders);
-                    }
-                    if (path == "/slow") { SlowEntered.TrySetResult(); await Task.Delay(Timeout.Infinite, stop.Token); }
-                    var status = "200 OK"; var extra = ""; var media = "text/plain; charset=utf-8";
-                    var body = Encoding.UTF8.GetBytes("Browser HTTP source");
-                    if (path is "/redirect" or "/outside" or "/loop")
-                    {
-                        status = "302 Found"; body = [];
-                        extra = "Location: " + (path == "/outside" ? Url.Replace("127.0.0.1", "localhost", StringComparison.Ordinal) + "forbidden" :
-                            path == "/loop" ? "/loop" : "/ok") + "\r\n";
-                    }
-                    else if (path == "/large" || path == "/chunked") body = new byte[4096];
-                    else if (path == "/escaped") body = new byte[16384];
-                    else if (path == "/unicode") body = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("😀", 200)));
-                    else if (path == "/binary") media = "application/octet-stream";
-                    else if (path == "/compressed") extra = "Content-Encoding: gzip\r\n";
-                    else if (path == "/invalid-utf8") body = [255];
-                    else if (path == "/auth") { status = "401 Unauthorized"; extra = "WWW-Authenticate: Basic realm=fixture\r\n"; body = []; }
-                    else if (path == "/download") extra = "Content-Disposition: attachment; filename=fixture.txt\r\n";
-                    else if (path == "/cookie") extra = "Set-Cookie: fixture-cookie=fixture; Path=/\r\n";
-                    var framing = path == "/chunked" ? "Transfer-Encoding: chunked\r\n" : "Content-Length: " + body.Length + "\r\n";
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\nContent-Type: " + media + "\r\n" + extra + framing + "Connection: close\r\n\r\n"), stop.Token);
-                    if (path == "/chunked") await stream.WriteAsync(Encoding.ASCII.GetBytes(body.Length.ToString("X") + "\r\n"), stop.Token);
-                    await stream.WriteAsync(body, stop.Token);
-                    if (path == "/chunked") await stream.WriteAsync(Encoding.ASCII.GetBytes("\r\n0\r\n\r\n"), stop.Token);
+                    status = 302; body = [];
+                    headers["Location"] = [path == "/outside" ? Url.Replace("127.0.0.1", "localhost", StringComparison.Ordinal) + "forbidden" : path == "/loop" ? "/loop" : "/ok"];
                 }
-                catch (IOException) { }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+                else if (path is "/large" or "/chunked")
+                    throw new InternetAccessException("response-byte-limit", "Synthetic host rejected an oversized dispatched response.", dispatched: true);
+                else if (path == "/escaped") body = new byte[16384];
+                else if (path == "/unicode") body = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("😀", 200)));
+                else if (path == "/binary") headers["Content-Type"] = ["application/octet-stream"];
+                else if (path == "/compressed") headers["Content-Encoding"] = ["gzip"];
+                else if (path == "/invalid-utf8") body = [255];
+                else if (path == "/auth") { status = 401; headers["WWW-Authenticate"] = ["Basic realm=fixture"]; body = []; }
+                else if (path == "/download") headers["Content-Disposition"] = ["attachment; filename=fixture.txt"];
+                else if (path == "/cookie") headers["Set-Cookie"] = ["fixture-cookie=fixture; Path=/"];
+                return new(status, request.Url, headers, body, 0, 1, 1, 0);
             }
+            finally { active--; }
         }
-        public async ValueTask DisposeAsync() { stop.Cancel(); listener.Stop(); await loop; stop.Dispose(); }
+        public ValueTask DisposeAsync()
+        {
+            if (active != 0) throw new InvalidOperationException("Fake requests must settle before fixture disposal.");
+            disposed = true;
+            return ValueTask.CompletedTask;
+        }
     }
 }

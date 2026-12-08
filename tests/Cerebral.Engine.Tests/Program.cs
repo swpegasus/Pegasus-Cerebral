@@ -1,5 +1,206 @@
 using Cerebral.Engine.Tests;
 
+if (args.Contains("--workflow-admission-only", StringComparer.Ordinal))
+{
+    if (args.Length != 2 || args[0] != "--workflow-admission-only" || !Path.IsPathFullyQualified(args[1]))
+        throw new ArgumentException("Usage: --workflow-admission-only <absolute-owned-parent>");
+    var checks = await WorkflowAdmissionTests.RunAsync(args[1]);
+    Console.WriteLine($"Workflow admission: {checks} controlled SQLite/task checks passed; no Worker/provider/model.");
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--command-continuation-only")
+{
+    if (args.Length != 1)
+    {
+        Console.Error.WriteLine("Usage: --command-continuation-only");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var tempParent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+    const string ownedPrefix = "Cerebral.CommandContinuation-";
+    var ownedName = ownedPrefix + Guid.NewGuid().ToString("N");
+    var scratch = Path.GetFullPath(Path.Combine(tempParent, ownedName));
+    var passed = false;
+    var checks = 0;
+    try
+    {
+        Directory.CreateDirectory(scratch);
+        checks = await WorkflowCommandContinuationTests.RunAsync(scratch);
+        passed = true;
+    }
+    catch
+    {
+        Console.Error.WriteLine($"Command continuation fixture failed; retained owned scratch: {scratch}");
+        throw;
+    }
+    finally
+    {
+        if (passed)
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (Path.GetFileName(scratch) != ownedName ||
+                !Guid.TryParseExact(ownedName[ownedPrefix.Length..], "N", out _) ||
+                !string.Equals(Path.GetDirectoryName(scratch), tempParent, comparison) ||
+                new DirectoryInfo(tempParent).Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                new DirectoryInfo(scratch).Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("The owned continuation fixture scratch changed before cleanup.");
+            if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
+        }
+    }
+    Console.WriteLine($"{checks} command continuation SQLite checks passed; synthetic handlers only.");
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--workflow-budget-only")
+{
+    if (args.Length != 1)
+    {
+        Console.Error.WriteLine("Usage: --workflow-budget-only");
+        Environment.ExitCode = 2;
+        return;
+    }
+    await WorkflowBudgetTests.RunAsync();
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--prepared-feature-command-only")
+{
+    var tempParent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+    const string ownedPrefix = "Cerebral.PreparedFeatureCommand-";
+    var ownedName = ownedPrefix + Guid.NewGuid().ToString("N");
+    var scratch = Path.GetFullPath(Path.Combine(tempParent, ownedName));
+    var passed = false;
+    var checks = 0;
+    try
+    {
+        Directory.CreateDirectory(scratch);
+        checks = await WorkflowPreparedFeatureCommandTests.RunAsync(scratch);
+        passed = true;
+    }
+    catch
+    {
+        Console.Error.WriteLine($"Prepared feature-command fixture failed; retained owned scratch: {scratch}");
+        throw;
+    }
+    finally
+    {
+        if (passed)
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (Path.GetFileName(scratch) != ownedName ||
+                !Guid.TryParseExact(ownedName[ownedPrefix.Length..], "N", out _) ||
+                !string.Equals(Path.GetDirectoryName(scratch), tempParent, comparison) ||
+                new DirectoryInfo(tempParent).Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                new DirectoryInfo(scratch).Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("The owned serial-command fixture scratch changed before cleanup.");
+            if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
+        }
+    }
+    Console.WriteLine($"{checks} prepared feature-command SQLite checks passed; synthetic handler only, no Worker or provider effect.");
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--initial-host-operation-only")
+{
+    var tempParent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+    const string ownedPrefix = "Cerebral.InitialHostOperation-";
+    var ownedName = ownedPrefix + Guid.NewGuid().ToString("N");
+    var scratch = Path.GetFullPath(Path.Combine(tempParent, ownedName));
+    var passed = false;
+    var checks = 0;
+    try
+    {
+        Directory.CreateDirectory(scratch);
+        checks = await WorkflowInitialHostOperationTests.RunAsync(scratch);
+        passed = true;
+    }
+    catch
+    {
+        Console.Error.WriteLine($"Initial host-operation fixture failed; retained owned scratch: {scratch}");
+        throw;
+    }
+    finally
+    {
+        if (passed)
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (Path.GetFileName(scratch) != ownedName ||
+                !Guid.TryParseExact(ownedName[ownedPrefix.Length..], "N", out _) ||
+                !string.Equals(Path.GetDirectoryName(scratch), tempParent, comparison) ||
+                new DirectoryInfo(tempParent).Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                new DirectoryInfo(scratch).Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("The owned initial fixture scratch changed before cleanup.");
+            if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
+        }
+    }
+    Console.WriteLine($"{checks} initial host-operation SQLite checks passed; synthetic handler only, no Worker, provider or installed effect.");
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--host-commands-only")
+{
+    var tempParent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+    const string ownedPrefix = "Cerebral.HostCommands-";
+    var ownedName = ownedPrefix + Guid.NewGuid().ToString("N");
+    var scratch = Path.GetFullPath(Path.Combine(tempParent, ownedName));
+    var passed = false;
+    var checks = 0;
+    try
+    {
+        Directory.CreateDirectory(scratch);
+        checks = await WorkflowHostCommandTests.RunAsync(scratch);
+        passed = true;
+    }
+    catch
+    {
+        Console.Error.WriteLine($"Host-command fixture failed; retained owned scratch: {scratch}");
+        throw;
+    }
+    finally
+    {
+        if (passed)
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (Path.GetFileName(scratch) != ownedName ||
+                !Guid.TryParseExact(ownedName[ownedPrefix.Length..], "N", out _) ||
+                !string.Equals(Path.GetDirectoryName(scratch), tempParent, comparison) ||
+                new DirectoryInfo(tempParent).Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                new DirectoryInfo(scratch).Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new IOException("The owned fixture scratch changed before cleanup.");
+            if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
+        }
+    }
+    Console.WriteLine($"{checks} same-run host-command SQLite checks passed; no Worker, provider or installed effect.");
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--owner-message-only")
+{
+    var scratch = Path.Combine(Path.GetTempPath(), "Cerebral.OwnerMessage-" + Guid.NewGuid().ToString("N"));
+    var checks = 0;
+    try
+    {
+        Directory.CreateDirectory(scratch);
+        WorkflowOwnerMessageTests.Run(scratch, (passed, reason) =>
+        {
+            if (!passed) throw new InvalidOperationException(reason);
+            checks++;
+        });
+        Console.WriteLine($"{checks} same-run owner-message SQLite checks passed; no model, Worker or installed effect.");
+    }
+    finally
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        if (Directory.Exists(scratch)) Directory.Delete(scratch, recursive: true);
+    }
+    return;
+}
+
 if (args.Length == 1 && args[0] == "--workflow-activity-totals-only")
 {
     var scratch = Path.Combine(Path.GetTempPath(), "Cerebral.ActivityTotals-" + Guid.NewGuid().ToString("N"));

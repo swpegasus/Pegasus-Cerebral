@@ -53,6 +53,9 @@ public static class PreparedReasoningTests
             Check(body.GetProperty("response_format").GetProperty("json_schema").GetProperty("schema").GetProperty("type").GetString() == "object",
                 "requested schema reaches the same counting and generation body");
             await ThrowsAsync<InvalidOperationException>(() => prepared.GenerateAsync(null, default)); checks++;
+            await prepared.DisposeAsync();
+            Check(((INativeOutputRejectionSource)prepared).ObserveOutputRejection() is null,
+                "valid native structured output never carries rejection evidence");
         }
         foreach (var sample in new[]
         {
@@ -152,6 +155,9 @@ public static class PreparedReasoningTests
                 !JsonSerializer.Serialize(result).Contains(Private, StringComparison.Ordinal), description);
             Check(quarantined ? fixture.Pool.Quarantined.Count == 1 : fixture.Pool.AvailableCount == 1,
                 "invalid output releases only acknowledged, confirmed-idle capacity");
+            await prepared.DisposeAsync();
+            Check(((INativeOutputRejectionSource)prepared).ObserveOutputRejection() is null,
+                "protocol, count, usage, empty and tagged refusals never mint JSON rejection evidence");
         }
         await RejectStream(Success(input: 4), "prompt count mismatch cannot adopt an otherwise valid action");
         await RejectStream(Success(generated: 385), "provider cannot exceed the combined prepared ceiling");
@@ -182,6 +188,88 @@ public static class PreparedReasoningTests
             var result = await prepared.GenerateAsync(null, default);
             Check(result.Finish == ModelGenerationFinish.Unknown && result.Text == "" && result.GeneratedTokens == 7 && result.EvaluatedTokens == 3,
                 "invalid structured content retains real terminal usage while withholding all text");
+        }
+        const string jsonRejectionPrefix = "Reasoning did not return one structured JSON object; output was not adopted.";
+        var malformedVisible = "{\"text\":\"" + Private + "\",\n\"broken\": }";
+        using (var fixture = new Fixture
+        {
+            StreamText = Frame(new { reasoning_content = Private }) + Frame(new { content = malformedVisible }, "stop") + Usage(),
+            CleanupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+        })
+        {
+            await using var prepared = await fixture.PrepareAsync(Request());
+            var callbacks = new List<string>();
+            var running = prepared.GenerateAsync(callbacks.Add, default);
+            try
+            {
+                await fixture.CleanupRequested.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                Check(!running.IsCompleted && callbacks.Count == 0 && fixture.Pool.AvailableCount == 0,
+                    "JSON rejection still awaits independent idle confirmation before releasing its exact lease");
+                Check(((INativeOutputRejectionSource)prepared).ObserveOutputRejection() is null,
+                    "rejection evidence cannot be observed while native cleanup is pending");
+            }
+            finally { fixture.CleanupGate.TrySetResult(); }
+            var result = await running;
+            var suffix = result.Error is { } error && error.StartsWith(jsonRejectionPrefix, StringComparison.Ordinal)
+                ? error[jsonRejectionPrefix.Length..] : "";
+            Check(result.Finish == ModelGenerationFinish.Unknown && result.Text == "" &&
+                result.GeneratedTokens == 7 && result.EvaluatedTokens == 3 &&
+                suffix.Length is > 0 and <= 256 &&
+                suffix.Contains(FormattableString.Invariant($" utf16Length={malformedVisible.Length} "), StringComparison.Ordinal) &&
+                System.Text.RegularExpressions.Regex.IsMatch(suffix,
+                    @"^ \[json-rejection/1 reason=parse root=unknown nativeFinish=stop utf16Length=[0-9]+ line=1 byte=[0-9]+\]$"),
+                "malformed visible JSON retains Stop-derived numeric rejection metadata without adopting the response");
+            Check(!JsonSerializer.Serialize(result).Contains(Private, StringComparison.Ordinal) &&
+                callbacks.Count == 0 && fixture.Pool.AvailableCount == 1 && fixture.Pool.Quarantined.Count == 0,
+                "parse diagnostics retain neither private deltas nor rejected visible text and preserve confirmed release");
+            Check(((INativeOutputRejectionSource)prepared).ObserveOutputRejection() is null,
+                "terminal rejection evidence still waits for ordinary preparation disposal");
+            await prepared.DisposeAsync();
+            var proof = ((INativeOutputRejectionSource)prepared).ObserveOutputRejection();
+            Check(proof?.Matches(result, prepared.Metadata) == true &&
+                !proof.Matches(result with { }, prepared.Metadata),
+                "settled parse rejection proves the exact returned instance, never an equal-looking result");
+        }
+        var nonObjectVisible = JsonSerializer.Serialize(new[] { Private });
+        using (var fixture = new Fixture
+        {
+            StreamText = Frame(new { reasoning_content = Private }) + Frame(new { content = nonObjectVisible }, "stop") + Usage()
+        })
+        {
+            await using var prepared = await fixture.PrepareAsync(Request());
+            var callbacks = new List<string>();
+            var result = await prepared.GenerateAsync(callbacks.Add, default);
+            var expectedError = jsonRejectionPrefix + FormattableString.Invariant(
+                $" [json-rejection/1 reason=non-object root=array nativeFinish=stop utf16Length={nonObjectVisible.Length} line=na byte=na]");
+            Check(result.Finish == ModelGenerationFinish.Unknown && result.Text == "" && result.Error == expectedError &&
+                result.GeneratedTokens == 7 && result.EvaluatedTokens == 3 &&
+                expectedError.Length - jsonRejectionPrefix.Length <= 256,
+                "valid non-object JSON is classified without converting it into an accepted object");
+            Check(!JsonSerializer.Serialize(result).Contains(Private, StringComparison.Ordinal) &&
+                callbacks.Count == 0 && fixture.Pool.AvailableCount == 1 && fixture.Pool.Quarantined.Count == 0,
+                "non-object diagnostics expose only root kind and length while preserving privacy and idle release");
+            await prepared.DisposeAsync();
+            Check(((INativeOutputRejectionSource)prepared).ObserveOutputRejection()?.Matches(result, prepared.Metadata) == true,
+                "ordinary successful disposal preserves exact non-object rejection evidence");
+        }
+        using (var fixture = new Fixture { NeverIdle = true,
+            StreamText = Frame(new { content = "not-json" }, "stop") + Usage() })
+        {
+            await using var prepared = await fixture.PrepareAsync(Request());
+            var result = await prepared.GenerateAsync(null, default);
+            await prepared.DisposeAsync();
+            Check(result.Finish == ModelGenerationFinish.Unknown && fixture.Pool.Quarantined.Count == 1 &&
+                ((INativeOutputRejectionSource)prepared).ObserveOutputRejection() is null,
+                "actual parse rejection with uncertain native cleanup never supplies known-failure proof");
+        }
+        using (var fixture = new Fixture { StreamText = Frame(new { content = "not-json" }, "stop") + Usage() })
+        {
+            await using var prepared = await fixture.PrepareAsync(Request() with { ResponseSchema = null });
+            var result = await prepared.GenerateAsync(null, default);
+            await prepared.DisposeAsync();
+            Check(result.Finish == ModelGenerationFinish.Stop && result.Text == "not-json" &&
+                ((INativeOutputRejectionSource)prepared).ObserveOutputRejection() is null,
+                "non-JSON mode keeps its existing adoption contract and cannot mint JSON rejection proof");
         }
         using (var fixture = new Fixture { GenerationStatus = HttpStatusCode.BadRequest })
         {
@@ -214,6 +302,9 @@ public static class PreparedReasoningTests
             var callbacks = new List<string>(); var result = await prepared.GenerateAsync(callbacks.Add, default);
             Check(result.Finish == ModelGenerationFinish.Unknown && callbacks.Count == 0 && fixture.Pool.Quarantined.Count == 1,
                 "unconfirmed terminal cleanup quarantines capacity and withholds content");
+            await prepared.DisposeAsync();
+            Check(((INativeOutputRejectionSource)prepared).ObserveOutputRejection() is null,
+                "quarantined native cleanup cannot provide known rejection evidence");
         }
         using (var fixture = new Fixture { CleanupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) })
         {
@@ -225,6 +316,9 @@ public static class PreparedReasoningTests
             Check(result.Finish == ModelGenerationFinish.Cancelled && result.CancellationConfirmed && result.Text == "" &&
                 result.GeneratedTokens == 7 && result.EvaluatedTokens == 3 && callbacks.Count == 0,
                 "cancellation after terminal preserves real usage and awaits confirmed cleanup before withholding publication");
+            await prepared.DisposeAsync();
+            Check(((INativeOutputRejectionSource)prepared).ObserveOutputRejection() is null,
+                "terminal cancellation cannot become known output rejection");
         }
         using (var fixture = new Fixture())
         {

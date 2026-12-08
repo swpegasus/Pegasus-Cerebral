@@ -26,7 +26,7 @@ public static class EngineCapabilityCheckTests
   Check(inspect.ExactEnginePinsMatch&&inspect.ExactProfilePinsMatch&&inspect.TargetSelected,"inspect compares exact owner/engine/profile route and revision pins");
   Check(client.Calls.SequenceEqual(new[]{"health","engine.status","agents.list"}),"inspect performs reads only and never modifies helper profiles");
   Check(alpha.ContextTokens!=beta.ContextTokens,"distinct historical helper contexts remain explicit");
-  var release=new EngineCapabilityCheckRelease("10000000-0000-4000-8000-000000000003",
+  var release=new EngineCapabilityCheckRelease("01a12d3c-3e5c-74c0-ac4e-90757108c5a8",
    EngineCapabilityCheck.PlanSha256(plan),DateTimeOffset.UtcNow.AddSeconds(-1),DateTimeOffset.UtcNow.AddMinutes(1),hash,true);
   var consumed=0;
   var receipt=await EngineCapabilityCheck.SubmitOnceAsync(client,plan,release,()=>consumed++,default);

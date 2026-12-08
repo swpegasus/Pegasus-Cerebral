@@ -20,11 +20,12 @@ internal sealed class ProgrammingCompilerContextContribution : IWorkflowToolCont
     private const int NormalizationReserveBytes = 4096; // Host-only handle (<=2048 ASCII chars) and single-window attribution/envelope.
     private const int MaximumObservedEffects = 64;
     private static readonly string[] RelevantTools = ["process.run", "file.write", "file.edit", "file.edit-range"];
-    private static readonly JsonSerializerOptions StateJson = new(ProgrammingEvidence.Json)
+    private static readonly JsonSerializerOptions StateJson = ProgrammingJson.Create(options =>
     {
-        PropertyNameCaseInsensitive = false, NumberHandling = JsonNumberHandling.Strict,
-        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
-    };
+        options.WriteIndented = false;
+        options.PropertyNameCaseInsensitive = false; options.NumberHandling = JsonNumberHandling.Strict;
+        options.UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow;
+    });
     private static readonly ContextProviderDescriptor ProviderDescriptor = new(ProviderId, 1,
         "Project bounded complete compiler observations from exact committed tool evidence.", Array.AsReadOnly(new[] { SlotId }), 1, PublicationBytes);
     private static ContextProviderRequest Template => new(ProviderId, 1,

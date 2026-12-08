@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Contracts.Workflows;
 using Cerebral.Core;
 using Cerebral.Engine.Persistence;
@@ -163,6 +164,8 @@ internal static class ConversationBuiltinLifecycleTests
         File.Copy(typeof(ConversationBuiltinLifecycleFixturePlugin).Assembly.Location, Path.Combine(directory, assembly));
         var document = JsonSerializer.SerializeToNode(new ServicePluginManifest
         {
+            SchemaVersion = 2,
+            RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
             Id = ConversationWorkflowModule.ModuleId, Name = "Conversation lifecycle fixture", Version = version,
             Assembly = assembly, EntryType = entryType ?? typeof(ConversationBuiltinLifecycleFixturePlugin).FullName!
         }, CerebralJson.Options)!.AsObject();

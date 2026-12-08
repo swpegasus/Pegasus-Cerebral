@@ -13,14 +13,17 @@ public sealed partial class ProgrammingAgentHarness
     public const string StagedId = "pegasus.programming:staged-repair";
     public const string StagedVersion = "1.0.0";
     private readonly bool stagedEdition;
+    private readonly bool taskBoundEdition;
     private static readonly string[] StageTools = ["file.read", "file.edit", "file.write", RangeEdit, ProgrammingSourceStructure.Name, "process.run"];
-    private static readonly JsonSerializerOptions StageJson = new(CerebralJson.Options)
-        { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+    private static readonly JsonSerializerOptions StageJson = ProgrammingJson.Create(options => options.UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow);
 
     public ProgrammingAgentHarness() { }
-    internal ProgrammingAgentHarness(bool staged)
+    internal ProgrammingAgentHarness(bool staged) : this(staged, taskBound: false) { }
+    internal ProgrammingAgentHarness(bool staged, bool taskBound)
     {
+        if (taskBound && !staged) throw new ArgumentException("Task-bound programming requires the staged edition.");
         stagedEdition = staged;
+        taskBoundEdition = taskBound;
         if (staged) Descriptor = new(StagedId, StagedVersion,
             "Read declared .NET inputs, prove the configured baseline, repair, build and check the current declared source before completing.",
             StageSchema(), ["filesystem.read", "filesystem.write", "process.execute"]) { SupportsSteering = true };
@@ -60,38 +63,266 @@ public sealed partial class ProgrammingAgentHarness
         public IReadOnlyList<string> MutationEffects { get; init; } = [];
     }
 
-    private static JsonElement StageSchema()
-    {
-        var text = new { type = "string", minLength = 1, maxLength = 4096 };
-        var stream = new { type = "string", maxLength = 4096 };
-        var integer = new { type = "integer", minimum = 1, maximum = 120 };
-        object Closed(object properties, params string[] required) => new { type = "object", properties, required, additionalProperties = false };
-        var expectation = Closed(new {
-            exitCode = new { type = "integer", minimum = 0, maximum = 255 }, stdout = stream, stderr = stream,
-            compilerDiagnostic = Closed(new { code = text, identifier = text, path = text,
-                line = new { type = "integer", minimum = 1, maximum = 1000000 } }, "code", "identifier", "path", "line")
-        }, "exitCode");
-        return Element(Closed(new {
-            rootPath = text, projectFile = text, configuration = new { type = "string", @enum = new[] { "Debug", "Release" } },
-            requiredInputs = new { type = "array", minItems = 1, maxItems = 8,
-                items = Closed(new { path = text, sha256 = new { type = "string", minLength = 64, maxLength = 64 },
-                    mutable = new { type = "boolean" } }, "path", "sha256", "mutable") },
-            build = Closed(new { arguments = new { type = "array", minItems = 4, maxItems = 24, items = text },
-                timeoutSeconds = integer }, "arguments", "timeoutSeconds"),
-            baseline = Closed(new { build = expectation, check = expectation }, "build"),
-            check = Closed(new { assemblyPath = text, timeoutSeconds = integer, stdout = stream, stderr = stream },
-                "assemblyPath", "timeoutSeconds", "stdout", "stderr"),
-            requireSourceChange = new { type = "boolean" }, verifyAfterEdit = new { type = "boolean" }
-        }, "rootPath", "projectFile", "configuration", "requiredInputs", "build", "baseline", "check", "requireSourceChange"));
-    }
+    private static JsonElement StageSchema() =>
+        // Parse only neutral JSON; no plugin CLR schema graph reaches serializer caches.
+        Parse("""
+        {
+          "type": "object",
+          "properties": {
+            "rootPath": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "projectFile": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096
+            },
+            "configuration": {
+              "type": "string",
+              "enum": [
+                "Debug",
+                "Release"
+              ]
+            },
+            "requiredInputs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "minLength": 64,
+                    "maxLength": 64
+                  },
+                  "mutable": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "path",
+                  "sha256",
+                  "mutable"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "build": {
+              "type": "object",
+              "properties": {
+                "arguments": {
+                  "type": "array",
+                  "minItems": 4,
+                  "maxItems": 24,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  }
+                },
+                "timeoutSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 120
+                }
+              },
+              "required": [
+                "arguments",
+                "timeoutSeconds"
+              ],
+              "additionalProperties": false
+            },
+            "baseline": {
+              "type": "object",
+              "properties": {
+                "build": {
+                  "type": "object",
+                  "properties": {
+                    "exitCode": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 255
+                    },
+                    "stdout": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "stderr": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "compilerDiagnostic": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4096
+                        },
+                        "identifier": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4096
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4096
+                        },
+                        "line": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 1000000
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "identifier",
+                        "path",
+                        "line"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "exitCode"
+                  ],
+                  "additionalProperties": false
+                },
+                "check": {
+                  "type": "object",
+                  "properties": {
+                    "exitCode": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 255
+                    },
+                    "stdout": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "stderr": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "compilerDiagnostic": {
+                      "type": "object",
+                      "properties": {
+                        "code": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4096
+                        },
+                        "identifier": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4096
+                        },
+                        "path": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4096
+                        },
+                        "line": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 1000000
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "identifier",
+                        "path",
+                        "line"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "exitCode"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "build"
+              ],
+              "additionalProperties": false
+            },
+            "check": {
+              "type": "object",
+              "properties": {
+                "assemblyPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "timeoutSeconds": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 120
+                },
+                "stdout": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "stderr": {
+                  "type": "string",
+                  "maxLength": 4096
+                }
+              },
+              "required": [
+                "assemblyPath",
+                "timeoutSeconds",
+                "stdout",
+                "stderr"
+              ],
+              "additionalProperties": false
+            },
+            "requireSourceChange": {
+              "type": "boolean"
+            },
+            "verifyAfterEdit": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "rootPath",
+            "projectFile",
+            "configuration",
+            "requiredInputs",
+            "build",
+            "baseline",
+            "check",
+            "requireSourceChange"
+          ],
+          "additionalProperties": false
+        }
+        """);
 
     // The host froze this catalog after filtering the accepted profile and capabilities.
     // Selecting a subset grants nothing; the host still rechecks current grants before dispatch.
-    private static string[] ReadStageTools(JsonElement settingsSnapshot)
+    private static string[] ReadStageTools(JsonElement settingsSnapshot, bool taskBound = false)
     {
         if (settingsSnapshot.ValueKind != JsonValueKind.Object ||
             !settingsSnapshot.TryGetProperty("resolvedSettingsVersion", out var version) ||
-            version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var edition) || edition != 5 ||
+            version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var edition) ||
+            // Edition 5 has the closed tool catalog. Edition 6 adds approved settings and
+            // receipt-consumer metadata; 7 adds owner verification; 8 adds chat permissions.
+            // All four keep the same bounded tools[].name catalog consumed below. Only the
+            // host-bound new edition reads that common subset; it neither retags the full
+            // snapshot nor interprets the added fields as grants. The host still validates
+            // their original semantics and rechecks actual tool permissions on dispatch.
+            // Retained staged-repair v1 keeps its strict edition-5 contract.
+            (edition != 5 && (!taskBound || edition is not (6 or 7 or 8))) ||
             !settingsSnapshot.TryGetProperty("tools", out var descriptors) ||
             descriptors.ValueKind != JsonValueKind.Array || descriptors.GetArrayLength() > 1024)
             throw new ArgumentException("Staged repair requires the host-frozen execution tool catalog.");
@@ -111,7 +342,7 @@ public sealed partial class ProgrammingAgentHarness
     private static string[] ModelTools(Input input) => input.Stages is null ? input.Tools
         : input.Tools.Where(name => name != "process.run").ToArray();
 
-    private static Input ReadStageInput(JsonElement value, JsonElement settingsSnapshot)
+    private static Input ReadStageInput(JsonElement value, JsonElement settingsSnapshot, bool taskBound = false)
     {
         if (Encoding.UTF8.GetByteCount(value.GetRawText()) > 16 * 1024) throw new ArgumentException("Staged input exceeds 16 KiB.");
         ProgrammingEvidence.Unique(value);
@@ -121,7 +352,7 @@ public sealed partial class ProgrammingAgentHarness
             throw new ArgumentException("The staged contract requires bounded inputs, build, baseline and check plans.");
         // Reuse existing project/root validation; no new Main input/selection shape is assumed here.
         var input = ReadInput(Element(new { plan.RootPath, plan.ProjectFile, plan.Configuration,
-            selectedTools = ReadStageTools(settingsSnapshot), requiredChecks = new[] { "build", "run" } }));
+            selectedTools = ReadStageTools(settingsSnapshot, taskBound), requiredChecks = new[] { "build", "run" } }));
         var paths = new HashSet<string>(PathComparison == StringComparison.OrdinalIgnoreCase ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var file in plan.RequiredInputs)
         {
@@ -220,11 +451,21 @@ public sealed partial class ProgrammingAgentHarness
         files.Select(file => new { path = OperatingSystem.IsWindows() ? file.Path.ToUpperInvariant() : file.Path, sha256 = file.Sha256 })
             .OrderBy(file => file.path, StringComparer.Ordinal), Json));
 
-    private static void ValidateStageState(Input input, HarnessState state, AgentHarnessSnapshot snapshot)
+    private static void ValidateStageState(Input input, HarnessState state, AgentHarnessSnapshot snapshot,
+        bool taskBound = false)
     {
         var plan = input.Stages ?? throw new ArgumentException("Missing staged input binding.");
-        if (snapshot.Submission.DefinitionId != StagedId || snapshot.Submission.DefinitionVersion != StagedVersion)
+        var definitionId = taskBound ? ProgrammingTaskWorkflowAdapter.Id : StagedId;
+        var definitionVersion = taskBound ? ProgrammingTaskWorkflowAdapter.Version : StagedVersion;
+        if (snapshot.Submission.DefinitionId != definitionId || snapshot.Submission.DefinitionVersion != definitionVersion)
             throw new ArgumentException("The staged harness requires its exact accepted definition identity.");
+        // Only the task-bound adapter selects this mode, after validating the complete
+        // frozen assignment. Recheck its exact run/conversation join at this inner boundary.
+        if (taskBound && (snapshot.Submission.AgentTaskBinding is not
+                { SchemaVersion: 1, FullTask: { RecordType: "task", Revision: > 0 } } binding ||
+            binding.WorkerRunId != snapshot.Run.Id ||
+            binding.WorkerConversationId != snapshot.Submission.ConversationId))
+            throw new ArgumentException("The task-bound staged policy requires its exact admitted worker assignment.");
         if (state.Stages is not { } stage)
         {
             if (state.Phase != "start" || snapshot.Signal.Kind != WorkflowSignalKind.Start || snapshot.Effect is not null)

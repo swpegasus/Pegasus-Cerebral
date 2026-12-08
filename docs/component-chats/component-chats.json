@@ -1,0 +1,1547 @@
+{
+  "schema": "cerebral.component-chats/1",
+  "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+  "workspace": "C:\\CodexProjects\\Pegasus Cerebral",
+  "originals": [
+    {
+      "key": "cerebral_original",
+      "title": "Pegasus Cerebral — Original Knowledge Base",
+      "threadId": "01a09925-3fde-7773-a982-563d98cd82dc",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Historical Cerebral knowledge-base reference.",
+      "category": "historical-reference",
+      "scope": "Retained original context, not a current working-owner allocation",
+      "membership": {
+        "kind": "historical-reference"
+      },
+      "availability": {
+        "state": "unknown"
+      },
+      "contextRefs": [
+        {
+          "path": "docs/component-chats/original-advisor-handoff-20261011.md",
+          "purpose": "Dated public orientation; not private chat history"
+        }
+      ],
+      "keywords": [
+        "original knowledge base",
+        "Cerebral history",
+        "historical reference"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": null,
+      "projectName": null,
+      "projectAssociation": "not-observed",
+      "observedExecutionCwd": {
+        "path": null,
+        "state": "unavailable",
+        "reason": "No cwd available in this bounded pinned-metadata observation."
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "historical related-product reference; not current owner allocation"
+        }
+      ],
+      "projectRootStatus": "related public source reference only"
+    },
+    {
+      "key": "cortex_original",
+      "title": "Pegasus Cortex — Original Knowledge Base",
+      "threadId": "019ff269-3c07-7082-87cf-d9325d7e24ba",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Historical Cortex knowledge-base reference.",
+      "category": "historical-reference",
+      "scope": "Retained original context, not a current working-owner allocation",
+      "membership": {
+        "kind": "historical-reference"
+      },
+      "availability": {
+        "state": "unknown"
+      },
+      "contextRefs": [
+        {
+          "path": "docs/component-chats/original-advisor-handoff-20261011.md",
+          "purpose": "Dated public orientation; not private chat history"
+        }
+      ],
+      "keywords": [
+        "original knowledge base",
+        "Cortex history",
+        "historical reference"
+      ],
+      "projectTerms": [
+        "Pegasus Cortex",
+        "Cortex"
+      ],
+      "projectId": null,
+      "projectName": null,
+      "projectAssociation": "not-observed",
+      "observedExecutionCwd": {
+        "path": null,
+        "state": "unavailable",
+        "reason": "No cwd available in this bounded pinned-metadata observation."
+      },
+      "relatedProducts": [
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cortex-source",
+          "relation": "historical related-product reference; not current owner allocation"
+        }
+      ],
+      "projectRootStatus": "related public source reference only"
+    }
+  ],
+  "components": [
+    {
+      "key": "coordinator",
+      "title": "Cerebral Coordinator",
+      "threadId": "01a12d3c-3e5c-74c0-ac4e-90757108c5a8",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Coordinates permanent owners, dependencies, combined evidence and acceptance.",
+      "category": "coordination",
+      "scope": "Cerebral and Cortex integration",
+      "brief": "docs/component-chats/coordinator.md",
+      "contextRefs": [
+        {
+          "path": "docs/CODING-GUIDANCE.md",
+          "purpose": "Project engineering boundaries"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 15
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "active"
+      },
+      "keywords": [
+        "coordination",
+        "core completion",
+        "five workers",
+        "Cortex workflows",
+        "deployment",
+        "verification"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral",
+        "Pegasus Cortex",
+        "Cortex"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral",
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        },
+        {
+          "ref": "cortex-source",
+          "relation": "related integration context"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "core",
+      "title": "Cerebral Core Framework",
+      "threadId": "01a12d3a-d093-7f53-9f1d-6cb4d32aa18e",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Core contracts, Main orchestration and shared desktop host seams.",
+      "category": "cerebral-component",
+      "scope": "Core Framework and Main",
+      "brief": "docs/component-chats/core.md",
+      "contextRefs": [
+        {
+          "path": "docs/REBUILD-CONTRACT.md",
+          "purpose": "Core and interface target contracts"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 17
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "active"
+      },
+      "keywords": [
+        "core",
+        "Main",
+        "orchestration",
+        "contracts",
+        "desktop host"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "engine",
+      "title": "Cerebral Engine and Model Runtime",
+      "threadId": "01a12d3b-4087-7b80-8146-eeb868cac6e7",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Engine/model execution, context, leases, cancellation and retained work.",
+      "category": "cerebral-component",
+      "scope": "Engine and Conversation runtime",
+      "brief": "docs/component-chats/engine.md",
+      "contextRefs": [
+        {
+          "path": "docs/ENGINE-PLUGIN-CONTRACT.md",
+          "purpose": "Engine extension contract"
+        },
+        {
+          "path": "docs/CONTEXT.md",
+          "purpose": "Context and recovery contracts"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 18
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "engine",
+        "conversation",
+        "model runtime",
+        "leases",
+        "context",
+        "cancellation"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "plugins",
+      "title": "Cerebral Plugins and Integration",
+      "threadId": "01a12d3b-47fb-77c2-873d-d2a3671757c8",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Removable package lifecycle, desktop/service contributions and integrations.",
+      "category": "cerebral-component",
+      "scope": "Plugins and integration",
+      "brief": "docs/component-chats/plugins.md",
+      "contextRefs": [
+        {
+          "path": "docs/EXTENSIONS.md",
+          "purpose": "Relevant extension and lifecycle sections"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 19
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "plugins",
+        "packages",
+        "mounts",
+        "optional dependencies",
+        "goal",
+        "planning"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "configurator",
+      "title": "Cerebral Configurator and User Experience",
+      "threadId": "01a12d3b-51c8-7631-ac02-d7a47151e10b",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Configuration forms, owner-bound settings and desktop usability.",
+      "category": "cerebral-component",
+      "scope": "Configuration and user experience",
+      "brief": "docs/component-chats/configurator.md",
+      "contextRefs": [
+        {
+          "path": "docs/CONFIGURATION-UX.md",
+          "purpose": "Configuration interface contracts"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 20
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "Configuration",
+        "Integrator",
+        "settings",
+        "desktop UX",
+        "forms"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "programming",
+      "title": "Cerebral Programming Workflow",
+      "threadId": "01a12d3b-590b-78a0-9bfc-137b86f643bb",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Programming inspect, plan, edit, verify and repair workflows.",
+      "category": "cerebral-component",
+      "scope": "Programming workflow",
+      "brief": "docs/component-chats/programming.md",
+      "contextRefs": [
+        {
+          "path": "docs/HARNESS.md",
+          "purpose": "Verification and workflow evidence"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 21
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "programming",
+        "inspect plan edit",
+        "build verify repair",
+        "source tools",
+        "recipes"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "books",
+      "title": "Cerebral Books Workflow Reserve",
+      "threadId": "01a12d3b-607d-7370-9a51-783af39ef79c",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Retained Books workflow ownership; parked work needs a separate current allocation.",
+      "category": "deferred-workstream",
+      "scope": "Books",
+      "brief": "docs/component-chats/books.md",
+      "contextRefs": [
+        {
+          "path": "docs/BOOKS-WORKFLOW.md",
+          "purpose": "Books contracts and deferred context"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 22
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "Books",
+        "canon",
+        "chapters",
+        "manuscript",
+        "deferred"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "installation",
+      "title": "Cerebral Installation and Updates Reserve",
+      "threadId": "01a12d3b-68eb-7012-8598-f2aa963c3dde",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Cerebral install/update, packaging, recovery and fresh-system qualification.",
+      "category": "cerebral-component",
+      "scope": "Installation and updates",
+      "brief": "docs/component-chats/installation.md",
+      "contextRefs": [
+        {
+          "path": "docs/INSTALLATION.md",
+          "purpose": "Installation source and qualification boundaries"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 23
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "installation",
+        "updates",
+        "bootstrap",
+        "fresh system",
+        "recovery"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "cortex_coordinator",
+      "title": "Cortex Coordinator and Cerebral Contract",
+      "threadId": "01a12d3b-7157-7352-ac1f-a5f549ceb103",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Cortex ownership and the cross-product Cerebral interoperability boundary.",
+      "category": "cortex-component",
+      "scope": "Cortex and Cerebral contract",
+      "brief": "docs/component-chats/cortex_coordinator.md",
+      "contextRefs": [
+        {
+          "path": "docs/CORTEX-NATIVE-TRANSPORT.md",
+          "purpose": "Cross-product transport contract"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 28
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "Cortex coordination",
+        "cross-product contracts",
+        "transport",
+        "integration"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral",
+        "Pegasus Cortex",
+        "Cortex"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral",
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cortex-source",
+          "relation": "domain source-context reference"
+        },
+        {
+          "ref": "cerebral-source",
+          "relation": "related integration context"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "cortex_knowledge",
+      "title": "Cortex Knowledge and Assets Reserve",
+      "threadId": "01a12d3b-79fa-7582-aa10-461ab3506979",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Knowledge/reference assets, bounded retrieval and relevant retained context.",
+      "category": "cortex-component",
+      "scope": "Cortex knowledge and assets",
+      "brief": "docs/component-chats/cortex_knowledge.md",
+      "contextRefs": [
+        {
+          "path": "docs/cortex-agent-operations.md",
+          "purpose": "Typed reference retrieval boundaries"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 27
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "knowledge",
+        "assets",
+        "bounded retrieval",
+        "references"
+      ],
+      "projectTerms": [
+        "Pegasus Cortex",
+        "Cortex"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cortex-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "cortex_operations",
+      "title": "Cortex Native Pipe and PAO Reserve",
+      "threadId": "01a12d3b-81be-7c70-98ca-6c086ef8a9fb",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Native Cortex transport and typed PAO operational boundaries.",
+      "category": "cortex-component",
+      "scope": "Cortex native pipe and PAO",
+      "brief": "docs/component-chats/cortex_operations.md",
+      "contextRefs": [
+        {
+          "path": "docs/cortex-agent-operations.md",
+          "purpose": "Installed continuity and PAO routes"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 26
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "native pipes",
+        "PAO",
+        "typed operations",
+        "execution boundaries"
+      ],
+      "projectTerms": [
+        "Pegasus Cortex",
+        "Cortex"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cortex-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "personality_voice",
+      "title": "Cerebral Personality and Voice Reserve",
+      "threadId": "01a12d70-2554-79f1-958d-fb1e59fda62e",
+      "hostId": "local",
+      "status": "private-implementation-qualified-normal-adoption-pending",
+      "brief": "docs/component-chats/personality_voice.md",
+      "kind": "codex",
+      "role": "Retained personality/voice ownership; parked work is not activated by this directory.",
+      "category": "deferred-workstream",
+      "scope": "Personality and voice",
+      "contextRefs": [
+        {
+          "path": "docs/EXTENSIONS.md",
+          "purpose": "Optional contribution boundaries"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 24
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "personality",
+        "voice",
+        "speech",
+        "presets",
+        "deferred"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "help",
+      "title": "Cerebral Help and Documentation",
+      "threadId": "01a13513-9dab-7691-a6d9-af6fdbdabb34",
+      "hostId": "local",
+      "status": "active-assigned",
+      "brief": "docs/component-chats/help.md",
+      "kind": "codex",
+      "role": "Permanent Help, public documentation, architecture explanations and owner registry.",
+      "category": "cerebral-component",
+      "scope": "Help and documentation",
+      "contextRefs": [
+        {
+          "path": "docs/INSTALLATION.md",
+          "purpose": "Current public installation contract"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 25
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "active"
+      },
+      "keywords": [
+        "documentation",
+        "Help",
+        "architecture",
+        "owner directory",
+        "public contracts"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "cerebral_efficiency_audit",
+      "title": "Cerebral Efficiency Audit",
+      "threadId": "01a1f777-5fe3-78c0-9402-fc9a7d9c4bce",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Efficiency and evidence audit within an assigned Cerebral review scope.",
+      "category": "audit",
+      "scope": "Cerebral efficiency and evidence",
+      "contextRefs": [
+        {
+          "path": "docs/HARNESS.md",
+          "purpose": "Evidence tiers and focused verification"
+        },
+        {
+          "path": "docs/component-chats/audit-routing.md",
+          "purpose": "Dated audit orientation; verify current scope"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 16
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "efficiency",
+        "audit",
+        "evidence tiers",
+        "Cerebral review"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "cortex_efficiency_audit",
+      "title": "Cortex Efficiency Audit",
+      "threadId": "01a1f50b-3929-7e11-a5e9-09d5622c9044",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Cortex efficiency, bounded retrieval and operation-evidence review.",
+      "category": "audit",
+      "scope": "Cortex efficiency and evidence",
+      "contextRefs": [
+        {
+          "path": "docs/cortex-agent-operations.md",
+          "purpose": "Cortex continuity and PAO boundaries"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 29
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "efficiency",
+        "audit",
+        "PAO receipts",
+        "bounded context"
+      ],
+      "projectTerms": [
+        "Pegasus Cortex",
+        "Cortex"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cortex-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "generative_ui",
+      "title": "Cerebral Generative UI Plugin",
+      "threadId": "01a2261c-d264-7500-a4aa-e874f45cc60b",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Optional generative UI proposals/contracts; implementation and plugin availability need separate evidence.",
+      "category": "cerebral-component",
+      "scope": "Generative UI plugin",
+      "contextRefs": [
+        {
+          "path": "docs/EXTENSIONS.md",
+          "purpose": "Relevant optional UI contribution contracts"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 30
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "generative UI",
+        "plugin proposals",
+        "goal",
+        "planning",
+        "optional dependencies"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "model_backends_resources",
+      "title": "Cerebral Model Backends and Resources",
+      "threadId": "01a2261c-d5e1-7c10-8a90-99dbe8e902c2",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Model-provider backends and truthful resource/capacity projections.",
+      "category": "cerebral-component",
+      "scope": "Model backends and resources",
+      "contextRefs": [
+        {
+          "path": "docs/MODEL-RUNTIME.md",
+          "purpose": "Model runtime and resource contracts"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 31
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "model backends",
+        "providers",
+        "resources",
+        "capacity",
+        "model runtime"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "agent_workflow_tool_access",
+      "title": "Cerebral Agent Workflow and Tool Access",
+      "threadId": "01a2261c-d95d-7be1-8098-542d8272d22c",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Agent/tool workflows and the separately owned per-Main runtime directory proposal.",
+      "category": "cerebral-component",
+      "scope": "Agent workflows and tool access",
+      "contextRefs": [
+        {
+          "path": "docs/WORKFLOW-DATA.md",
+          "purpose": "Runtime workflow identity and data"
+        },
+        {
+          "path": "docs/EXTENSIONS.md",
+          "purpose": "Tool and extension contract sections"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 32
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "active"
+      },
+      "keywords": [
+        "agent workflow",
+        "tool access",
+        "per-Main directory",
+        "runtime context",
+        "permissions"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "cortex_connection_mcp_binding",
+      "title": "Cerebral Cortex Connection and MCP Binding",
+      "threadId": "01a22620-0219-7121-b191-4cc49d1422f4",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Cerebral-to-Cortex connection, authenticated discovery and MCP binding.",
+      "category": "cerebral-cortex-integration",
+      "scope": "Cortex connection and MCP binding",
+      "contextRefs": [
+        {
+          "path": "docs/CORTEX-NATIVE-TRANSPORT.md",
+          "purpose": "Transport contract"
+        },
+        {
+          "path": "docs/CORTEX-RESIDENT-AUTHORIZATION.md",
+          "purpose": "Resident authorization contract"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 33
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "Cortex connection",
+        "MCP binding",
+        "authentication",
+        "discovery"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral",
+        "Pegasus Cortex",
+        "Cortex"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral",
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        },
+        {
+          "ref": "cortex-source",
+          "relation": "related integration context"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "configuration_databases",
+      "title": "Cerebral Configuration and Database…",
+      "threadId": "01a22629-41cc-7a61-8e3d-ec5b43dde01c",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Configuration database-location controls and guarded close/reopen handoff.",
+      "category": "cerebral-component",
+      "scope": "Configuration database selection",
+      "contextRefs": [
+        {
+          "path": "docs/INSTALLATION.md#core-operational-database-folder-diagnostics",
+          "purpose": "Core database selection boundary"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 34
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "Configuration",
+        "database folders",
+        "cerebral.db",
+        "engine.db",
+        "close reopen"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cerebral-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "cortex_task_workflow_evidence",
+      "title": "Cortex Task Workflow and Evidence",
+      "threadId": "01a22ad9-930e-7c60-a642-02a7a361cccf",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Cortex task/workflow contracts, bounded evidence and review-qualified outcomes.",
+      "category": "cortex-component",
+      "scope": "Cortex task workflows and evidence",
+      "contextRefs": [
+        {
+          "path": "docs/cortex-agent-operations.md",
+          "purpose": "Task/reference/evidence operations"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 35
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "keywords": [
+        "task workflow",
+        "evidence",
+        "review outcomes",
+        "continuity"
+      ],
+      "projectTerms": [
+        "Pegasus Cortex",
+        "Cortex"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "cortex-source",
+          "relation": "domain source-context reference"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "shared_local_mcp",
+      "title": "Shared Local MCP Adapter",
+      "threadId": "01a1fd4f-d4ae-7511-aaa9-285b741ac293",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Neutral embeddable MCP transport/session library; product composition and authority remain product-owned.",
+      "category": "shared-infrastructure",
+      "scope": "Shared library consumed by Pegasus Cortex and Pegasus Cerebral",
+      "contextRefs": [
+        {
+          "path": "tools/SharedMcp/SharedMcp/SharedMcp.csproj",
+          "purpose": "Neutral core library manifest"
+        },
+        {
+          "path": "tools/SharedMcp/CerebralBackend/CerebralBackend.csproj",
+          "purpose": "Cerebral development consumer/composition; not installed adoption"
+        },
+        {
+          "path": "C:\\CodexProjects\\Pegasus Cortex\\src\\PegasusCortex.Mcp.Hosting\\PegasusCortex.Mcp.Hosting.csproj",
+          "purpose": "Cortex consumer of pinned shared source"
+        },
+        {
+          "path": "C:\\CodexProjects\\Pegasus Cortex\\third_party\\SharedMcp\\PROVENANCE.md",
+          "purpose": "Canonical import/update policy and qualified evidence tiers"
+        }
+      ],
+      "membership": {
+        "kind": "project-pinned",
+        "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+        "pinnedIndex": 38
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "notLoaded"
+      },
+      "brief": "tools/SharedMcp/README.md",
+      "consumers": [
+        "Pegasus Cortex",
+        "Pegasus Cerebral"
+      ],
+      "keywords": [
+        "SharedMcp",
+        "MCP transport",
+        "sessions",
+        "correlation",
+        "cancellation",
+        "shared library"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral",
+        "Pegasus Cortex",
+        "Cortex",
+        "Shared Local MCP Adapter"
+      ],
+      "projectId": "32763544-a88a-4468-9352-4bdf71a47b1e",
+      "projectName": "Pegasus Cerebral",
+      "projectAssociation": "observed-app",
+      "observedExecutionCwd": {
+        "path": "C:\\CodexProjects\\Pegasus Cerebral",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral",
+        "Pegasus Cortex"
+      ],
+      "projectRoots": [
+        {
+          "ref": "shared-mcp-source",
+          "relation": "canonical shared-library source context"
+        },
+        {
+          "ref": "cerebral-source",
+          "relation": "related consuming product"
+        },
+        {
+          "ref": "cortex-source",
+          "relation": "related consuming product"
+        }
+      ],
+      "projectRootStatus": "public-reference"
+    },
+    {
+      "key": "mobile",
+      "title": "Cerebral - Mobile",
+      "threadId": "01a1f828-5d06-77e2-9151-a7f7a52bb493",
+      "hostId": "local",
+      "kind": "codex",
+      "role": "Separate mobile planning/workstream reference; not activated by roster membership.",
+      "category": "adjacent-workstream",
+      "scope": "Adjacent mobile workstream",
+      "contextRefs": [],
+      "membership": {
+        "kind": "adjacent-pinned",
+        "projectId": null,
+        "pinnedIndex": 36
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "idle"
+      },
+      "referenceStatus": "No public project brief registered here; lookup does not require private chat history.",
+      "keywords": [
+        "mobile",
+        "adjacent workstream",
+        "separate planning",
+        "parked"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": null,
+      "projectName": null,
+      "projectAssociation": "no-app-project",
+      "observedExecutionCwd": {
+        "path": "C:\\Users\\me\\Documents\\Codex\\2026-11-20\\cerebral-mobile",
+        "state": "app-reported",
+        "snapshotRef": "projectMetadataSnapshot"
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [],
+      "projectRootStatus": "unavailable: no public project-root reference verified here; observed cwd is not a canonical workspace."
+    },
+    {
+      "key": "design_product_page",
+      "title": "Cerberal Design Product Page",
+      "threadId": "6b0351b3-9d04-83e8-ba7f-cb1fe7fc1ad0",
+      "hostId": null,
+      "kind": "chatgpt",
+      "role": "ChatGPT design reference context, not a native Codex worker target.",
+      "category": "adjacent-reference",
+      "scope": "Adjacent product/design context",
+      "contextRefs": [],
+      "membership": {
+        "kind": "adjacent-pinned",
+        "projectId": null,
+        "pinnedIndex": 37
+      },
+      "availability": {
+        "state": "unknown",
+        "observedAppStatus": "idle"
+      },
+      "aliases": [
+        "Cerebral Design Product Page"
+      ],
+      "referenceStatus": "No public project brief registered here; lookup does not require private chat history.",
+      "keywords": [
+        "design",
+        "product page",
+        "ChatGPT reference",
+        "adjacent context"
+      ],
+      "projectTerms": [
+        "Pegasus Cerebral",
+        "Cerebral"
+      ],
+      "projectId": null,
+      "projectName": null,
+      "projectAssociation": "not-observed",
+      "observedExecutionCwd": {
+        "path": null,
+        "state": "unavailable",
+        "reason": "No local cwd exposed by observed ChatGPT metadata."
+      },
+      "relatedProducts": [
+        "Pegasus Cerebral"
+      ],
+      "projectRoots": [],
+      "projectRootStatus": "unavailable: no public project-root reference verified here; observed cwd is not a canonical workspace."
+    }
+  ],
+  "scope": "User-authorized active component coordination. Resolve exact existing owners, assign bounded finishing work, preserve product boundaries and unrelated state. Reserve titles do not impose a hold; only explicitly assigned slices are active and deliberately deferred features stay deferred.",
+  "startupHold": {
+    "requested": false,
+    "reason": "User confirmed ready and explicitly resumed bounded project development at GPT-6.1 Sol Extra High.",
+    "implementationAllowed": true,
+    "implementationScope": "Current individually assigned foundation/component finishing slices in COMPONENT-COORDINATION.md, including focused error/UI repairs and SDK/documentation compatibility. Original startup pause and development-wave-1 limit are historical; no blanket reserve activation or installed release is implied."
+  },
+  "inventorySnapshot": {
+    "observedAtUtc": "2026-12-01T04:48:12.202Z",
+    "source": "codex_app.list_threads pinned metadata; adjacent/original exact metadata confirmation",
+    "projectPinnedCount": 22,
+    "adjacentPinnedCount": 2,
+    "originalReferenceCount": 2,
+    "workAvailability": "unknown; app state is an observation, not a readiness/capacity claim"
+  },
+  "combinedGoalRef": "docs/COMPONENT-COORDINATION.md#current-combined-objective",
+  "identityBoundary": "threadId identifies a Codex task/chat or explicitly typed ChatGPT chat. It is not a Cerebral runtime ContextId, ProfileId, ConversationId or RunId.",
+  "runtimeDirectoryOwnerThreadId": "01a2261c-d95d-7be1-8098-542d8272d22c",
+  "directoryPolicy": {
+    "authority": "Passive lookup only. Directory membership never grants messaging, delegation or execution authority, releases parked work, or authorizes a runtime/product action.",
+    "availability": "availability.state stays unknown unless independently established for a current assignment. observedAppStatus is only the recorded app snapshot; active, idle and notLoaded do not prove accepted work, readiness or capacity.",
+    "surfaces": "Use kind plus exact threadId and hostId. A ChatGPT reference is not a native Codex task messaging target. Verify the actual surface and current user authorization before any send.",
+    "context": "Read root summary entries first. Follow a selected public brief/context reference on demand with a bounded read; dated briefs are orientation, not current source/assignment authority. Never embed prompts, transcripts, private history, credentials or private cache paths.",
+    "legacy": "Existing scope, startupHold and entry status values are retained prior coordination/checkpoint metadata, not new authorization or current availability.",
+    "editorialBounds": {
+      "maxEntries": 64,
+      "maxContextRefsPerEntry": 4,
+      "maxUtf8Bytes": 65536,
+      "maxReferenceReadUtf8Bytes": 4096,
+      "maxReferenceReadLines": 128,
+      "enforcement": "Documentation/static validation only; not product runtime limits.",
+      "maxSearchTermsPerEntry": 16,
+      "maxSearchTermCharacters": 48,
+      "maxProjectRootRefsPerEntry": 3
+    },
+    "implementation": "Role/domain labels record ownership, not implemented features, accepted dependency support or runtime plugin availability. Consult separately accepted source/runtime evidence; proposed Goal/Planning features are not activated or credited by this roster.",
+    "projectContext": "Search keywords/projectTerms and exact names/IDs, resolving projectRoots through projectRootCatalog. Entry projectId/projectName describe observed app grouping only. Cortex-domain chats may be grouped under Cerebral. observedExecutionCwd is a separately timestamped app report, not source ownership or current-working/native-file-ID proof. A missing public adjacent root stays unavailable."
+  },
+  "projectName": "Pegasus Cerebral",
+  "projectMetadataSnapshot": {
+    "observedAtUtc": "2026-12-01T05:07:24.214Z",
+    "source": "codex_app.list_threads selected pinned metadata + codex_app.list_projects",
+    "meaning": "App grouping and chat-reported cwd only; not source ownership, live OS cwd or working-tree custody."
+  },
+  "projectRootCatalog": {
+    "cerebral-source": {
+      "path": "C:\\CodexProjects\\Pegasus Cerebral",
+      "sourceContextName": "Pegasus Cerebral",
+      "publicReference": "README.md",
+      "basis": "Human-selected workspace, observed app project root, ordinary directory and public README existence.",
+      "verification": "path/public-reference only",
+      "nativeFileIdProof": false,
+      "custodyProof": false,
+      "currentWorkingTreeProof": false,
+      "observedAtUtc": "2026-12-01T05:12:01.511Z"
+    },
+    "cortex-source": {
+      "path": "C:\\CodexProjects\\Pegasus Cortex",
+      "sourceContextName": "Pegasus Cortex",
+      "publicReference": "C:\\CodexProjects\\Pegasus Cortex\\README.md",
+      "basis": "Declared Cortex source context, ordinary directory and public Pegasus Cortex README existence; not inferred from chat cwd.",
+      "verification": "path/public-reference only",
+      "nativeFileIdProof": false,
+      "custodyProof": false,
+      "currentWorkingTreeProof": false,
+      "observedAtUtc": "2026-12-01T05:12:01.511Z"
+    },
+    "shared-mcp-source": {
+      "path": "C:\\CodexProjects\\Pegasus Cerebral\\tools\\SharedMcp",
+      "sourceContextName": "Shared Local MCP Adapter",
+      "publicReference": "tools/SharedMcp/README.md",
+      "basis": "Shared-library owner declaration, ordinary directory and canonical public brief existence.",
+      "verification": "path/public-reference only",
+      "nativeFileIdProof": false,
+      "custodyProof": false,
+      "currentWorkingTreeProof": false,
+      "observedAtUtc": "2026-12-01T05:12:01.511Z",
+      "relatedProducts": [
+        "Pegasus Cortex",
+        "Pegasus Cerebral"
+      ]
+    }
+  }
+}

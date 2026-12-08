@@ -15,7 +15,7 @@ internal enum SourceRecoveryFailure
     pin_invalid, pin_changed, pin_inventory_changed, initializer_review_invalid,
     store_unavailable, store_sidecars_invalid, store_changed, store_bound, settings_invalid,
     hold_mismatch, selection_mismatch, rows_mismatch, row_storage_invalid, row_bound,
-    preflight_unavailable, resource_pause_required
+    preflight_unavailable, resource_pause_required, database_root_unpinned
 }
 
 /// <summary>Only an allowlisted code crosses the startup diagnostic boundary.</summary>

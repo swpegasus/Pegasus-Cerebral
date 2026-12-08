@@ -49,9 +49,8 @@ public static class WorkflowPortableSettingsTests
         var current = WorkerExecutionSnapshot.Bounded(snapshot);
         Check(WorkerExecutionSnapshot.Read(current).ApprovedPluginSettings?.Count == 0,
             "edition six writes and reads an explicit empty approved collection");
-        var legacy = JsonNode.Parse(current.GetRawText())!.AsObject();
-        legacy["resolvedSettingsVersion"] = 5;
-        legacy.Remove("approvedPluginSettings");
+        var legacy = JsonNode.Parse(WorkerExecutionSnapshot.Bounded(
+            snapshot with { ResolvedSettingsVersion = 5 }).GetRawText())!.AsObject();
         Check(WorkerExecutionSnapshot.Read(Parse(legacy.ToJsonString())).SourceSettingsVersion == 5,
             "edition five retains its original empty-settings reading");
         legacy["approvedPluginSettings"] = new JsonArray();

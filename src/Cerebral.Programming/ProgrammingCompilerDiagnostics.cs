@@ -171,7 +171,7 @@ internal static class ProgrammingCompilerDiagnostics
 
 internal static class ProgrammingEvidence
 {
-    internal static readonly JsonSerializerOptions Json = new(CerebralJson.Options) { WriteIndented = false };
+    internal static readonly JsonSerializerOptions Json = ProgrammingJson.Create(options => options.WriteIndented = false);
     internal static JsonElement Read(string text, int depth = 32)
     {
         using var document = JsonDocument.Parse(text, new JsonDocumentOptions { MaxDepth = depth });

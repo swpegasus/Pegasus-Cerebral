@@ -16,8 +16,8 @@ namespace Cerebral.Worker.Tests;
 /// This helper never launches a fixture, resolves installed credentials, loads a model, or uses an MCP fallback.</summary>
 internal static class NativeContinuityInteropProbe
 {
-    private const string CortexRoot = @"C:\Development\Pegasus-Cortex";
-    private const string CerebralRoot = @"C:\Development\Pegasus-Cerebral";
+    private const string CortexRoot = @"C:\CodexProjects\Pegasus Cortex";
+    private const string CerebralRoot = @"C:\CodexProjects\Pegasus Cerebral";
     private const string Space = "project.cerebral-interop";
     private const string PrivateAssignment = "PRIVATE_ASSIGNMENT_SENTINEL";
     private const string PrivateState = "PRIVATE_STATE_SENTINEL";
@@ -206,14 +206,14 @@ internal static class NativeContinuityInteropProbe
         }
     }
 
-    private sealed record Admission(HostSettings Host, InstalledWorkerProcessIdentity Owner, InstalledWorkerProcessObservation Provider,
+    internal sealed record Admission(HostSettings Host, InstalledWorkerProcessIdentity Owner, InstalledWorkerProcessObservation Provider,
         FileStream CredentialLease) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => CredentialLease.DisposeAsync();
     }
 
     [SupportedOSPlatform("windows")]
-    private static async Task<Admission> AdmitDescriptorAsync(string selected, CancellationToken token)
+    internal static async Task<Admission> AdmitDescriptorAsync(string selected, CancellationToken token)
     {
         var parent = Path.GetFullPath(Path.Combine(CortexRoot, ".tmp", "native-interop"));
         Require(Path.IsPathFullyQualified(selected) && selected == Path.GetFullPath(selected), "Canonical absolute fixture descriptor required.");

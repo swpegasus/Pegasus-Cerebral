@@ -21,8 +21,8 @@ namespace Cerebral.PersonalityPlugin.Tests;
 /// <summary>Private actual-provider/Engine integration fixture; never a Worker or model execution host.</summary>
 internal static class ProviderAssemblyChecks
 {
-    private const string TaskId = "10000000-0000-4000-8000-000000000002";
-    private const string Workspace = @"C:\Development\Pegasus-Cerebral";
+    private const string TaskId = "01a12d3b-47fb-77c2-873d-d2a3671757c8";
+    private const string Workspace = @"C:\CodexProjects\Pegasus Cerebral";
     private static readonly string Family = Path.Combine(Workspace, @"build\Plugins\SettingsPresets");
     private static readonly string ExpectedRoot = Path.Combine(Family, @"personality-fixtures\provider-assembly-working");
     private const string CurrentInput = "Accepted provider assembly fixture request.";

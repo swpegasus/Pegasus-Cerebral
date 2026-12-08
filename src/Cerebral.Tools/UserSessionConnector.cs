@@ -15,6 +15,10 @@ namespace Cerebral.Tools;
 internal static class UserSessionConnector
 {
     public static async Task<int> RunAsync(string[] args, CancellationToken ct)
+        => await RunAsync(args, ct, beforeOpen: null);
+
+    internal static async Task<int> RunAsync(string[] args, CancellationToken ct,
+        Action<string, string, string>? beforeOpen)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Length; i += 2)
@@ -25,6 +29,7 @@ internal static class UserSessionConnector
         if (!options.TryGetValue("--settings", out var settingsPath) || !options.TryGetValue("--key", out var keyPath)
             || !Path.IsPathFullyQualified(settingsPath) || !Path.IsPathFullyQualified(keyPath))
             throw new ArgumentException("Connector requires absolute settings and key file paths.");
+        beforeOpen?.Invoke(settingsPath, keyPath, settingsPath + ".run.lock");
         ToolPolicy.RejectLinks(settingsPath); ToolPolicy.RejectLinks(keyPath); ToolPolicy.RejectLinks(settingsPath + ".run.lock");
         using var runLock = new FileStream(settingsPath + ".run.lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         var configurationBytes = await ReadBoundedFileAsync(settingsPath, ConnectorProtocol.MaxConfigurationBytes, ct);

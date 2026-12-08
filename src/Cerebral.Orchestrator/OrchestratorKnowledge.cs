@@ -146,21 +146,28 @@ public sealed partial class OrchestratorWindow
         if (connectionVersion != knowledgeConnectionVersion) throw new InvalidOperationException("Connection changed. Reopen Change project on the current connection.");
         var projectId = choices[picker.SelectedIndex].Id;
         if (projectId == oldProjectId) return;
-        if (target is null)
+        // Same-chat project changes retire only captured feature-selection lifetimes.
+        // Do not alter the existing draft selection version or its retained first request.
+        BeginOwnerChatProjectChange();
+        try
         {
-            draftProjectId = projectId;
-            selectedNavigationId = CurrentConversationId is { } current ? NavigationIdForConversation(current) : null;
-            pendingSubmission = null; RenderNavigation();
+            if (target is null)
+            {
+                draftProjectId = projectId;
+                selectedNavigationId = CurrentConversationId is { } current ? NavigationIdForConversation(current) : null;
+                pendingSubmission = null; RenderNavigation();
+            }
+            else
+            {
+                // The service atomically saves the binding and sidebar parent; a second navigation save would race it.
+                var updated = await Get<TaskSession>("sessions.project", new { id = target.Id, projectId });
+                if (session?.Id == target.Id) { session = updated; pendingSubmission = null; }
+                await RefreshSessions();
+            }
+            await RefreshProjectKnowledgeAsync();
+            SetStatus("Conversation project changed. Future work uses its configured knowledge access.");
         }
-        else
-        {
-            // The service atomically saves the binding and sidebar parent; a second navigation save would race it.
-            var updated = await Get<TaskSession>("sessions.project", new { id = target.Id, projectId });
-            if (session?.Id == target.Id) { session = updated; pendingSubmission = null; }
-            await RefreshSessions();
-        }
-        await RefreshProjectKnowledgeAsync();
-        SetStatus("Conversation project changed. Future work uses its configured knowledge access.");
+        finally { EndOwnerChatProjectChange(); }
     }
 
     private static string QuestionHeading(UserQuestion question)

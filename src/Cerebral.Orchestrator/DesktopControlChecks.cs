@@ -154,6 +154,11 @@ internal static class DesktopControlChecks
                 Check(afterNative.Data.GetProperty("composerCharacters").GetInt32() == 16 &&
                     afterNative.Data.GetProperty("connected").GetBoolean() == inspect.Data.GetProperty("connected").GetBoolean(),
                     "Installed-plugin inspection/rejection changed the draft or established a connection."); checks++;
+                var invalidComposer = await Call(server, "composer.set", new { text = 17 });
+                Check(invalidComposer.State == "rejected" && invalidComposer.Error == "Argument 'text' must be a string." &&
+                    invalidComposer.Data.ValueKind == JsonValueKind.Object && !invalidComposer.Data.EnumerateObject().Any(),
+                    "The specific argument rejection changed state, error or empty data."); checks++;
+                var sendFailureChecks = SendFailureKindChecks();
                 var retainedOutcomeChecks = NativePluginRetainedOutcomeChecks() + await NativePluginCancellationChecks(window)
                     + NativePluginProjectionIdentityChecks(window);
 
@@ -161,7 +166,7 @@ internal static class DesktopControlChecks
                 Check(!File.Exists(Path.Combine(root, "Desktop", "control.json")),
                     "Desktop shutdown retained an endpoint for a dead generation."); checks++;
                 var normalChecks = await DesktopControlNormalChecks.RunAsync(window, Path.Combine(root, "normal"));
-                Console.WriteLine($"Desktop semantic control: {checks} same-user pipe and WPF checks, {normalChecks} normal-mode identity/admission/receipt/capture checks, {retainedOutcomeChecks} deterministic retained-outcome/layout checks passed; no service or model command executed.");
+                Console.WriteLine($"Desktop semantic control: {checks} same-user pipe and WPF checks, {normalChecks} normal-mode identity/admission/receipt/capture checks, {retainedOutcomeChecks} deterministic retained-outcome/layout checks, {sendFailureChecks} deterministic Dev send-failure checks passed; no service or model command executed.");
             }
             catch (Exception error) { exit = 1; Console.Error.WriteLine(error); }
             finally
@@ -450,6 +455,60 @@ internal static class DesktopControlChecks
             connectedProperty.SetValue(window, originalConnected);
             conversationField.SetValue(window, originalConversation);
         }
+    }
+
+    private static int SendFailureKindChecks()
+    {
+        const string fixedError = "The desktop-control operation failed. Inspect the current desktop snapshot before retrying.";
+        const string privateMessage = "failure-kind-private-message-sentinel";
+        const string privateInner = "failure-kind-private-inner-sentinel";
+        var request = new DesktopControlRequest(new string('1', 32), new string('2', 32), "message.send", CerebralJson.Element(new { }));
+        (Exception Error, string Kind)[] cases =
+        [
+            (new UnauthorizedAccessException(privateMessage), "access-denied"),
+            (new NotSupportedException(privateMessage), "unsupported"),
+            (new JsonException(privateMessage), "json-invalid"),
+            (new NullReferenceException(privateMessage), "null-reference"),
+            (new KeyNotFoundException(privateMessage), "missing-key"),
+            (new InvalidDataException(privateMessage), "invalid-data"),
+            (new SensitiveDispatchFixtureException(privateMessage, new UnauthorizedAccessException(privateInner)), "unclassified")
+        ];
+        var checks = 0;
+        foreach (var item in cases)
+        {
+            var response = DesktopControlServer.GenericDispatchFailure(request, item.Error,
+                semanticAttach: true, developmentModeEnabled: true);
+            Check(response.RequestId == request.RequestId && response.Operation == request.Operation &&
+                response.State == "failed" && !response.Success && response.Error == fixedError &&
+                response.Data.ValueKind == JsonValueKind.Object && response.Data.EnumerateObject().Count() == 1 &&
+                response.Data.GetProperty("failureKind").GetString() == item.Kind,
+                "The Dev generic failure did not preserve its response contract and closed category."); checks++;
+            var serialized = JsonSerializer.Serialize(response, CerebralJson.Options);
+            Check(!serialized.Contains(privateMessage, StringComparison.Ordinal) &&
+                !serialized.Contains(privateInner, StringComparison.Ordinal) &&
+                !serialized.Contains(nameof(SensitiveDispatchFixtureException), StringComparison.Ordinal),
+                "A generic failure exposed exception message, inner detail or type name."); checks++;
+        }
+        (bool Attached, bool Dev, string Operation)[] gates =
+        [
+            (true, false, "message.send"), (false, true, "message.send"),
+            (true, true, "snapshot.inspect"), (false, false, "message.send")
+        ];
+        foreach (var gate in gates)
+        {
+            var response = DesktopControlServer.GenericDispatchFailure(request with { Operation = gate.Operation },
+                new UnauthorizedAccessException(privateMessage), gate.Attached, gate.Dev);
+            Check(response.RequestId == request.RequestId && response.Operation == gate.Operation &&
+                response.State == "failed" && response.Error == fixedError &&
+                response.Data.ValueKind == JsonValueKind.Object && !response.Data.EnumerateObject().Any(),
+                "An ineligible failure route changed its existing empty data or failure contract."); checks++;
+        }
+        return checks;
+    }
+
+    private sealed class SensitiveDispatchFixtureException : Exception
+    {
+        internal SensitiveDispatchFixtureException(string message, Exception inner) : base(message, inner) { }
     }
 
     private static async Task<bool> RejectedArguments(DesktopControlServer server, string operation, string arguments)

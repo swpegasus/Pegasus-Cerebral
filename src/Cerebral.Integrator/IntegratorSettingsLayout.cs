@@ -18,6 +18,8 @@ public sealed partial class IntegratorWindow
     private DispatcherTimer? settingsLayoutTimer;
     private bool persistCentralSettingsLayout;
     private bool centralSettingsLayoutRead;
+    private bool settingsWindowGeometryReady;
+    private readonly AsyncLocal<bool> restoreSettingsWindowGeometry = new();
     private bool settingsLayoutCloseAllowed;
     private bool settingsLayoutClosing;
     private RowDefinition? toolsTopRow;
@@ -101,8 +103,8 @@ public sealed partial class IntegratorWindow
     {
         persistCentralSettingsLayout = persist;
         if (!persist) return;
-        // Legacy preferences remain a read-only fallback. The base file auto-writer is deliberately disabled.
-        WindowPreferenceStore.RestoreLegacyGeometry(this, "Integrator");
+        // Local placement survives offline use and reopening; central layout still owns explicit presets.
+        settingsWindowGeometryReady = WindowPreferenceStore.AttachGeometry(this, "Integrator");
         settingsLayoutSession = new(CaptureSettingsLayout, ApplySettingsLayoutAsync);
         settingsLayoutTimer = new(DispatcherPriority.Background, Dispatcher) { Interval = TimeSpan.FromMilliseconds(450) };
         settingsLayoutTimer.Tick += async (_, _) =>
@@ -120,7 +122,9 @@ public sealed partial class IntegratorWindow
         };
         void GeometryChanged(object? _, EventArgs __)
         {
-            if (!IsLoaded || !centralSettingsLayoutRead || settingsLayoutSession.Hydrating) return;
+            if (!IsLoaded || settingsLayoutSession.Hydrating) return;
+            settingsWindowGeometryReady = true;
+            if (!centralSettingsLayoutRead) return;
             settingsLayoutSession.Changed(); QueueSettingsLayoutSave();
         }
         LocationChanged += GeometryChanged; SizeChanged += GeometryChanged; StateChanged += GeometryChanged;
@@ -155,7 +159,11 @@ public sealed partial class IntegratorWindow
     {
         if (!persistCentralSettingsLayout || settingsLayoutSession is null) return;
         settingsLayoutTimer?.Stop();
-        await settingsLayoutSession.LoadAsync(owner, force, Lifetime.Token);
+        // Intent follows this async load through the existing session gate, never a concurrent reconnect.
+        var previous = restoreSettingsWindowGeometry.Value;
+        restoreSettingsWindowGeometry.Value = force;
+        try { await settingsLayoutSession.LoadAsync(owner, force, Lifetime.Token); }
+        finally { restoreSettingsWindowGeometry.Value = previous; }
         centralSettingsLayoutRead = true;
         if (settingsLayoutSession.Dirty) QueueSettingsLayoutSave();
         settingsLayoutStatus.Text = settingsLayoutSession.Status;
@@ -196,33 +204,45 @@ public sealed partial class IntegratorWindow
     {
         if (values is null) return;
         var layout = IntegratorSettingsLayoutCodec.Read(values.Value);
+        var applyWindowGeometry = restoreSettingsWindowGeometry.Value ||
+            (!settingsWindowGeometryReady && !IsVisible && !IsLoaded);
         settingsLayoutSelections.Clear();
         if (layout is null)
         {
             HydrateSettingsPaneSizes(IntegratorSettingsLayoutCodec.DefaultPaneSizes());
-            WindowState = WindowState.Normal; Width = 1360; Height = 880;
-            var work = SystemParameters.WorkArea;
-            Left = work.Left + Math.Max(0, (work.Width - Width) / 2);
-            Top = work.Top + Math.Max(0, (work.Height - Height) / 2);
+            if (applyWindowGeometry)
+            {
+                WindowState = WindowState.Normal; Width = 1360; Height = 880;
+                var work = SystemParameters.WorkArea;
+                Left = work.Left + Math.Max(0, (work.Width - Width) / 2);
+                Top = work.Top + Math.Max(0, (work.Height - Height) / 2);
+            }
             foreach (var state in nestedTabPreferences) state.HydrateSelection(null);
         }
         else
         {
             HydrateSettingsPaneSizes(layout.PaneSizes!);
             foreach (var pair in layout.MountSelections) settingsLayoutSelections.Add(pair.Key, pair.Value);
-            WindowState = WindowState.Normal;
-            var bounds = layout.Window.NormalBounds;
-            Width = bounds.Width; Height = bounds.Height; Left = bounds.Left; Top = bounds.Top;
-            WindowStartupLocation = WindowStartupLocation.Manual;
+            if (applyWindowGeometry)
+            {
+                WindowState = WindowState.Normal;
+                var bounds = layout.Window.NormalBounds;
+                Width = bounds.Width; Height = bounds.Height; Left = bounds.Left; Top = bounds.Top;
+                WindowStartupLocation = WindowStartupLocation.Manual;
+            }
             foreach (var state in nestedTabPreferences) state.HydrateSelection(settingsLayoutSelections.GetValueOrDefault(state.MountId));
             if (layout.SelectedPageId is { } page)
             {
                 var target = settingsNavigation.VisiblePages.FirstOrDefault(x => AutomationProperties.GetAutomationId(x.Tab) == page);
                 if (target is not null) settingsNavigation.SelectPage(target.Tab);
             }
-            if (layout.Window.Maximized) WindowState = WindowState.Maximized;
+            if (applyWindowGeometry && layout.Window.Maximized) WindowState = WindowState.Maximized;
         }
-        WindowSizing.FitCurrentMonitor(this);
+        if (applyWindowGeometry)
+        {
+            WindowSizing.FitCurrentMonitor(this);
+            settingsWindowGeometryReady = true;
+        }
         // Keep resize/selection consequences inside the hydration window; none may enqueue a default save.
         await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
     }

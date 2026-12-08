@@ -193,7 +193,8 @@ function Installed-Component([string]$Id) {
         'wsl' { $value = Find-ExecutableVersion @('wsl.exe') @((Join-Path $env:SystemRoot 'System32\wsl.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
     }
 
-    if ($Id.StartsWith('pegasus.', [StringComparison]::Ordinal)) {
+    # Component identities come from inspected metadata, not a publisher prefix.
+    if ($Id -cmatch '^[a-z0-9]+(?:[.-][a-z0-9]+)*$' -and $Id.Length -le 100) {
         $value = Read-JsonVersion @(
             (Join-Path $InstallDirectory "Plugins\Desktop\$Id\desktop-plugin.json"),
             (Join-Path $InstallDirectory "Plugins\Service\$Id\service-plugin.json"))

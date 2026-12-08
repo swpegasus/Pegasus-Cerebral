@@ -45,6 +45,8 @@ internal static partial class LlamaCapacityFitter
         [
             "--model", model.Path,
             "--parallel", Math.Clamp(model.ParallelRequests, 1, 16).ToString(CultureInfo.InvariantCulture),
+            // Fit the requested launch placement instead of silently using the companion default.
+            "--n-gpu-layers", model.GpuLayers == -1 ? "auto" : model.GpuLayers.ToString(CultureInfo.InvariantCulture),
             "--fit", "on",
             "--fit-target", fitTargetMb.ToString(CultureInfo.InvariantCulture),
             "--fit-ctx", MinimumTotalContextTokens(model, automaticSizing: true).ToString(CultureInfo.InvariantCulture)

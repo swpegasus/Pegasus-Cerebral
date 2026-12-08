@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><Version>0.1.0</Version><CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/Cerebral.Core/Cerebral.Core.csproj" Private="false" />
+    <ProjectReference Include="../../../src/Cerebral.Contracts/Cerebral.Contracts.csproj" Private="false" />
+    <Compile Include="../../Shared/PlanningFeatureContractV1.cs" Link="PlanningFeatureContractV1.cs" />
+    <None Update="service-plugin.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

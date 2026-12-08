@@ -47,11 +47,23 @@ public static class Ui
     public static string ResolvedTheme { get; private set; } = AppearanceThemePolicy.Light;
     public static DesktopThemePreset AppearancePreset { get; private set; } = DesktopThemePresetPolicy.BlueWhite;
 
-    public static void ApplyTheme(Application app)
+    internal static void EnsureTheme(Application app)
     {
+        ArgumentNullException.ThrowIfNull(app);
+        app.Dispatcher.VerifyAccess();
+        if (!ReferenceEquals(themedApplication, app)) ApplyTheme(app);
+    }
+
+    public static void ApplyTheme(Application app) => ApplyTheme(app, AppearanceThemePolicy.System, observeSystemPreferences: true);
+
+    /// <summary>Uses the ordinary styles with an explicit palette; isolated components can avoid user theme observation.</summary>
+    public static void ApplyTheme(Application app, string appearancePreference, bool observeSystemPreferences)
+    {
+        if (!observeSystemPreferences && appearancePreference is not (AppearanceThemePolicy.Light or AppearanceThemePolicy.Dark))
+            throw new ArgumentException("An unobserved theme requires an explicit Light or Dark palette.", nameof(appearancePreference));
         themedApplication = app;
         TextContextMenus.Install();
-        ApplyAppearanceTheme(AppearanceThemePolicy.System);
+        ApplyAppearanceTheme(appearancePreference);
         app.Resources[SystemColors.ControlBrushKey] = Paper;
         app.Resources[SystemColors.ControlTextBrushKey] = Ink;
         app.Resources[SystemColors.WindowBrushKey] = Surface;
@@ -215,7 +227,7 @@ public static class Ui
         tabs.Setters.Add(new Setter(Control.BorderBrushProperty, Line));
         app.Resources[typeof(TabControl)] = tabs;
 
-        if (!systemEventsSubscribed)
+        if (observeSystemPreferences && !systemEventsSubscribed)
         {
             SystemEvents.UserPreferenceChanged += SystemPreferenceChanged;
             app.Exit += (_, _) =>
@@ -225,6 +237,10 @@ public static class Ui
                 themedApplication = null;
             };
             systemEventsSubscribed = true;
+        }
+        else if (!observeSystemPreferences)
+        {
+            app.Exit += (_, _) => { if (ReferenceEquals(themedApplication, app)) themedApplication = null; };
         }
     }
 
@@ -880,7 +896,7 @@ public abstract class ConnectedWindow : Window
     protected CerebralClient Client => IsConnected ? client : throw new InvalidOperationException(connectionOwner
         ? "Cerebral is offline. Use Advanced → Local recovery to inspect its connection, logs, and selected data folder."
         : "The service is unavailable. Open Pegasus Cerebral Configuration to configure or start it, then reconnect.");
-    protected CerebralClient CreateIndependentClient() => IsConnected ? activeConnection.CreateClient() : throw new InvalidOperationException("Connect before opening an independent service client.");
+    protected CerebralClient CreateIndependentClient() => IsConnected ? CreateSelectedClient(activeConnection) : throw new InvalidOperationException("Connect before opening an independent service client.");
     protected readonly TabControl Tabs = new() { Margin = new Thickness(20, 0, 20, 0), BorderBrush = Ui.Line, Background = Ui.Surface };
     protected readonly TextBlock Status = Ui.Text("Not connected", 13, Ui.Muted);
     protected readonly CancellationTokenSource Lifetime = new();
@@ -890,11 +906,13 @@ public abstract class ConnectedWindow : Window
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private CancellationTokenSource? stream;
     private ConnectionPreferences activeConnection = new();
+    private SelectedLocalWorkerExitTarget? selectedInstalledUserWorkerExitTarget;
     private string appliedRevision = "";
     private bool inspectionMode;
     private bool initialConnectStarted;
     private DateTimeOffset retryAt;
     private ConnectionSnapshot? existingWorkerConnection;
+    private ExistingWorkerOwnerCapture? attachedOwnerCapture;
     private string? existingWorkerInstallationId;
     private ExistingWorkerDesktopOptions? existingConfigurationTarget;
     internal Func<string, DesktopApplicationIdentity, bool> ConfigurationActivator { get; set; } =
@@ -906,12 +924,25 @@ public abstract class ConnectedWindow : Window
     public bool ServiceConnected => IsConnected;
     /// <summary>The immutable fixed binding selected before initial connection, or null for normal discovery.</summary>
     public ExistingLocalWorkerAttachment? ExistingWorkerAttachment { get; private set; }
+    protected ExistingWorkerDesktopOptions? AttachedWorkerOptions { get; private set; }
     public string ServiceStatusText => Status.Text;
     public event EventHandler? ServiceStatusChanged;
     public event EventHandler<DesktopStartupProgress>? StartupProgressChanged;
     protected Task<DesktopStartupOutcome> InitialConnectionSettled => initialConnection.Task;
     protected string ServiceUrl => activeConnection.Url;
     protected ConnectionPreferences ServiceConnection => activeConnection;
+    /// <summary>No I/O: freeze this exact selected generation before any exit preparation.
+    /// A transient health failure does not revoke its identity; a new selection does.</summary>
+    protected SelectedLocalWorkerExitTarget? SelectedInstalledUserWorkerExitTarget
+    {
+        get
+        {
+            Dispatcher.VerifyAccess();
+            return existingWorkerConnection is null && activeConnection.Transport == "installed-user-pipe"
+                ? selectedInstalledUserWorkerExitTarget is { } selected ? selected with { Responsive = IsConnected } : null
+                : null;
+        }
+    }
     protected bool ServiceIsLocal => activeConnection.Transport is "pipe" or "installed-pipe" or "installed-user-pipe" || Uri.TryCreate(ServiceUrl, UriKind.Absolute, out var endpoint) && endpoint.IsLoopback;
     protected string ServiceConnectionIdentity => activeConnection.Transport switch
     {
@@ -946,7 +977,11 @@ public abstract class ConnectedWindow : Window
         System.Windows.Automation.AutomationProperties.SetAutomationId(Tabs, "ApplicationTabs");
         System.Windows.Automation.AutomationProperties.SetAutomationId(Status, "ConnectionStatus");
         Loaded += (_, _) => _ = BeginInitialConnectionAsync();
-        Closed += (_, _) => { Lifetime.Cancel(); StopStream(); client.Dispose(); };
+        Closed += (_, _) =>
+        {
+            try { Lifetime.Cancel(); StopStream(); client.Dispose(); }
+            finally { selectedInstalledUserWorkerExitTarget = null; attachedOwnerCapture?.Dispose(); }
+        };
     }
 
     /// <summary>Starts the normal initial connection once, including before this window is shown.</summary>
@@ -964,28 +999,34 @@ public abstract class ConnectedWindow : Window
     /// <summary>Binds this window permanently to one already-running private Worker. No saved
     /// connection discovery, automatic startup or replacement-instance adoption is permitted.</summary>
     public void UseExistingLocalWorker(LocalWorkerEndpoint endpoint, string dataDirectory, string installationId) =>
-        UseExistingLocalWorker(endpoint, dataDirectory, installationId, null);
+        throw new InvalidOperationException("Attached interfaces require the original Worker process generation.");
 
     public void UseExistingLocalWorker(LocalWorkerEndpoint endpoint, string dataDirectory, string installationId,
-        string? configurationStateDirectory)
+        string? configurationStateDirectory) =>
+        throw new InvalidOperationException("Attached interfaces require the original Worker process generation.");
+
+    public void UseExistingLocalWorker(ExistingWorkerDesktopOptions options, ExistingWorkerOwnerCapture capture,
+        string? configurationStateDirectory = null)
     {
-        ArgumentNullException.ThrowIfNull(endpoint);
-        endpoint.Validate();
-        var preferences = ConnectionPreferences.ForLocalPipe(endpoint, dataDirectory, autoStart: false);
-        if (string.IsNullOrWhiteSpace(installationId) || installationId.Length > 256 || installationId.Any(char.IsControl))
-            throw new ArgumentException("An exact Worker installation identity is required.");
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(capture);
+        options = ExistingWorkerDesktopOptions.FromArguments(options.ToArguments())
+            ?? throw new ArgumentException("An exact existing Worker attachment is required.", nameof(options));
+        capture.RequireOptions(options);
+        var preferences = ConnectionPreferences.ForLocalPipe(options.Endpoint, options.WorkerDataDirectory, autoStart: false);
         if (initialConnectStarted || IsLoaded || inspectionMode || existingWorkerConnection is not null)
             throw new InvalidOperationException("Select the existing Worker once, before loading the window.");
         // The companion state is explicit launch metadata, never a path inferred from this
         // window's storage or binaries. It grants activation only, not launch or retargeting.
         var configurationTarget = configurationStateDirectory is null ? null :
-            ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", endpoint.PipeName,
-                endpoint.InstanceId, preferences.LocalDataDirectory!, configurationStateDirectory, installationId]);
+            options.WithDesktopState(configurationStateDirectory);
         ExistingWorkerDesktopPresentation.Configure(this);
-        existingWorkerConnection = new(preferences, "attached:" + endpoint.InstanceId, true, null);
-        existingWorkerInstallationId = installationId;
+        attachedOwnerCapture = capture;
+        AttachedWorkerOptions = options;
+        existingWorkerConnection = new(preferences, "attached:" + options.Endpoint.InstanceId, true, null);
+        existingWorkerInstallationId = options.InstallationId;
         existingConfigurationTarget = configurationTarget;
-        ExistingWorkerAttachment = new(endpoint, preferences.LocalDataDirectory!, installationId);
+        ExistingWorkerAttachment = new(options.Endpoint, preferences.LocalDataDirectory!, options.InstallationId);
         foreach (var action in connectionManagementActions)
         {
             action.IsEnabled = configurationTarget is not null;
@@ -994,6 +1035,28 @@ public abstract class ConnectedWindow : Window
                 : "Show the already-open Configuration for this existing Worker.";
         }
         foreach (var label in connectionOwnershipLabels) label.Text = "Attached to an existing Worker";
+    }
+
+    private CerebralClient CreateSelectedClient(ConnectionPreferences preferences)
+    {
+        if (existingWorkerConnection is null)
+        {
+            // Independent clients must not rediscover a replacement behind the selected window.
+            if (preferences.Transport == "installed-user-pipe" && selectedInstalledUserWorkerExitTarget is { } selected)
+                return CerebralClient.ForInstalledUserWorker(selected.Owner);
+            return preferences.CreateClient();
+        }
+        var options = AttachedWorkerOptions
+            ?? throw new InvalidOperationException("The attached Worker options are unavailable.");
+        var capture = attachedOwnerCapture
+            ?? throw new InvalidOperationException("The original Worker owner capture is unavailable.");
+        capture.RequireOptions(options);
+        ConnectionStore.Validate(preferences);
+        if (preferences.Transport != "pipe" || preferences.LocalEndpoint != options.Endpoint ||
+            !string.Equals(preferences.LocalDataDirectory, options.WorkerDataDirectory, StringComparison.OrdinalIgnoreCase) ||
+            preferences.AutoStartLocalServices)
+            throw new InvalidOperationException("The attached connection differs from the original Worker binding.");
+        return new CerebralClient(capture.Owner);
     }
 
     /// <summary>
@@ -1230,15 +1293,33 @@ public abstract class ConnectedWindow : Window
         StopStream(); IsConnected = false; appliedRevision = saved.Revision;
         try
         {
-            if (changed) ConnectionChanged();
+            if (changed)
+            {
+                selectedInstalledUserWorkerExitTarget = null;
+                ConnectionChanged();
+            }
             activeConnection = preferences;
-            client.Dispose(); client = preferences.CreateClient();
+            LocalWorkerExpectedOwner? installedOwner = null;
+            var nextClient = existingWorkerConnection is null && preferences.Transport == "installed-user-pipe"
+                ? LocalDevelopment.CreateInstalledUserClient(out installedOwner)
+                : CreateSelectedClient(preferences);
+            var nextSelection = installedOwner is null ? null :
+                SelectedLocalWorkerExitTarget.ForClient(installedOwner, selectedInstalledUserWorkerExitTarget);
+            try { client.Dispose(); }
+            catch { nextClient.Dispose(); throw; }
+            client = nextClient;
+            selectedInstalledUserWorkerExitTarget = nextSelection;
+            var connectingClient = client;
             SetStatus("Connecting…");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token); timeout.CancelAfter(TimeSpan.FromSeconds(12));
-            var info = await client.GetAsync<HostInfo>("health", cancellationToken: timeout.Token);
+            var info = await connectingClient.GetAsync<HostInfo>("health", cancellationToken: timeout.Token);
             preferences.ValidateHost(info);
             if (existingWorkerInstallationId is { } expectedInstallation && info.InstallationId != expectedInstallation)
                 throw new InvalidOperationException("The existing Worker returned a different installation identity.");
+            if (!ReferenceEquals(client, connectingClient) || !ReferenceEquals(activeConnection, preferences))
+                throw new InvalidOperationException("The selected connection changed during health observation.");
+            if (nextSelection is not null)
+                selectedInstalledUserWorkerExitTarget = nextSelection with { Host = info };
             appearancePresetRevision = -1;
             var appearanceDiagnostic = await HydrateAppearancePresetAsync(timeout.Token);
             IsConnected = true;
@@ -1589,6 +1670,17 @@ public sealed class FieldsDialog : Window
         fields.Children.Add(button); return this;
     }
     public void SetValue(string id, string value) => ((TextBox)inputs[id]).Text = value;
+    /// <summary>Opt-in constant field identity/caption association; never derives a name from entered text.</summary>
+    public FieldsDialog DescribeInput(string id, string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (!labels.TryGetValue(id, out var label)) throw new ArgumentException("The input has no separate caption.", nameof(id));
+        var input = inputs[id];
+        System.Windows.Automation.AutomationProperties.SetAutomationId(input, id);
+        System.Windows.Automation.AutomationProperties.SetName(input, name);
+        System.Windows.Automation.AutomationProperties.SetLabeledBy(input, label);
+        return this;
+    }
     public FieldsDialog SetEnabled(string id, bool enabled) { inputs[id].IsEnabled = enabled; return this; }
     public FieldsDialog SetReadOnly(string id, bool readOnly = true) { ((TextBox)inputs[id]).IsReadOnly = readOnly; return this; }
     public FieldsDialog SetVisible(string id, bool visible)

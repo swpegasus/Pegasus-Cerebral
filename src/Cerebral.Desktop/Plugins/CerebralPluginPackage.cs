@@ -399,25 +399,10 @@ public static class CerebralPluginPackage
     };
     private static readonly HashSet<string> ManifestFieldsV2 = new(ManifestFieldsV1, StringComparer.Ordinal) { "resources" };
     private static readonly HashSet<string> ManifestFieldsV3 = new(ManifestFieldsV2, StringComparer.Ordinal) { "requiredHostFacets" };
-    public const string SubmissionLifecycleHostFacet = "cerebral.desktop.text-entry-submission-lifecycle/1";
+    public const string SubmissionLifecycleHostFacet = Cerebral.Packaging.DesktopPluginHostFacetMetadata.SubmissionLifecycleHostFacet;
 
-    private static List<string> RequiredHostFacets(string assemblyPath)
-    {
-        using var stream = File.OpenRead(assemblyPath);
-        using var executable = new PEReader(stream);
-        var metadata = executable.GetMetadataReader();
-        foreach (var handle in metadata.TypeReferences)
-        {
-            var type = metadata.GetTypeReference(handle);
-            if (metadata.GetString(type.Namespace) != "Cerebral.Desktop.Plugins" ||
-                metadata.GetString(type.Name) is not (nameof(IDesktopTextEntrySubmissionLifecyclePlugin) or nameof(DesktopTextEntrySubmissionAcknowledgment)) ||
-                type.ResolutionScope.Kind != HandleKind.AssemblyReference) continue;
-            var reference = metadata.GetAssemblyReference((AssemblyReferenceHandle)type.ResolutionScope);
-            if (metadata.GetString(reference.Name) == typeof(IDesktopPlugin).Assembly.GetName().Name)
-                return [SubmissionLifecycleHostFacet];
-        }
-        return [];
-    }
+    private static List<string> RequiredHostFacets(string assemblyPath) =>
+        new(Cerebral.Packaging.DesktopPluginHostFacetMetadata.ReadRequiredHostFacets(assemblyPath));
 
     public static PreparedCerebralPluginPackage Prepare(string packagePath)
     {
@@ -443,7 +428,7 @@ public static class CerebralPluginPackage
                 throw new InvalidDataException("The package resources must exactly match plugin-resources.json.");
             var desktopRoot = PrepareDesktopPayload(temporary, pluginRoot, resources);
             var desktopManifestPath = Path.Combine(desktopRoot, NativeDesktopPluginPackage.ManifestFileName);
-            var desktopIdentity = NativeDesktopPluginPackage.Inspect(desktopManifestPath);
+            var desktopIdentity = NativeDesktopPluginPackage.InspectWithHostFacetRequirements(desktopManifestPath);
             var required = RequiredHostFacets(Path.Combine(desktopRoot, desktopIdentity.Assembly));
             if (required.Except(package.RequiredHostFacets ?? [], StringComparer.Ordinal).Any())
                 throw new InvalidDataException("The plugin assembly requires a host facet not declared by this package. Export it again with its compatible host.");
@@ -532,7 +517,7 @@ public static class CerebralPluginPackage
         }
         if (archiveSources.Select(x => x.Relative).Distinct(StringComparer.OrdinalIgnoreCase).Count() != archiveSources.Count)
             throw new InvalidDataException("Plugin resource entries overlap existing package files.");
-        var identity = NativeDesktopPluginPackage.Inspect(plugin.ManifestPath);
+        var identity = NativeDesktopPluginPackage.InspectWithHostFacetRequirements(plugin.ManifestPath);
         byte[]? settings = settingsMode switch
         {
             "defaults" => ReadOptionalSettings(Path.Combine(root, CerebralPluginPackageContract.DefaultSettingsFileName)),
@@ -661,7 +646,7 @@ public static class CerebralPluginPackage
             foreach (var item in facets.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.String || item.GetString() is not { Length: > 0 and <= 96 } facet ||
-                    !seen.Add(facet) || !DesktopPluginRuntime.SupportsRequiredHostFacet(facet))
+                    !seen.Add(facet) || !DesktopPluginRuntime.RecognizesRequiredHostFacet(facet))
                     throw new InvalidDataException("The plugin package requires a duplicate, invalid or unsupported host facet.");
             }
         }

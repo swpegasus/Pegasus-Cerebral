@@ -236,7 +236,7 @@ internal static partial class Program
                     if (!reportSinksAdmitted) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure!).Throw();
                     var report = new
                     {
-                        schemaVersion = 1, taskId = "10000000-0000-4000-8000-000000000002",
+                        schemaVersion = 1, taskId = "01a12d3b-47fb-77c2-873d-d2a3671757c8",
                         mode = "isolated-profile-reader", status = failure is null ? "passed" : "failed",
                         assertions = labels.Count, elapsedSeconds = timer.Elapsed.TotalSeconds, labels, results,
                         retainedResult, retainedFixtureFiles = retainedBefore.Count, retainedUnchanged,

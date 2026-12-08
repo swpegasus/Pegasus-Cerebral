@@ -1,5 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting></PropertyGroup>
   <ItemGroup><ProjectReference Include="../../src/Cerebral.Desktop.Plugins/Cerebral.Desktop.Plugins.csproj" Private="false" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Cerebral.Contracts/Cerebral.Contracts.csproj" Private="false" />
+    <Compile Include="../Shared/PlanningFeatureContractV1.cs" Link="PlanningFeatureContractV1.cs" />
+    <Compile Include="../Shared/PlanningNativeViewsV1.cs" Link="PlanningNativeViewsV1.cs" />
+  </ItemGroup>
   <Target Name="CopyDesktopPluginManifest" AfterTargets="Build"><Copy SourceFiles="$(MSBuildProjectDirectory)\desktop-plugin.json" DestinationFolder="$(TargetDir)" SkipUnchangedFiles="true" /></Target>
 </Project>

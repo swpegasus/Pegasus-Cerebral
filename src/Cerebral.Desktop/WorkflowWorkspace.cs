@@ -87,6 +87,10 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
     private bool selecting;
     private bool disposed;
     private bool mutationPending;
+    private string? mutationPresentationDiagnostic;
+    private long mutationPresentationDiagnosticGeneration;
+    private object? mutationPresentationDiagnosticAction;
+    private readonly AsyncLocal<object?> activePresentationAction = new();
     private bool releasingHistory;
     private bool historyReleaseArmed;
     private double? historyReleaseOffset;
@@ -313,6 +317,7 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
         if (conversation?.Snapshot.MutationUncertain == true)
             throw new InvalidOperationException("Refresh or retry the unconfirmed Work request before changing its connection.");
         generation++; connectionEpoch++; localFailureRevision++; transcriptRenderRevision++; transcriptInputRevision++; workSelectionPending = false;
+        mutationPresentationDiagnostic = null; mutationPresentationDiagnosticAction = null;
         ClearImageCards(); ClearAgentUpdateCards(); ResetGenerationPreviewFeed();
         transcriptRestoring = false; transcriptRestoreOffset = 0; transcriptRestoreFollowEnd = true; pendingScrollRestore = null;
         conversation = null; questionKey = null; pendingQuestionFocus = null; pendingAnswer = null; pendingSubmission = null;
@@ -377,7 +382,7 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
             pendingSubmission = submission;
         }
         try { return await MutateAsync(() => current.SubmitAsync(submission, token)); }
-        finally { if (expected == generation && current == conversation) { Render(); SnapshotChanged?.Invoke(this, EventArgs.Empty); } }
+        finally { if (expected == generation && current == conversation) TryPresentMutationOutcome(expected, notifyAfterRender: true); }
     }
 
     public async Task CancelConversationAsync(CancellationToken token = default)
@@ -385,7 +390,7 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
         var current = conversation ?? throw new InvalidOperationException("Open a conversation before stopping.");
         var expected = generation;
         try { await MutateAsync(() => current.CancelAsync(token)); }
-        finally { if (expected == generation && current == conversation) { Render(); SnapshotChanged?.Invoke(this, EventArgs.Empty); } }
+        finally { if (expected == generation && current == conversation) TryPresentMutationOutcome(expected, notifyAfterRender: true); }
     }
 
     /// <summary>
@@ -397,7 +402,7 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
         var current = conversation ?? throw new InvalidOperationException("Open a conversation before checking its outcome.");
         var expected = generation;
         try { return await MutateAsync(() => current.ReconcileAsync(token)); }
-        finally { if (expected == generation && current == conversation) { Render(); SnapshotChanged?.Invoke(this, EventArgs.Empty); } }
+        finally { if (expected == generation && current == conversation) TryPresentMutationOutcome(expected, notifyAfterRender: true); }
     }
 
     public async Task RefreshAsync()
@@ -500,12 +505,13 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
         finally { if (expected == generation) { workSelectionPending = false; UpdateControls(); } }
     }
 
-    private async Task<WorkflowConversationSnapshot> OpenKnownRunAsync(WorkflowRunSummary item, long expected, CancellationToken token)
+    private async Task<WorkflowConversationSnapshot> OpenKnownRunAsync(WorkflowRunSummary item, long expected, CancellationToken token,
+        Func<bool>? canAdopt = null)
     {
         var selected = new WorkflowConversationClient(item.ConversationId, BoundCommand(), WorkflowConversationClient.MaximumPageEvents);
         await selected.OpenAsync(item.Id, token);
         await selected.ExpandRecentTranscriptAsync(token: token);
-        if (expected != generation || mutationPending || conversation?.Snapshot.MutationUncertain == true)
+        if (canAdopt?.Invoke() == false || expected != generation || mutationPending || conversation?.Snapshot.MutationUncertain == true)
             throw new InvalidOperationException("The selected work changed while opening this run. Inspect the current selection.");
         if (conversation?.Snapshot.RunId != item.Id)
         {
@@ -526,10 +532,18 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
     public async Task OpenRunAsync(string runId) => _ = await OpenRunSnapshotAsync(runId);
 
     /// <summary>Open an exact run and return only the snapshot adopted by this selection generation.</summary>
-    public async Task<WorkflowConversationSnapshot> OpenRunSnapshotAsync(string runId, CancellationToken token = default)
+    public Task<WorkflowConversationSnapshot> OpenRunSnapshotAsync(string runId, CancellationToken token = default) =>
+        OpenRunSnapshotCoreAsync(runId, null, token);
+
+    /// <summary>Host-owned adoption guard, not an execution permission or plugin SDK callback.</summary>
+    public Task<WorkflowConversationSnapshot> OpenRunSnapshotAsync(string runId, Func<bool> canAdopt, CancellationToken token) =>
+        OpenRunSnapshotCoreAsync(runId, canAdopt ?? throw new ArgumentNullException(nameof(canAdopt)), token);
+
+    private async Task<WorkflowConversationSnapshot> OpenRunSnapshotCoreAsync(string runId, Func<bool>? canAdopt, CancellationToken token)
     {
         Dispatcher.VerifyAccess();
         ObjectDisposedException.ThrowIf(disposed, this);
+        if (canAdopt?.Invoke() == false) throw new InvalidOperationException("The captured workflow view owner changed before inspection.");
         RequireSettledWorkGuidance();
         if (mutationPending) throw new InvalidOperationException("Wait for this request's acceptance before selecting different work.");
         if (conversation?.Snapshot.MutationUncertain == true) throw new InvalidOperationException("Refresh the uncertain request before selecting different work.");
@@ -543,9 +557,10 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
             if (!response.Success) throw new InvalidOperationException(response.Error);
             var run = CerebralJson.Read<WorkflowRun>(response.Data);
             if (expected != generation) throw new InvalidOperationException("The selected work changed while reading this run. Inspect the current selection.");
+            if (canAdopt?.Invoke() == false) throw new InvalidOperationException("The captured workflow view owner changed during inspection.");
             if (run.Id != runId) throw new InvalidDataException("The service returned another workflow run.");
             return await OpenKnownRunAsync(new(run.Id, run.Submission.ConversationId, run.Submission.ProfileId, run.Submission.UserText,
-                run.Submission.DefinitionId, run.Status, run.Revision, run.UpdatedAt), expected, linked.Token);
+                run.Submission.DefinitionId, run.Status, run.Revision, run.UpdatedAt), expected, linked.Token, canAdopt);
         }
         finally { if (expected == generation) { workSelectionPending = false; UpdateControls(); } }
     }
@@ -647,7 +662,11 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
         var expected = generation;
         if (mutation) await MutateAsync(() => change(current));
         else await change(current);
-        if (current == conversation && expected == generation) Render();
+        if (current == conversation && expected == generation)
+        {
+            if (mutation) TryPresentMutationOutcome(expected);
+            else Render();
+        }
     }
 
     public async Task LoadEarlierMessagesAsync()
@@ -735,9 +754,79 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
         if (mutationPending) throw new InvalidOperationException("A request is awaiting acceptance. Wait for its receipt before another action.");
         // Set this synchronously: before transport returns there may be neither a Run nor an
         // uncertainty flag, but the request identity already belongs to this conversation.
-        mutationPending = true; UpdateControls(); SnapshotChanged?.Invoke(this, EventArgs.Empty);
-        try { return await action(); }
-        finally { mutationPending = false; UpdateControls(); SnapshotChanged?.Invoke(this, EventArgs.Empty); }
+        mutationPending = true;
+        mutationPresentationDiagnostic = null;
+        mutationPresentationDiagnosticAction = null;
+        var expectedGeneration = generation;
+        var actionStarted = false;
+        try
+        {
+            try { UpdateControls(); SnapshotChanged?.Invoke(this, EventArgs.Empty); }
+            catch (Exception error)
+            {
+                NoteMutationPresentationFailure(beforeDispatch: true, expectedGeneration);
+                throw new InvalidOperationException(PreDispatchPresentationFailure, error);
+            }
+            actionStarted = true;
+            return await action();
+        }
+        finally
+        {
+            mutationPending = false;
+            if (!disposed && expectedGeneration == generation)
+            {
+                try
+                {
+                    UpdateControls(); SnapshotChanged?.Invoke(this, EventArgs.Empty);
+                    RestoreMutationPresentationDiagnostic();
+                }
+                catch (Exception) { NoteMutationPresentationFailure(beforeDispatch: !actionStarted, expectedGeneration); }
+            }
+        }
+    }
+
+    private const string PreDispatchPresentationFailure =
+        "The Work display could not prepare this request. No service request was sent. Reopen or refresh Work before retrying.";
+    private const string PostDispatchPresentationFailure =
+        "The Work display could not refresh after the request. Inspect the saved outcome before retrying; do not resend blindly.";
+
+    // A display callback is allowed to fail, but it cannot change the service's acceptance or
+    // the original transport exception. Keep a fixed local diagnostic even if the host reporter fails.
+    private void NoteMutationPresentationFailure(bool beforeDispatch, long expectedGeneration)
+    {
+        if (disposed || expectedGeneration != generation) return;
+        var message = beforeDispatch ? PreDispatchPresentationFailure : PostDispatchPresentationFailure;
+        if (mutationPresentationDiagnostic == message) { RestoreMutationPresentationDiagnostic(); return; }
+        mutationPresentationDiagnostic = message;
+        mutationPresentationDiagnosticGeneration = expectedGeneration;
+        mutationPresentationDiagnosticAction = activePresentationAction.Value;
+        localFailureRevision++;
+        RestoreMutationPresentationDiagnostic();
+        try { report(message, true); }
+        catch (Exception) { /* The reporter is presentation too; never recurse into ReportFailure. */ }
+    }
+
+    private void RestoreMutationPresentationDiagnostic()
+    {
+        if (disposed || mutationPresentationDiagnosticGeneration != generation || mutationPresentationDiagnostic is not { } message) return;
+        try { state.Text = message; state.Foreground = Ui.ErrorText; UpdateHostAttention(); }
+        catch (Exception) { /* The fixed diagnostic remains in local state for a later render. */ }
+    }
+
+    private void TryPresentMutationOutcome(long expectedGeneration, bool notifyAfterRender = false)
+    {
+        if (disposed || expectedGeneration != generation) return;
+        try
+        {
+            Render();
+            if (notifyAfterRender) SnapshotChanged?.Invoke(this, EventArgs.Empty);
+            RestoreMutationPresentationDiagnostic();
+        }
+        catch (Exception)
+        {
+            NoteMutationPresentationFailure(beforeDispatch: mutationPresentationDiagnostic == PreDispatchPresentationFailure,
+                expectedGeneration);
+        }
     }
 
     private static bool IsTranscriptCard(CerebralEvent item) =>
@@ -1022,6 +1111,19 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
     private static string Caption(CerebralEvent item, IReadOnlyDictionary<string, ActivityCall> calls,
         IReadOnlyDictionary<string, string> profileNames)
     {
+        if (item.Type == CerebralEventTypes.WorkflowHostOperation)
+        {
+            var summary = item.Content is [TextContentPart { Text: var text }] &&
+                !string.IsNullOrWhiteSpace(text) && text.Length <= WorkflowInitialHostOperationContract.MaximumActionSummaryCharacters &&
+                !text.Any(char.IsControl) ? text : "Host operation";
+            var actor = item.Actor.Kind switch
+            {
+                EventActorKind.User => "You",
+                EventActorKind.Service or EventActorKind.System => "System service",
+                _ => ActivityOrigin(item, profileNames)
+            };
+            return BoundActivitySummary(actor + " · " + summary);
+        }
         var origin = ActivityOriginPrefix(item, profileNames);
         if (TryToolCall(item, out _, out var callLabel)) return origin + callLabel;
         if (item.Type == CerebralEventTypes.ToolResult)
@@ -1616,22 +1718,34 @@ public sealed partial class WorkflowWorkspace : Grid, IDisposable
     {
         var submission = pendingSubmission ?? throw new InvalidOperationException("No unconfirmed submission is retained.");
         var current = conversation ?? throw new InvalidOperationException("The request connection changed.");
-        await MutateAsync(() => current.SubmitAsync(submission, lifetime.Token)); pendingSubmission = null; Render();
+        var expected = generation;
+        await MutateAsync(() => current.SubmitAsync(submission, lifetime.Token)); pendingSubmission = null;
+        if (expected == generation && current == conversation) TryPresentMutationOutcome(expected);
     }
 
     private async void Run(Func<Task> action)
     {
         if (disposed) return;
         var entered = false;
+        object? actionMarker = null;
         try
         {
             await gate.WaitAsync(lifetime.Token);
             entered = true;
+            activePresentationAction.Value = actionMarker = new object();
             if (!disposed) await action();
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-        catch (Exception ex) { ReportFailure(ex); }
-        finally { if (entered) gate.Release(); }
+        catch (Exception ex)
+        {
+            // MutateAsync already reported a fixed display failure. Re-rendering it here would
+            // invoke the same broken observer and replace the original command exception.
+            if (actionMarker is not null && ReferenceEquals(mutationPresentationDiagnosticAction, actionMarker) &&
+                mutationPresentationDiagnosticGeneration == generation && mutationPresentationDiagnostic is not null)
+                RestoreMutationPresentationDiagnostic();
+            else ReportFailure(ex);
+        }
+        finally { if (entered) { activePresentationAction.Value = null; gate.Release(); } }
     }
 
     public void Dispose()

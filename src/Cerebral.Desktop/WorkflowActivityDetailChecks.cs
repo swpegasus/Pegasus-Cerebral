@@ -369,11 +369,11 @@ internal static class WorkflowActivityDetailChecks
         var contractedHeader = WorkflowWorkspace.ActivityHeader(contractedWindow, laterSelectedRun, profiles,
             olderActivityOmitted: true);
         Verify(completeHeader.Contains("Completed 7:14", StringComparison.Ordinal) &&
-               completeHeader.Contains("35 calls", StringComparison.Ordinal) &&
-               completeHeader.Contains("350 in / 35 out", StringComparison.Ordinal) &&
-               !completeHeader.Contains("shown", StringComparison.Ordinal) &&
+               completeHeader.Contains("35 calls shown", StringComparison.Ordinal) &&
+               completeHeader.Contains("350 in / 35 out shown", StringComparison.Ordinal) &&
+               completeHeader.Contains("Whole-run totals unavailable", StringComparison.Ordinal) &&
                !completeHeader.Contains("Earlier activity omitted", StringComparison.Ordinal),
-            "A complete historical turn uses its exact terminal active time and reports complete call and token totals.");
+            "A historical window retains exact terminal active time and labels observed counts without authoritative whole-run totals. " + completeHeader);
         Verify(contractedHeader.Contains("Completed 7:14", StringComparison.Ordinal) &&
                contractedHeader.Contains("19 calls shown", StringComparison.Ordinal) &&
                contractedHeader.Contains("190 in / 19 out shown", StringComparison.Ordinal) &&
@@ -415,6 +415,36 @@ internal static class WorkflowActivityDetailChecks
         Verify(trueTruncation.Contains("was truncated", StringComparison.Ordinal) &&
                !trueTruncation.Contains("False", StringComparison.OrdinalIgnoreCase) && trueTruncation.Contains("Partial: True", StringComparison.Ordinal),
             "Only actual truncation is labeled; distinct partial state remains visible.");
+
+        const string hostSummary = "Inspect the recorded plan.";
+        var hostOperation = build with
+        {
+            Type = CerebralEventTypes.WorkflowHostOperation,
+            Actor = new(EventActorKind.User, "owner", "System service"),
+            Content = [new TextContentPart(hostSummary)],
+            Data = CerebralJson.Element(new { actionSummary = privateContext, hostContext = privateContext, hostRequestId = secretValue })
+        };
+        string HostCaption(CerebralEvent item) => WorkflowWorkspace.ActivityRowCaption(new(item.Id, item), run, [item], profiles);
+        Verify(HostCaption(hostOperation) == "You · " + hostSummary,
+            "Host-operation captions use the recorded summary and actual user actor, not actor display names or DTO fields.");
+        foreach (var kind in new[] { EventActorKind.Service, EventActorKind.System })
+            Verify(HostCaption(hostOperation with { Actor = new(kind, "fixture.service", "You") }) == "System service · " + hostSummary,
+                "A service host operation remains attributed to the service rather than a synthetic human message.");
+        var hostDetail = WorkflowWorkspace.ActivityInlineDetail(new(hostOperation.Id, hostOperation));
+        Verify(hostDetail.Contains(hostSummary, StringComparison.Ordinal) &&
+               !hostDetail.Contains(privateContext, StringComparison.Ordinal) && !hostDetail.Contains(secretValue, StringComparison.Ordinal) &&
+               !HostCaption(hostOperation).Contains(privateContext, StringComparison.Ordinal),
+            "Recorded host summaries already reach activity details without exposing private context or internal identifiers.");
+        foreach (var content in new IReadOnlyList<ContentPart>[]
+        {
+            [], [new TextContentPart(" ")], [new TextContentPart("Invalid\nsummary")],
+            [new TextContentPart(new string('x', WorkflowInitialHostOperationContract.MaximumActionSummaryCharacters + 1))],
+            [new TextContentPart(hostSummary), new TextContentPart(hostSummary)]
+        })
+            Verify(HostCaption(hostOperation with { Content = content }) == "You · Host operation",
+                "Missing, malformed, oversized or multiple host summary parts use the human-readable fallback.");
+        Verify(HostCaption(hostOperation with { Content = [new TextContentPart(new string('x', 512))] }).Length <= 180,
+            "A valid bounded host summary still obeys the existing caption line bound.");
 
         var oversizedSummary = Call("summary", "process.run", new { executableId = "dotnet",
             arguments = new[] { "build", new string('x', 20_000), "--token", secretValue } });

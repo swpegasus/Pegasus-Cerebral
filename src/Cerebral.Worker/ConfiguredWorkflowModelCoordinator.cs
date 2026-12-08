@@ -537,9 +537,15 @@ internal sealed class ConfiguredWorkflowModelCoordinator : IAsyncDisposable
         : IRegisteredNativeWorkflowPreparation, IBoundGenerationDraft, IModelExecutionPolicyFacet
     {
         private int disposed;
+        private bool cleanupFailed, disposalSucceeded;
         public ModelExecutionPolicy ExecutionPolicy { get; } = policy;
         public PreparedModelMetadata Metadata => inner.Metadata;
-        public RegisteredWorkflowPreparationObservation Observe() => inner.Observe();
+        public RegisteredWorkflowPreparationObservation Observe()
+        {
+            var observation = inner.Observe();
+            return disposalSucceeded && !cleanupFailed
+                ? observation : observation with { OutputRejection = null };
+        }
         public void BindTelemetry(GenerationTelemetryBinding binding, Action<GenerationTelemetrySample> observer) =>
             inner.BindTelemetry(binding, observer);
         public bool TryBindDraft(GenerationDraftBinding binding, Action<GenerationDraftSample> observer) =>
@@ -551,8 +557,9 @@ internal sealed class ConfiguredWorkflowModelCoordinator : IAsyncDisposable
             var first = Interlocked.Exchange(ref disposed, 1) == 0;
             var failed = false;
             try { await inner.DisposeAsync().ConfigureAwait(false); }
-            catch { failed = true; throw; }
+            catch { failed = true; cleanupFailed = true; throw; }
             finally { if (first) scope.PreparedSettled(failed); }
+            disposalSucceeded = true;
         }
     }
 
@@ -562,6 +569,17 @@ internal sealed class ConfiguredWorkflowModelCoordinator : IAsyncDisposable
         private readonly object ownerGate = new();
         private Task<ModelGenerationResult>? generation;
         private Task? disposal;
+        private bool prematureDisposal, cancellationObserved;
+        private CancellationToken generationToken;
+        protected bool OutputRejectionLifetimeSettled
+        {
+            get
+            {
+                lock (ownerGate)
+                    return generation?.IsCompletedSuccessfully == true && disposal?.IsCompletedSuccessfully == true &&
+                        !prematureDisposal && !cancellationObserved && !generationToken.IsCancellationRequested;
+            }
+        }
         public PreparedModelMetadata Metadata => inner.Metadata;
 
         public void BindTelemetry(GenerationTelemetryBinding binding, Action<GenerationTelemetrySample> observer)
@@ -584,7 +602,7 @@ internal sealed class ConfiguredWorkflowModelCoordinator : IAsyncDisposable
                 if (disposal is not null) throw new InvalidOperationException("configured_workflow_preparation_disposed");
                 if (generation is not null) throw new InvalidOperationException("configured_workflow_preparation_replayed");
                 done = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                generation = done.Task;
+                generation = done.Task; generationToken = token;
             }
             _ = GenerateCoreAsync(done, onText, token);
             return done.Task;
@@ -601,7 +619,11 @@ internal sealed class ConfiguredWorkflowModelCoordinator : IAsyncDisposable
                 result = await inner.GenerateAsync(onText, linked.Token).ConfigureAwait(false);
             }
             catch (Exception failure) { error = failure; }
-            finally { linked?.Dispose(); }
+            finally
+            {
+                lock (ownerGate) cancellationObserved |= linked?.IsCancellationRequested == true;
+                linked?.Dispose();
+            }
             if (error is OperationCanceledException cancelled) done.TrySetCanceled(cancelled.CancellationToken);
             else if (error is not null) done.TrySetException(error);
             else done.TrySetResult(result!);
@@ -615,6 +637,8 @@ internal sealed class ConfiguredWorkflowModelCoordinator : IAsyncDisposable
                 if (disposal is null)
                 {
                     done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    prematureDisposal = generation is { IsCompleted: false };
+                    cancellationObserved |= lifetime.IsCancellationRequested;
                     disposal = done.Task;
                 }
                 task = disposal; started = generation;
@@ -649,7 +673,11 @@ internal sealed class ConfiguredWorkflowModelCoordinator : IAsyncDisposable
         internal ObservedHostWorkflowPreparation(ConfiguredWorkflowModelCoordinator host,
             IRegisteredNativeWorkflowPreparation inner, CancellationTokenSource lifetime) : base(host, inner, lifetime)
         { observed = inner; }
-        public RegisteredWorkflowPreparationObservation Observe() => observed.Observe();
+        public RegisteredWorkflowPreparationObservation Observe()
+        {
+            var observation = observed.Observe();
+            return OutputRejectionLifetimeSettled ? observation : observation with { OutputRejection = null };
+        }
     }
 
     public ValueTask DisposeAsync()

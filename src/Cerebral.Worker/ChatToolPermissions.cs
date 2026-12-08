@@ -187,46 +187,19 @@ internal static class ChatToolPermissions
             ?? throw new UnauthorizedAccessException("The chat's selected profile is unavailable.");
         if (current.Id != accepted.Id || current.Id != binding.ProfileId || current.WorkerId != "local")
             throw new UnauthorizedAccessException("The chat's execution profile changed identity.");
-        var settings = ConversationProperties.ReadAdmissionSettings(store, binding.ConversationId);
-        var policy = settings.ToolPermissionPolicy;
-        if (policy is not null) Validate(policy, binding.ConversationId, binding.OwnerProfileId, binding.ProjectId);
-        var toolChoices = policy?.Tools.ToDictionary(x => x.Id, StringComparer.Ordinal) ?? [];
-        var capChoices = policy?.Capabilities.ToDictionary(x => x.Id, StringComparer.Ordinal) ?? [];
-        var currentFingerprint = AuthorityFingerprint(current);
-        var exceptionTools = binding.ToolExceptions.ToDictionary(x => x.Name, StringComparer.Ordinal);
-        var exceptionCaps = binding.CapabilityExceptions.ToHashSet(StringComparer.Ordinal);
-        var baseProfile = CerebralJson.Read<AgentProfile>(CerebralJson.Element(accepted));
-        baseProfile.AllowedTools = binding.BaseTools.ToList();
-        baseProfile.Capabilities = binding.BaseCapabilities.ToList();
-        var permittedTools = new List<string>();
-        var permittedCaps = new HashSet<string>(binding.BaseCapabilities.Intersect(current.Capabilities,
-            StringComparer.Ordinal).Where(x => accepted.Capabilities.Contains(x, StringComparer.Ordinal) &&
-                !Denied(capChoices, x)), StringComparer.Ordinal);
-        foreach (var descriptor in selected)
-        {
-            var name = descriptor.Name;
-            var cap = descriptor.Capability;
-            if (Denied(toolChoices, name) || Denied(capChoices, cap)) continue;
-            var toolException = exceptionTools.TryGetValue(name, out var exception) &&
-                binding.AuthorityFingerprint == currentFingerprint &&
-                ActiveAllow(toolChoices, name, currentFingerprint, exception.SourceFingerprint);
-            var capException = exceptionCaps.Contains(cap) && toolException &&
-                binding.AuthorityFingerprint == currentFingerprint &&
-                ActiveAllow(capChoices, cap, currentFingerprint, null);
-            var baseTool = BaselineTool(baseProfile, name) && BaselineTool(current, name);
-            var baseCap = accepted.Capabilities.Contains(cap, StringComparer.Ordinal) &&
-                binding.BaseCapabilities.Contains(cap, StringComparer.Ordinal) &&
-                current.Capabilities.Contains(cap, StringComparer.Ordinal);
-            if (!(baseTool || toolException) || !(baseCap || capException)) continue;
-            permittedTools.Add(name);
-            if (capException) permittedCaps.Add(cap);
-        }
+        if (accepted.Id != binding.ProfileId || accepted.WorkerId != "local")
+            throw new UnauthorizedAccessException("The accepted chat permission profile changed identity.");
+        // This binding and the selected descriptors were frozen by the authenticated admission
+        // path. Later owner choices apply to new instances; cancellation remains the explicit
+        // stop route. Never expand the accepted catalog from a wildcard or a newer policy.
         var effective = CerebralJson.Read<AgentProfile>(CerebralJson.Element(accepted));
-        effective.AllowedTools = permittedTools;
-        effective.Capabilities = permittedCaps.OrderBy(x => x, StringComparer.Ordinal).ToList();
+        effective.AllowedTools = selected.Where(descriptor =>
+                BaselineTool(accepted, descriptor.Name) &&
+                accepted.Capabilities.Contains(descriptor.Capability, StringComparer.Ordinal))
+            .Select(descriptor => descriptor.Name).Distinct(StringComparer.Ordinal).ToList();
         if (binding.ParentRunId is { } parentRunId)
         {
-            var engine = new WorkflowStore(new EventJournal(Path.Combine(store.DirectoryPath, "engine.db")));
+            var engine = new WorkflowStore(new EventJournal(store.EngineDatabasePath));
             var parent = engine.Get(parentRunId).Submission;
             if (parent.ConversationId != binding.ConversationId || parent.ProfileId != binding.OwnerProfileId ||
                 parent.ParentRunId is not null)
@@ -238,8 +211,66 @@ internal static class ChatToolPermissions
             effective.Capabilities = effective.Capabilities.Intersect(parentEffective.Capabilities,
                 StringComparer.Ordinal).ToList();
         }
-        // Current roots and other non-tool ceilings are applied by WorkerExecutionSnapshot.
+        // Path identity and dispatch/provider checks remain separate from these frozen tool grants.
         return effective;
+    }
+
+
+    // A newly spawned instance gets a fresh ceiling even when its parent continues under an
+    // older accepted snapshot. This projection can only narrow that snapshot, never add grants.
+    internal static AgentProfile ForNewInstance(StateStore store, AgentProfile accepted,
+        IReadOnlyList<ToolDescriptor> selected, Binding binding)
+    {
+        var frozen = Effective(store, accepted, selected, binding);
+        var current = store.Get<AgentProfile>("agent", binding.ProfileId)
+            ?? throw new UnauthorizedAccessException("The chat's selected profile is unavailable.");
+        if (current.Id != accepted.Id || current.WorkerId != "local")
+            throw new UnauthorizedAccessException("The new instance's local execution binding changed.");
+        var policy = ConversationProperties.ReadAdmissionSettings(store, binding.ConversationId).ToolPermissionPolicy;
+        if (policy is not null) Validate(policy, binding.ConversationId, binding.OwnerProfileId, binding.ProjectId);
+        var toolChoices = policy?.Tools.ToDictionary(x => x.Id, StringComparer.Ordinal) ?? [];
+        var capChoices = policy?.Capabilities.ToDictionary(x => x.Id, StringComparer.Ordinal) ?? [];
+        var fingerprint = AuthorityFingerprint(current);
+        var exceptions = binding.ToolExceptions.ToDictionary(x => x.Name, StringComparer.Ordinal);
+        var exceptionCaps = binding.CapabilityExceptions.ToHashSet(StringComparer.Ordinal);
+        var baseline = CerebralJson.Read<AgentProfile>(CerebralJson.Element(accepted));
+        baseline.AllowedTools = binding.BaseTools.ToList();
+        baseline.Capabilities = binding.BaseCapabilities.ToList();
+        var tools = new List<string>();
+        var capabilities = frozen.Capabilities.Intersect(current.Capabilities, StringComparer.Ordinal)
+            .Where(capability => !Denied(capChoices, capability)).ToHashSet(StringComparer.Ordinal);
+        foreach (var descriptor in selected)
+        {
+            var name = descriptor.Name;
+            var cap = descriptor.Capability;
+            if (!frozen.AllowedTools.Contains(name, StringComparer.Ordinal) ||
+                Denied(toolChoices, name) || Denied(capChoices, cap)) continue;
+            var exactTool = exceptions.TryGetValue(name, out var exception) &&
+                binding.AuthorityFingerprint == fingerprint &&
+                ActiveAllow(toolChoices, name, fingerprint, exception.SourceFingerprint);
+            var exactCap = exactTool && exceptionCaps.Contains(cap) &&
+                ActiveAllow(capChoices, cap, fingerprint, null);
+            var baseTool = BaselineTool(baseline, name) && BaselineTool(current, name);
+            var baseCap = binding.BaseCapabilities.Contains(cap, StringComparer.Ordinal) &&
+                frozen.Capabilities.Contains(cap, StringComparer.Ordinal) &&
+                current.Capabilities.Contains(cap, StringComparer.Ordinal);
+            if (!(baseTool || exactTool) || !(baseCap || exactCap)) continue;
+            tools.Add(name);
+            if (exactCap) capabilities.Add(cap);
+        }
+        frozen.AllowedTools = tools;
+        frozen.Capabilities = capabilities.OrderBy(x => x, StringComparer.Ordinal).ToList();
+        frozen.AllowedRoots = WorkerExecutionSnapshot.IntersectRoots(frozen.AllowedRoots, current.AllowedRoots);
+        if (binding.ParentRunId is { } parentRunId)
+        {
+            var parent = new WorkflowStore(new EventJournal(store.EngineDatabasePath)).Get(parentRunId).Submission;
+            var parentCeiling = WorkerExecutionSnapshot.NewInstanceProfile(store,
+                WorkerExecutionSnapshot.Read(parent.SettingsSnapshot), parent.ProfileId);
+            frozen.AllowedTools = frozen.AllowedTools.Intersect(parentCeiling.AllowedTools, StringComparer.Ordinal).ToList();
+            frozen.Capabilities = frozen.Capabilities.Intersect(parentCeiling.Capabilities, StringComparer.Ordinal).ToList();
+            frozen.AllowedRoots = WorkerExecutionSnapshot.IntersectRoots(frozen.AllowedRoots, parentCeiling.AllowedRoots);
+        }
+        return frozen;
     }
 
     internal static AgentProfile NarrowHistorical(AgentProfile effective, Policy? policy,

@@ -315,11 +315,12 @@ internal sealed class DesktopControlServer : IAsyncDisposable
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Desktop control requires Windows same-user named pipes.");
         using var identity = WindowsIdentity.GetCurrent();
         if (identity.IsSystem) throw new InvalidOperationException("Desktop control must run in the signed-in user's session.");
-        var attachment = window.ExistingWorkerAttachment
+        _ = window.ExistingWorkerAttachment
             ?? throw new InvalidOperationException("Layout observation requires an explicit existing Worker attachment.");
         // Reuse private-state admission; this mode never publishes the full-control descriptor.
-        var options = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", attachment.Endpoint.PipeName,
-            attachment.Endpoint.InstanceId, attachment.WorkerDataDirectory, desktopDataDirectory, attachment.InstallationId])!;
+        var options = window.RequireAttachedWorkerOptions();
+        if (options.DesktopDataDirectory != ExistingWorkerDesktopOptions.NormalizeLocalDirectory(desktopDataDirectory))
+            throw new ArgumentException("Desktop control must retain the attached Main's original private state.");
         var server = new DesktopControlServer(window, options.DesktopDataDirectory, readOnlyObservation: true);
         try
         {
@@ -349,10 +350,11 @@ internal sealed class DesktopControlServer : IAsyncDisposable
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Desktop control requires Windows same-user named pipes.");
         using var identity = WindowsIdentity.GetCurrent();
         if (identity.IsSystem) throw new InvalidOperationException("Desktop control must run in the signed-in user's session.");
-        var attachment = window.ExistingWorkerAttachment
+        _ = window.ExistingWorkerAttachment
             ?? throw new InvalidOperationException("Semantic control requires an explicit existing Worker attachment.");
-        var options = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", attachment.Endpoint.PipeName,
-            attachment.Endpoint.InstanceId, attachment.WorkerDataDirectory, desktopDataDirectory, attachment.InstallationId])!;
+        var options = window.RequireAttachedWorkerOptions();
+        if (options.DesktopDataDirectory != ExistingWorkerDesktopOptions.NormalizeLocalDirectory(desktopDataDirectory))
+            throw new ArgumentException("Desktop control must retain the attached Main's original private state.");
         var server = new DesktopControlServer(window, options.DesktopDataDirectory, readOnlyObservation: false, semanticAttach: true);
         try
         {
@@ -586,11 +588,31 @@ internal sealed class DesktopControlServer : IAsyncDisposable
             return DesktopControlProtocol.Result(request,
                 error is OperationCanceledException ? "uncertain" : "rejected", error: error.Message);
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            return DesktopControlProtocol.Result(request, "failed", error:
-                "The desktop-control operation failed. Inspect the current desktop snapshot before retrying.");
+            return GenericDispatchFailure(request, error, semanticAttach, DevelopmentMode.Current.Enabled);
         }
+    }
+
+    internal static DesktopControlResponse GenericDispatchFailure(DesktopControlRequest request, Exception error,
+        bool semanticAttach, bool developmentModeEnabled)
+    {
+        // Diagnostic only: expose a closed category on this Dev route, never exception details
+        // or inner exceptions. All other routes retain the existing empty failure data.
+        object? data = semanticAttach && request.Operation == "message.send" && developmentModeEnabled
+            ? new { failureKind = error switch
+                {
+                    UnauthorizedAccessException => "access-denied",
+                    NotSupportedException => "unsupported",
+                    JsonException => "json-invalid",
+                    NullReferenceException => "null-reference",
+                    KeyNotFoundException => "missing-key",
+                    InvalidDataException => "invalid-data",
+                    _ => "unclassified"
+                } }
+            : null;
+        return DesktopControlProtocol.Result(request, "failed", data,
+            "The desktop-control operation failed. Inspect the current desktop snapshot before retrying.");
     }
 
     private readonly MainExitAdmission exitAdmission = new();

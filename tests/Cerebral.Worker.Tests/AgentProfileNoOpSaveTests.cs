@@ -48,10 +48,23 @@ public static class AgentProfileNoOpSaveTests
         }
         async Task<CommandResult> Save(AgentProfile profile) =>
             await commands.ExecuteAsync(new("agents.save", CerebralJson.Element(profile)));
+        async Task<CommandResult> InspectCapabilities(string id, string? actor = null) =>
+            await commands.ExecuteAsync(new("agents.capabilities.inspect", CerebralJson.Element(new { id }), actor));
+        async Task<CommandResult> PatchCapabilities(string id, int revision, string hash,
+            string[] add, string[] remove, string? actor = null) =>
+            await commands.ExecuteAsync(new("agents.capabilities.patch", CerebralJson.Element(new
+            {
+                schemaVersion = 1, id, expectedRevision = revision, expectedFullProfileSha256 = hash, add, remove
+            }), actor));
         AgentProfile Clone(AgentProfile profile) => CerebralJson.Read<AgentProfile>(CerebralJson.Element(profile));
 
         try
         {
+            using var canonicalVector = JsonDocument.Parse("{\"b\":2,\"a\":[2,1]}");
+            var canonicalBytes = CanonicalComparisonJson.Encode(canonicalVector.RootElement, 1024, 8, 16,
+                "structure", "size", "duplicate");
+            Check(System.Text.Encoding.UTF8.GetString(canonicalBytes) == "{\"a\":[2,1],\"b\":2}",
+                "The extracted canonical writer preserves the hardcoded ordinal-key and ordered-array byte vector.");
             var input = new AgentProfile { Id = "profile-a", Name = "Helper", ModelId = "fixture-model" };
             var created = await Save(input);
             var current = store.Get<AgentProfile>("agent", input.Id)!;
@@ -105,6 +118,162 @@ public static class AgentProfileNoOpSaveTests
                 $"Two meaningful writes from one revision must still have one winner and one stale refusal " +
                 $"(successes={race.Count(result => result.Success)}, revision={raceRevision}, updates={raceUpdates}, " +
                 $"errors={string.Join(" | ", race.Select(result => result.Error))}).");
+
+            current = store.Get<AgentProfile>("agent", input.Id)!;
+            var inspected = await InspectCapabilities(input.Id);
+            var hash = inspected.Data.GetProperty("fullProfileSha256").GetString()!;
+            Check(inspected.Success && inspected.Data.GetProperty("revision").GetInt32() == current.Revision &&
+                inspected.Data.GetProperty("changed").GetBoolean() == false && hash.Length == 64 && Updates() == 0,
+                "Owner inspection must return one saved revision and full-profile comparison without a write.");
+            var beforeCapability = Clone(current);
+            var capabilityAdded = await PatchCapabilities(current.Id, current.Revision, hash, ["cortex.write"], []);
+            current = store.Get<AgentProfile>("agent", input.Id)!;
+            var expectedCapability = Clone(beforeCapability);
+            expectedCapability.Capabilities.Add("cortex.write");
+            expectedCapability.Revision++;
+            Check(capabilityAdded.Success && current.Revision == expectedCapability.Revision &&
+                JsonElement.DeepEquals(CerebralJson.Element(current), CerebralJson.Element(expectedCapability)) && Updates() == 1,
+                "An exact owner capability patch must preserve every other saved profile field and publish once.");
+
+            inspected = await InspectCapabilities(input.Id);
+            hash = inspected.Data.GetProperty("fullProfileSha256").GetString()!;
+            var repeatedCapability = await PatchCapabilities(current.Id, current.Revision, hash, ["cortex.write"], []);
+            Check(repeatedCapability.Success && store.Get<AgentProfile>("agent", input.Id)!.Revision == current.Revision &&
+                !repeatedCapability.Data.GetProperty("changed").GetBoolean() && Updates() == 0,
+                "An exact already-present capability is a no-op without a new revision or event.");
+
+            var wrongHash = (hash[0] == '0' ? "1" : "0") + hash[1..];
+            var hashRefused = await PatchCapabilities(current.Id, current.Revision, wrongHash, [], ["cortex.write"]);
+            var revisionRefused = await PatchCapabilities(current.Id, current.Revision - 1, hash, [], ["cortex.write"]);
+            var duplicateRefused = await PatchCapabilities(current.Id, current.Revision, hash,
+                ["cortex.write", "cortex.write"], []);
+            var unknownRefused = await PatchCapabilities(current.Id, current.Revision, hash, ["filesystem.write"], []);
+            var overlapRefused = await PatchCapabilities(current.Id, current.Revision, hash,
+                ["cortex.write"], ["cortex.write"]);
+            Check(new[] { hashRefused, revisionRefused, duplicateRefused, unknownRefused, overlapRefused }
+                    .All(result => !result.Success) &&
+                JsonElement.DeepEquals(CerebralJson.Element(current), CerebralJson.Element(store.Get<AgentProfile>("agent", input.Id)!)) &&
+                Updates() == 0,
+                "Stale or malformed capability requests must refuse before any profile commit or event.");
+
+            var sameRevisionDifferentProfile = Clone(current);
+            sameRevisionDifferentProfile.Instructions = "An unrelated concurrent owner edit";
+            store.Put("agent", current.Id, sameRevisionDifferentProfile);
+            var changedBodyRefused = await PatchCapabilities(current.Id, current.Revision, hash,
+                [], ["cortex.write"]);
+            Check(!changedBodyRefused.Success &&
+                JsonElement.DeepEquals(CerebralJson.Element(sameRevisionDifferentProfile),
+                    CerebralJson.Element(store.Get<AgentProfile>("agent", input.Id)!)) && Updates() == 0,
+                "A changed full profile must refuse even when its saved revision was not advanced.");
+            store.Put("agent", current.Id, current);
+
+            var helperActorRefused = await PatchCapabilities(current.Id, current.Revision, hash,
+                [], ["cortex.write"], current.Id);
+            var administrator = Clone(current);
+            administrator.Id = "fixture-admin"; administrator.Capabilities = ["administration"];
+            store.Put("agent", administrator.Id, administrator);
+            var adminActorRefused = await PatchCapabilities(current.Id, current.Revision, hash,
+                [], ["cortex.write"], administrator.Id);
+            var ownerInspectRefused = await InspectCapabilities(input.Id, administrator.Id);
+            Check(!helperActorRefused.Success && !adminActorRefused.Success && !ownerInspectRefused.Success &&
+                store.Get<AgentProfile>("agent", input.Id)!.Revision == current.Revision && Updates() == 0,
+                "Even administration profiles cannot use the owner-only capability heads.");
+
+            var capabilityRemoved = await PatchCapabilities(current.Id, current.Revision, hash, [], ["cortex.write"]);
+            current = store.Get<AgentProfile>("agent", input.Id)!;
+            Check(capabilityRemoved.Success && current.Revision == expectedCapability.Revision + 1 &&
+                !current.Capabilities.Contains("cortex.write", StringComparer.Ordinal) && Updates() == 1,
+                "The exact owner removal must change only the reviewed capability and revision.");
+
+            hash = (await InspectCapabilities(input.Id)).Data.GetProperty("fullProfileSha256").GetString()!;
+            var competingCapability = await Task.WhenAll(
+                PatchCapabilities(current.Id, current.Revision, hash, ["cortex.write"], []),
+                PatchCapabilities(current.Id, current.Revision, hash, ["cortex.write"], []));
+            current = store.Get<AgentProfile>("agent", input.Id)!;
+            Check(competingCapability.Count(result => result.Success) == 1 &&
+                current.Capabilities.Count(capability => capability == "cortex.write") == 1 &&
+                current.Revision == expectedCapability.Revision + 2 && Updates() == 1,
+                "Concurrent patches from one revision and full hash must have exactly one winner.");
+
+            // A legacy lead record can be valid but need normal lead normalization on save.
+            // The narrow patch must refuse that extra change before Put rather than repair it.
+            var leadBefore = Clone(lead); leadBefore.FollowsDefaultModel = false;
+            store.Put("agent", leadBefore.Id, leadBefore);
+            var leadHash = (await InspectCapabilities(leadBefore.Id)).Data.GetProperty("fullProfileSha256").GetString()!;
+            var roleNormalizationRefused = await PatchCapabilities(leadBefore.Id, leadBefore.Revision, leadHash,
+                ["cortex.write"], []);
+            Check(!roleNormalizationRefused.Success &&
+                JsonElement.DeepEquals(CerebralJson.Element(leadBefore),
+                    CerebralJson.Element(store.Get<AgentProfile>("agent", leadBefore.Id)!)) && Updates() == 0,
+                "Lead default-model normalization must refuse a capability-only commit without changing the saved lead.");
+
+            // A normal settings read would migrate the saved default and follower profiles here.
+            // Capability-only admission must refuse before any such transitive write.
+            var settingsBeforeMigration = configuration.Get();
+            var pendingMigration = CerebralJson.Read<HostSettings>(CerebralJson.Element(settingsBeforeMigration));
+            pendingMigration.DefaultModelId = "";
+            store.Put("settings", "host", pendingMigration);
+            var profileBeforeMigration = Clone(current);
+            hash = (await InspectCapabilities(input.Id)).Data.GetProperty("fullProfileSha256").GetString()!;
+            var migrationRefused = await PatchCapabilities(current.Id, current.Revision, hash,
+                [], ["cortex.write"]);
+            Check(!migrationRefused.Success &&
+                JsonElement.DeepEquals(CerebralJson.Element(pendingMigration),
+                    CerebralJson.Element(store.Get<HostSettings>("settings", "host")!)) &&
+                JsonElement.DeepEquals(CerebralJson.Element(profileBeforeMigration),
+                    CerebralJson.Element(store.Get<AgentProfile>("agent", input.Id)!)) &&
+                JsonElement.DeepEquals(CerebralJson.Element(leadBefore),
+                    CerebralJson.Element(store.Get<AgentProfile>("agent", leadBefore.Id)!)) && Updates() == 0,
+                "A pending settings migration must refuse without changing settings or any saved profile.");
+            store.Put("settings", "host", settingsBeforeMigration);
+
+            var remoteBinding = Clone(current);
+            remoteBinding.ModelWorkerId = "peer-a";
+            store.Put("agent", current.Id, remoteBinding);
+            var remoteHash = (await InspectCapabilities(current.Id)).Data.GetProperty("fullProfileSha256").GetString()!;
+            var remoteRefused = await PatchCapabilities(current.Id, current.Revision, remoteHash,
+                [], ["cortex.write"]);
+            Check(!remoteRefused.Success &&
+                JsonElement.DeepEquals(CerebralJson.Element(remoteBinding),
+                    CerebralJson.Element(store.Get<AgentProfile>("agent", current.Id)!)) && Updates() == 0,
+                "A remote model binding must refuse before its owner connection can read or migrate settings.");
+            store.Put("agent", current.Id, current);
+
+            var modelBefore = store.Get<ModelRecord>("model", "fixture-model")!;
+            modelBefore.ContextTokens = 16_384;
+            store.Put("model", modelBefore.Id, modelBefore);
+            var profileBeforeBudgetDrift = Clone(current);
+            hash = (await InspectCapabilities(input.Id)).Data.GetProperty("fullProfileSha256").GetString()!;
+            var budgetNormalizationRefused = await PatchCapabilities(current.Id, current.Revision, hash,
+                [], ["cortex.write"]);
+            Check(!budgetNormalizationRefused.Success &&
+                JsonElement.DeepEquals(CerebralJson.Element(profileBeforeBudgetDrift),
+                    CerebralJson.Element(store.Get<AgentProfile>("agent", input.Id)!)) && Updates() == 0,
+                "A current-model budget change must refuse before committing any capability or token field.");
+            var rawProfile = store.Get<JsonElement>("agent", current.Id);
+            var originalComparison = await InspectCapabilities(current.Id);
+            var unknownProfile = System.Text.Json.Nodes.JsonNode.Parse(rawProfile.GetRawText())!.AsObject();
+            unknownProfile["futureCapabilityGrant"] = true;
+            using (var injected = JsonDocument.Parse(unknownProfile.ToJsonString()))
+                store.Put("agent", current.Id, injected.RootElement.Clone());
+            var retainedProfile = store.Get<JsonElement>("agent", current.Id).GetRawText();
+            Check(!(await InspectCapabilities(current.Id)).Success &&
+                !(await PatchCapabilities(current.Id, current.Revision,
+                    originalComparison.Data.GetProperty("fullProfileSha256").GetString()!, ["cortex.write"], [])).Success &&
+                store.Get<JsonElement>("agent", current.Id).GetRawText() == retainedProfile && Updates() == 0,
+                "Unknown saved profile fields refuse capability comparison without losing raw data.");
+            store.Put("agent", current.Id, rawProfile);
+            var aliasProfile = System.Text.Json.Nodes.JsonNode.Parse(rawProfile.GetRawText())!.AsObject();
+            aliasProfile["Capabilities"] = new System.Text.Json.Nodes.JsonArray(
+                System.Text.Json.Nodes.JsonValue.Create("cortex.write"));
+            using (var injected = JsonDocument.Parse(aliasProfile.ToJsonString()))
+                store.Put("agent", current.Id, injected.RootElement.Clone());
+            retainedProfile = store.Get<JsonElement>("agent", current.Id).GetRawText();
+            Check(!(await InspectCapabilities(current.Id)).Success &&
+                store.Get<JsonElement>("agent", current.Id).GetRawText() == retainedProfile && Updates() == 0,
+                "Case-alias saved profile fields refuse without a capability edit.");
+            store.Put("agent", current.Id, rawProfile);
+            checks += await ProjectKnowledgeTests.RunWriteNamespaceGuardAsync(privateParent);
             return checks;
         }
         finally { events.Unsubscribe(subscription); }

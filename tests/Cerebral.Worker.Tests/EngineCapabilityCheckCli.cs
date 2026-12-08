@@ -10,8 +10,8 @@ namespace Cerebral.Worker.Tests;
 /// <summary>Private, explicit Root-invoked A/B checker. No discovery, worker startup or automatic replay.</summary>
 public static class EngineCapabilityCheckCli
 {
-    private const string Workspace = @"C:\Development\Pegasus-Cerebral";
-    private const string TaskDirectory = @".tmp\engine-capability-check-sample-source-20261012";
+    private const string Workspace = @"C:\CodexProjects\Pegasus Cerebral";
+    private const string TaskDirectory = @".tmp\engine-capability-check-01a12d3b-20261012";
     private static readonly JsonSerializerOptions Json = new(CerebralJson.Options)
     {
         WriteIndented = false, PropertyNameCaseInsensitive = false,

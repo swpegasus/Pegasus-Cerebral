@@ -1,19 +1,30 @@
 Set-StrictMode -Version Latest
+Import-Module (Join-Path $PSScriptRoot '..\tools\SharedInstallerPublication\v1\Pegasus.InstallerPublication.psm1') -Force
 
 $script:KitEntries = [ordered]@{
     'Cerebral-Setup.exe'   = 'Leaf'
     'Cerebral-Worker-Setup.exe' = 'Leaf'
     'BehaviorPacks'        = 'Container'
     'Core'                 = 'Container'
-    'Features'             = 'Container'
     'Models'               = 'Container'
-    'Plugins'              = 'Container'
     'Pegasus-Cortex-Setup' = 'Container'
     'Prerequisites'        = 'Container'
     'Support'              = 'Container'
     'Workers'              = 'Container'
     'README.txt'           = 'Leaf'
     'kit.ini'              = 'Leaf'
+    'installation-manifest.ps1' = 'Leaf'
+    'installation-manifest.p7s' = 'Leaf'
+}
+$script:PreDetachedKitEntries = [ordered]@{}
+$script:PreManifestKitEntries = [ordered]@{}
+foreach ($entry in $script:KitEntries.GetEnumerator()) {
+    if ($entry.Key -cne 'installation-manifest.p7s') {
+        $script:PreDetachedKitEntries[$entry.Key] = $entry.Value
+    }
+    if ($entry.Key -notin @('installation-manifest.ps1', 'installation-manifest.p7s')) {
+        $script:PreManifestKitEntries[$entry.Key] = $entry.Value
+    }
 }
 $script:LegacyKitEntries = [ordered]@{
     'Cerebral-Setup.exe'   = 'Leaf'
@@ -80,13 +91,20 @@ function Assert-CerebralInstallationKitRoot {
 
     $layouts = [Collections.Generic.List[object]]::new()
     $layouts.Add([pscustomobject]@{ Name = 'Current'; Entries = $script:KitEntries })
-    if ($AllowLegacy) { $layouts.Add([pscustomobject]@{ Name = 'Legacy'; Entries = $script:LegacyKitEntries }) }
+    if ($AllowLegacy) {
+        $layouts.Add([pscustomobject]@{ Name = 'PreDetached'; Entries = $script:PreDetachedKitEntries })
+        $layouts.Add([pscustomobject]@{ Name = 'PreManifest'; Entries = $script:PreManifestKitEntries })
+        $layouts.Add([pscustomobject]@{ Name = 'Legacy'; Entries = $script:LegacyKitEntries })
+    }
     $selected = $null
     foreach ($layout in $layouts) {
         $expectedNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($name in $layout.Entries.Keys) { [void]$expectedNames.Add($name) }
-        if ($actualNames.Count -eq $expectedNames.Count -and
-            @($actualNames | Where-Object { -not $expectedNames.Contains($_) }).Count -eq 0) {
+        # Optional old seed folders remain frozen, fully covered by the manifest.
+        $optionalNames = if ($layout.Name -eq 'Legacy') { @() } else { @('Features','Plugins') }
+        $requiredPresent = @($expectedNames | Where-Object { -not $actualNames.Contains($_) }).Count -eq 0
+        $unknown = @($actualNames | Where-Object { -not $expectedNames.Contains($_) -and $_ -notin $optionalNames })
+        if ($requiredPresent -and $unknown.Count -eq 0) {
             $selected = $layout
             break
         }
@@ -102,7 +120,29 @@ function Assert-CerebralInstallationKitRoot {
             throw "Installation-kit entry has the wrong type: $entryPath (expected $($pair.Value))."
         }
     }
+    foreach ($name in @('Features','Plugins')) {
+        $optionalPath = Join-Path $root $name
+        if ($actualNames.Contains($name) -and -not (Test-Path -LiteralPath $optionalPath -PathType Container)) {
+            throw "Optional frozen package content must be a directory: $optionalPath"
+        }
+    }
     if ($PassThru) { return $selected.Name }
+}
+
+function Get-CerebralAdmittedKitEntries {
+    param([Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('Current','PreDetached','PreManifest','Legacy')][string]$Layout)
+    # Call only after full root admission. Snapshot optional frozen folders with
+    # the same generation so publication/rollback cannot strand undeclared bytes.
+    $base = if ($Layout -ceq 'Legacy') { $script:LegacyKitEntries } elseif ($Layout -ceq 'PreManifest') { $script:PreManifestKitEntries } elseif ($Layout -ceq 'PreDetached') { $script:PreDetachedKitEntries } else { $script:KitEntries }
+    $entries = [ordered]@{}
+    foreach ($entry in $base.GetEnumerator()) { $entries[$entry.Key] = $entry.Value }
+    if ($Layout -cne 'Legacy') {
+        foreach ($name in @('Features','Plugins')) {
+            if (Test-Path -LiteralPath (Join-Path $Path $name) -PathType Container) { $entries[$name] = 'Container' }
+        }
+    }
+    return $entries
 }
 
 function ConvertFrom-CerebralRobocopyNumber {
@@ -209,6 +249,186 @@ function Copy-CerebralInstallationKitDirectory {
     return Invoke-CerebralKitRobocopy -Source $Source -Destination $Destination -Label $Label
 }
 
+function New-CerebralInstallationKitIniContent {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ReleaseVersion,
+        [Parameter(Mandatory)][string]$CreatedAt,
+        [Parameter(Mandatory)][long]$PayloadBytes,
+        [Parameter(Mandatory)][long]$InstallerBytes,
+        [Parameter(Mandatory)][long]$WorkerInstallerBytes,
+        [Parameter(Mandatory)][long]$CoreBytes,
+        [Parameter(Mandatory)][string]$CortexReleaseVersion,
+        [Parameter(Mandatory)][long]$CortexBytes,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Models,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$BehaviorPacks,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Support,
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Prerequisites
+    )
+
+    # Pure schema-v2 formatter. Callers supply measured scalar metadata;
+    # this function has no admission authority and never chooses kit inputs.
+    function Assert-IniValue([string]$Value, [string]$Name) {
+        if ($Value.Contains("`r") -or $Value.Contains("`n") -or $Value.Contains([char]0)) {
+            throw "Installation-kit INI value must be single-line text: $Name"
+        }
+    }
+    function Assert-Row([hashtable]$Row, [string[]]$Fields, [string]$Name) {
+        if ($null -eq $Row -or $Row.Count -ne $Fields.Count) { throw "Installation-kit INI row has unexpected fields: $Name" }
+        foreach ($field in $Fields) {
+            if (-not $Row.ContainsKey($field)) { throw "Installation-kit INI row is missing $field`: $Name" }
+        }
+    }
+    function Assert-Bytes([long]$Value, [string]$Name) {
+        if ($Value -lt 0) { throw "Installation-kit INI byte count is negative: $Name" }
+    }
+    function Assert-RequiredIniValue([string]$Value, [string]$Name) {
+        if ([string]::IsNullOrWhiteSpace($Value)) { throw "Installation-kit INI value is empty: $Name" }
+        Assert-IniValue $Value $Name
+    }
+    function Add-ComponentMetadata([Collections.Generic.List[string]]$Lines, [string]$Id, [string]$Name,
+        [string]$Version, [long]$Bytes, [string]$Description) {
+        foreach ($entry in @($Id, $Name, $Version, $Description)) { Assert-IniValue $entry "component.$Id" }
+        Assert-Bytes $Bytes "component.$Id"
+        $Lines.Add('')
+        $Lines.Add("[component.$Id]")
+        $Lines.Add("name=$Name")
+        $Lines.Add("version=$Version")
+        $Lines.Add("bytes=$Bytes")
+        $Lines.Add("sizeKib=$([Math]::Ceiling($Bytes / 1KB))")
+        $Lines.Add("description=$Description")
+    }
+
+    Assert-RequiredIniValue $ReleaseVersion 'releaseVersion'
+    Assert-RequiredIniValue $CreatedAt 'createdAt'
+    Assert-RequiredIniValue $CortexReleaseVersion 'cortexReleaseVersion'
+    Assert-Bytes $PayloadBytes 'payloadBytes'
+    Assert-Bytes $InstallerBytes 'installerBytes'
+    Assert-Bytes $WorkerInstallerBytes 'workerInstallerBytes'
+    Assert-Bytes $CoreBytes 'coreBytes'
+    Assert-Bytes $CortexBytes 'cortexBytes'
+    $prerequisiteDescriptions = @{
+        'dotnet-sdk'='Required shared .NET desktop runtime and SDK used to run Cerebral and build, test and package .NET projects and extensions without duplicating the framework under each application.'
+        'powershell'='PowerShell 7 runtime for registered scripts and developer automation.'
+        'git'='Source control, snapshots and project history.'
+        'node'='Node.js long-term-support runtime and package tools.'
+        'python'='Python runtime for local tools, model helpers and plugin development.'
+        'sevenzip'='7-Zip archive inspection and extraction support.'
+        'vc-redist'='Required Microsoft Visual C++ x64 runtime for local model inference.'
+        'nsis'='NSIS compiler used to build Windows installers.'
+        'vs-buildtools'='MSVC, MSBuild, CMake, Ninja, vcpkg and Windows SDK tools for native and desktop builds.'
+        'wsl'='Windows Subsystem for Linux for workflows that require a Linux environment; a restart may be required.'
+    }
+    foreach ($row in $Models) {
+        Assert-Row $row @('Name','Bytes') 'models'
+        if ($row.Name -isnot [string] -or $row.Bytes -isnot [long]) { throw 'Invalid model INI metadata.' }
+        Assert-IniValue $row.Name 'models.path'; Assert-Bytes $row.Bytes 'models.bytes'
+    }
+    foreach ($row in $BehaviorPacks) {
+        Assert-Row $row @('PackId','PackRevision','Bytes','Directory','Records','Namespace','SelectedByDefault') 'behaviorPacks'
+        if ($row.PackId -isnot [string] -or $row.PackRevision -isnot [string] -or $row.Bytes -isnot [long] -or
+            $row.Directory -isnot [string] -or $row.Records -isnot [int] -and $row.Records -isnot [long] -or
+            $row.Namespace -isnot [string] -or $row.SelectedByDefault -isnot [bool]) { throw 'Invalid behavior-pack INI metadata.' }
+        foreach ($field in @('PackId','PackRevision','Directory','Namespace')) { Assert-IniValue $row[$field] "behaviorPacks.$field" }
+        Assert-Bytes $row.Bytes 'behaviorPacks.bytes'
+        if ($row.Records -lt 0) { throw 'Invalid behavior-pack record count.' }
+    }
+    foreach ($row in $Support) {
+        Assert-Row $row @('Name','Bytes') 'support'
+        if ($row.Name -isnot [string] -or $row.Bytes -isnot [long]) { throw 'Invalid support INI metadata.' }
+        Assert-IniValue $row.Name 'support.path'; Assert-Bytes $row.Bytes 'support.bytes'
+    }
+    foreach ($row in $Prerequisites) {
+        Assert-Row $row @('Id','Name','Version','Bytes','File','Required','Default') 'prerequisites'
+        if ($row.Id -isnot [string] -or $row.Name -isnot [string] -or $row.Version -isnot [string] -or
+            $row.Bytes -isnot [long] -or $row.File -isnot [string] -or $row.Required -isnot [bool] -or
+            $row.Default -isnot [bool]) { throw 'Invalid prerequisite INI metadata.' }
+        foreach ($field in @('Id','Name','Version','File')) { Assert-IniValue $row[$field] "prerequisites.$field" }
+        Assert-Bytes $row.Bytes 'prerequisites.bytes'
+        if (-not $prerequisiteDescriptions.ContainsKey($row.Id)) { throw "Unsupported prerequisite INI component: $($row.Id)" }
+    }
+
+    $ini = [Collections.Generic.List[string]]::new()
+    $ini.Add('[kit]')
+    $ini.Add('contract=pegasus.cerebral.installation-kit')
+    $ini.Add('schemaVersion=2')
+    $ini.Add("cerebralVersion=$ReleaseVersion")
+    $ini.Add("createdAt=$CreatedAt")
+    $ini.Add("payloadBytes=$PayloadBytes")
+    $ini.Add('checksums=omitted-by-design')
+    $ini.Add('')
+    $ini.Add('[installer]')
+    $ini.Add('path=Cerebral-Setup.exe')
+    $ini.Add("bytes=$InstallerBytes")
+    $ini.Add('')
+    $ini.Add('[workerInstaller]')
+    $ini.Add('path=Cerebral-Worker-Setup.exe')
+    $ini.Add("bytes=$WorkerInstallerBytes")
+    $ini.Add('desktopArchitecture=x64')
+    $ini.Add('windowsRuntimes=win-x64,win-arm64')
+    $ini.Add('optionalRuntimes=linux-arm64')
+    $ini.Add('')
+    $ini.Add('[core]')
+    $ini.Add('path=Core/win-x64')
+    $ini.Add("bytes=$CoreBytes")
+    $ini.Add('compressed=false')
+    $ini.Add('')
+    $ini.Add('[cortex]')
+    $ini.Add('path=Pegasus-Cortex-Setup/PegasusCortexInstaller.exe')
+    $ini.Add('bundledCompanion=true')
+    Add-ComponentMetadata $ini 'cerebral-core' 'Pegasus Cerebral application' $ReleaseVersion $CoreBytes 'Required Cerebral desktop, local worker, shared contracts and default configuration. Updates replace program files while preserving projects, models, conversations and settings.'
+    Add-ComponentMetadata $ini 'cortex-core' 'Pegasus Cortex continuity service' $CortexReleaseVersion $CortexBytes 'Required local continuity and AgentOps service for retained project knowledge and bounded system operations.'
+    Add-ComponentMetadata $ini 'cortex-trust' 'Windows trust certificate' $CortexReleaseVersion 0 'Recommended trust registration for Pegasus-signed binaries. The private Cerebral-to-Cortex pipe also authenticates the signed application identity.'
+    foreach ($row in $BehaviorPacks) {
+        $description = if ($row.PackId -eq 'pegasus-cerebral-guides-v1') { 'Current Cerebral contracts and operating guidance for bounded agent retrieval.' } else { 'Curated Windows operations knowledge for bounded agent retrieval.' }
+        Add-ComponentMetadata $ini $row.PackId $row.PackId $row.PackRevision $row.Bytes $description
+    }
+    foreach ($row in $Prerequisites) {
+        Add-ComponentMetadata $ini $row.Id $row.Name $row.Version $row.Bytes $prerequisiteDescriptions[$row.Id]
+    }
+    Add-ComponentMetadata $ini 'cortex-codex-registration' 'Register Cortex with Codex' $ReleaseVersion 0 'Registers the installed Cortex MCP and PAO tools with Codex on this computer.'
+    Add-ComponentMetadata $ini 'cortex-codex-guidance' 'Add Cortex guidance to Codex' $ReleaseVersion 0 'Adds the managed Cortex guidance block to the user Codex AGENTS.md file.'
+    Add-ComponentMetadata $ini 'installation-source-cache' 'Offline repair source' $ReleaseVersion $PayloadBytes 'Keeps a local copy of this installation source for repair or reinstall without the original USB drive or download.'
+    $modelItems = [Collections.Generic.List[object]]::new()
+    foreach ($row in $Models) { $modelItems.Add([pscustomobject]@{ Path='Models/' + $row.Name; Bytes=$row.Bytes; Extra=$null }) }
+    $behaviorPackItems = [Collections.Generic.List[object]]::new()
+    foreach ($row in $BehaviorPacks) {
+        $behaviorPackItems.Add([pscustomobject]@{ Path='BehaviorPacks/' + $row.Directory; Bytes=$row.Bytes
+            Extra="id=$($row.PackId)|revision=$($row.PackRevision)|records=$($row.Records)|namespace=$($row.Namespace)|selectedByDefault=$([bool]$row.SelectedByDefault)" })
+    }
+    $supportItems = [Collections.Generic.List[object]]::new()
+    foreach ($row in $Support) { $supportItems.Add([pscustomobject]@{ Path='Support/' + $row.Name; Bytes=$row.Bytes; Extra=$null }) }
+    $prerequisiteItems = [Collections.Generic.List[object]]::new()
+    foreach ($row in $Prerequisites) {
+        $prerequisiteItems.Add([pscustomobject]@{ Path='Prerequisites/' + $row.File.Replace('\','/'); Bytes=$row.Bytes
+            Extra="id=$($row.Id)|version=$($row.Version)|required=$([bool]$row.Required)|selectedByDefault=$([bool]$row.Default)" })
+    }
+    foreach ($collection in @(
+        [pscustomobject]@{ Section='models'; Items=$modelItems },
+        [pscustomobject]@{ Section='behaviorPacks'; Items=$behaviorPackItems },
+        [pscustomobject]@{ Section='support'; Items=$supportItems },
+        [pscustomobject]@{ Section='prerequisites'; Items=$prerequisiteItems }
+    )) {
+        $ini.Add('')
+        $ini.Add("[$($collection.Section)]")
+        $ini.Add("count=$($collection.Items.Count)")
+        for ($index = 0; $index -lt $collection.Items.Count; $index++) {
+            $item = $collection.Items[$index]
+            Assert-IniValue $item.Path "$($collection.Section)[$index].path"
+            Assert-IniValue ([string]$item.Extra) "$($collection.Section)[$index].metadata"
+            $ini.Add("item$index.path=$($item.Path)")
+            $ini.Add("item$index.bytes=$($item.Bytes)")
+            if (-not [string]::IsNullOrWhiteSpace($item.Extra)) { $ini.Add("item$index.metadata=$($item.Extra)") }
+        }
+    }
+    $ini.Add('')
+    $ini.Add('[componentPackages]')
+    $ini.Add('location=external-sibling')
+    $ini.Add('relativePath=..\Plugins')
+    $ini.Add('selection=review-required')
+    return [string]::Join("`r`n", $ini.ToArray())
+}
+
 function Move-CerebralKitEntry {
     param(
         [Parameter(Mandatory)][string]$Source,
@@ -259,35 +479,22 @@ function Set-CerebralSwapJournal {
     ) | Set-Content -LiteralPath $Path -Encoding utf8NoBOM
 }
 
-function Test-CerebralRootRenameDenied {
-    param([Parameter(Mandatory)][Exception]$Exception)
-
-    $current = $Exception
-    while ($null -ne $current) {
-        if ($current -is [UnauthorizedAccessException]) { return $true }
-        if ($current -is [IO.IOException]) {
-            $nativeCode = $current.HResult -band 0xffff
-            if ($nativeCode -in @(5, 32, 33)) { return $true }
-        }
-        $current = $current.InnerException
-    }
-    return $false
-}
-
 function Restore-CerebralContainedSwap {
     param(
         [Parameter(Mandatory)][string]$Staging,
         [Parameter(Mandatory)][string]$Destination,
         [Parameter(Mandatory)][string]$Rollback,
         [Parameter(Mandatory)][string]$Journal,
-        [Parameter(Mandatory)][ValidateSet('Current','Legacy')][string]$OldLayout,
+        [Parameter(Mandatory)][ValidateSet('Current','PreDetached','PreManifest','Legacy')][string]$OldLayout,
         [Parameter(Mandatory)][bool]$NewPublishStarted,
+        [Parameter(Mandatory)][Collections.IDictionary]$OldEntries,
+        [Parameter(Mandatory)][Collections.IDictionary]$NewEntries,
         [Parameter(Mandatory)][AllowEmptyCollection()][Collections.Generic.List[object]]$Receipts
     )
 
     Set-CerebralSwapJournal -Path $Journal -Phase 'rolling-back' -Detail 'Restoring the previous admitted generation.'
     if ($NewPublishStarted) {
-        foreach ($name in @('kit.ini') + @($script:KitEntries.Keys | Where-Object { $_ -cne 'kit.ini' })) {
+        foreach ($name in @('kit.ini') + @($NewEntries.Keys | Where-Object { $_ -cne 'kit.ini' })) {
             $published = Join-Path $Destination $name
             if (Test-Path -LiteralPath $published) {
                 Move-CerebralKitEntry -Source $published -Destination (Join-Path $Staging $name) -Label "rollback-new/$name" -Receipts $Receipts
@@ -295,7 +502,6 @@ function Restore-CerebralContainedSwap {
         }
     }
 
-    $oldEntries = if ($OldLayout -ceq 'Legacy') { $script:LegacyKitEntries } else { $script:KitEntries }
     $oldMarker = if ($OldLayout -ceq 'Legacy') { 'kit.json' } else { 'kit.ini' }
     foreach ($name in @($oldEntries.Keys | Where-Object { $_ -cne $oldMarker })) {
         $saved = Join-Path $Rollback $name
@@ -321,7 +527,9 @@ function Invoke-CerebralContainedSwap {
     )
 
     $oldLayout = Assert-CerebralInstallationKitRoot -Path $Destination -AllowLegacy -PassThru
-    $oldEntries = if ($oldLayout -ceq 'Legacy') { $script:LegacyKitEntries } else { $script:KitEntries }
+    $oldEntries = Get-CerebralAdmittedKitEntries -Path $Destination -Layout $oldLayout
+    $newLayout = Assert-CerebralInstallationKitRoot -Path $Staging -PassThru
+    $newEntries = Get-CerebralAdmittedKitEntries -Path $Staging -Layout $newLayout
     $oldMarker = if ($oldLayout -ceq 'Legacy') { 'kit.json' } else { 'kit.ini' }
     [IO.Directory]::CreateDirectory($Rollback) | Out-Null
     $journal = Join-Path $Rollback 'swap-journal.ini'
@@ -341,7 +549,7 @@ function Invoke-CerebralContainedSwap {
         if ($FailAt -ceq 'AfterOldPayload') { throw 'Injected contained-swap failure after old payload preservation.' }
 
         $newPublishStarted = $true
-        foreach ($name in @($script:KitEntries.Keys | Where-Object { $_ -cne 'kit.ini' })) {
+        foreach ($name in @($newEntries.Keys | Where-Object { $_ -cne 'kit.ini' })) {
             Move-CerebralKitEntry -Source (Join-Path $Staging $name) -Destination (Join-Path $Destination $name) -Label "publish-new/$name" -Receipts $Receipts
         }
         Set-CerebralSwapJournal -Path $journal -Phase 'new-payload-published' -Detail 'The new payload is present but remains non-admissible until kit.ini is published.'
@@ -355,7 +563,7 @@ function Invoke-CerebralContainedSwap {
     catch {
         $failure = $_
         try {
-            Restore-CerebralContainedSwap -Staging $Staging -Destination $Destination -Rollback $Rollback -Journal $journal -OldLayout $oldLayout -NewPublishStarted $newPublishStarted -Receipts $Receipts
+            Restore-CerebralContainedSwap -Staging $Staging -Destination $Destination -Rollback $Rollback -Journal $journal -OldLayout $oldLayout -NewPublishStarted $newPublishStarted -OldEntries $oldEntries -NewEntries $newEntries -Receipts $Receipts
         }
         catch {
             throw "Contained installation-kit swap failed and rollback also failed. Original error: $($failure.Exception.Message) Rollback error: $($_.Exception.Message) Recovery data remains at '$Rollback' and '$Staging'."
@@ -393,51 +601,47 @@ function Invoke-CerebralInstallationKitPublish {
     if (-not (Test-CerebralDirectChild -Parent $parent -Child $staging)) {
         throw 'Installation-kit staging must be a direct sibling of the destination root.'
     }
-    Assert-CerebralInstallationKitRoot -Path $staging
+    $newLayout = Assert-CerebralInstallationKitRoot -Path $staging -PassThru
+    $newEntries = Get-CerebralAdmittedKitEntries -Path $staging -Layout $newLayout
 
-    $rollback = Join-Path $parent ('.' + [IO.Path]::GetFileName($destination) + '.previous-' + [Guid]::NewGuid().ToString('N'))
-    if (-not (Test-CerebralDirectChild -Parent $parent -Child $rollback)) {
-        throw 'Installation-kit rollback path escaped the selected destination parent.'
+    $oldEntries = $null
+    if (Test-Path -LiteralPath $destination) {
+        $oldLayout = Assert-CerebralInstallationKitRoot -Path $destination -AllowLegacy -PassThru
+        $oldEntries = Get-CerebralAdmittedKitEntries -Path $destination -Layout $oldLayout
     }
-    $receipts = [Collections.Generic.List[object]]::new()
-
-    if (-not (Test-Path -LiteralPath $destination)) {
-        [IO.Directory]::Move($staging, $destination)
-        return [pscustomobject]@{ Mode = 'AtomicCreate'; Robocopy = @(); CleanupPending = @() }
+    # These test-only injections preserve the existing contained-swap fixtures;
+    # normal publication always takes the shared atomic rename boundary first.
+    if ($null -ne $oldEntries -and $SimulatedRenameFailure -ceq 'Other') {
+        throw [IO.IOException]::new('Injected non-access root rename failure.', 0x80131620)
     }
-
+    $result = if ($null -ne $oldEntries -and $SimulatedRenameFailure -ceq 'AccessDenied') {
+        $held = [Pegasus.SharedInstallerPublication.V1.DirectoryPublicationCustody]::Open($parent, $staging, $destination)
+        try { $held.AssertOriginal($parent, $staging, $destination) }
+        catch { $held.Dispose(); throw }
+        [pscustomobject]@{ Mode = 'RootRenameDenied'; CleanupPending = @(); IdentityCustody=$held }
+    } else {
+        $parameters = @{ StagingRoot=$staging; DestinationRoot=$destination; ExpectedNewEntries=$newEntries }
+        if ($null -ne $oldEntries) { $parameters.ExpectedPreviousEntries = $oldEntries }
+        Invoke-PegasusStagedDirectoryPublish @parameters
+    }
+    if ($result.Mode -cne 'RootRenameDenied') {
+        return [pscustomobject]@{ Mode=$result.Mode; Robocopy=@(); CleanupPending=@($result.CleanupPending) }
+    }
+    # Only Cerebral owns the legacy kit.ini/kit.json marker-order fallback.
+    # Keep the native original-root leases through its entire contained swap.
+    $held = $result.IdentityCustody
     try {
-        if ($SimulatedRenameFailure -ceq 'AccessDenied') { throw [UnauthorizedAccessException]::new('Injected root rename access denial.') }
-        if ($SimulatedRenameFailure -ceq 'Other') { throw [IO.IOException]::new('Injected non-access root rename failure.', 0x80131620) }
-        [IO.Directory]::Move($destination, $rollback)
-    }
-    catch {
-        if (-not (Test-CerebralRootRenameDenied -Exception $_.Exception) -or
-            -not (Test-Path -LiteralPath $destination -PathType Container) -or
-            (Test-Path -LiteralPath $rollback)) {
-            throw
+        $held.AssertOriginal($parent, $staging, $destination)
+        Assert-CerebralInstallationKitRoot -Path $staging
+        Assert-CerebralInstallationKitRoot -Path $destination -AllowLegacy
+        $rollback = Join-Path $parent ('.' + [IO.Path]::GetFileName($destination) + '.previous-' + [Guid]::NewGuid().ToString('N'))
+        if (-not (Test-CerebralDirectChild -Parent $parent -Child $rollback) -or (Test-Path -LiteralPath $rollback)) {
+            throw 'Installation-kit rollback sibling is not available.'
         }
+        $receipts = [Collections.Generic.List[object]]::new()
         $contained = Invoke-CerebralContainedSwap -Staging $staging -Destination $destination -Rollback $rollback -Receipts $receipts -FailAt $FailContainedSwapAt
-        return [pscustomobject]@{ Mode = $contained.Mode; Robocopy = @($receipts); CleanupPending = @($contained.CleanupPending) }
-    }
-
-    try {
-        [IO.Directory]::Move($staging, $destination)
-        Assert-CerebralInstallationKitRoot -Path $destination
-    }
-    catch {
-        if ((Test-Path -LiteralPath $rollback) -and -not (Test-Path -LiteralPath $destination)) {
-            [IO.Directory]::Move($rollback, $destination)
-        }
-        throw
-    }
-
-    $cleanupPending = @()
-    if (Test-Path -LiteralPath $rollback) {
-        try { Remove-Item -LiteralPath $rollback -Recurse -Force -ErrorAction Stop }
-        catch { $cleanupPending = @($rollback) }
-    }
-    return [pscustomobject]@{ Mode = 'AtomicReplace'; Robocopy = @(); CleanupPending = $cleanupPending }
+        return [pscustomobject]@{ Mode=$contained.Mode; Robocopy=@($receipts); CleanupPending=@($contained.CleanupPending) }
+    } finally { $held.Dispose() }
 }
 
-Export-ModuleMember -Function Copy-CerebralInstallationKitDirectory, Invoke-CerebralInstallationKitPublish
+Export-ModuleMember -Function Copy-CerebralInstallationKitDirectory, Invoke-CerebralInstallationKitPublish, New-CerebralInstallationKitIniContent

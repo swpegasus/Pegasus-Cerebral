@@ -11,6 +11,439 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
+// Keep this entry synchronous: the legacy async state machine contains direct
+// provider references and must not be JIT-resolved before closed fresh controls.
+if (args.Contains("--service-owned-database-prior-native-only", StringComparer.OrdinalIgnoreCase))
+{
+    if (args.Length != 2 || args[0] != "--service-owned-database-prior-native-only" || !Path.IsPathFullyQualified(args[1]))
+    {
+        Console.Error.WriteLine("Use --service-owned-database-prior-native-only <absolute-normal-host-root> in a fresh child.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Environment.ExitCode = RunPriorNativeControl(args[1]);
+    return;
+}
+if (args.Contains("--service-owned-database-resources-only", StringComparer.OrdinalIgnoreCase))
+{
+    if (args.Length != 3 || args[0] != "--service-owned-database-resources-only" ||
+        !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]))
+    {
+        Console.Error.WriteLine("Use --service-owned-database-resources-only <absolute-owned-parent> <absolute-normal-host-root>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var original = RunResourceControlAsync(args[1], args[2]);
+    original.GetAwaiter().GetResult();
+    return;
+}
+// Programming SQL must enter before the legacy async state machine is resolved.
+if (args.Contains("--programming-only", StringComparer.OrdinalIgnoreCase))
+{
+    if (args.Length != 1 || args[0] != "--programming-only") { Console.Error.WriteLine("Use --programming-only with no additional arguments."); Environment.ExitCode = 2; return; }
+    Environment.ExitCode = RunProgrammingCold("library", null); return;
+}
+if (args.Contains("--programming-serialization-boundary-only", StringComparer.OrdinalIgnoreCase))
+{
+    if (args.Length != 2 || args[0] != "--programming-serialization-boundary-only" || !Path.IsPathFullyQualified(args[1]))
+    { Console.Error.WriteLine("Use --programming-serialization-boundary-only <absolute-owned-parent>."); Environment.ExitCode = 2; return; }
+    Environment.ExitCode = RunProgrammingCold("serialization", args[1]); return;
+}
+if (args.Length == 0) { var code = RunProgrammingCold("library", null); if (code != 0) { Environment.ExitCode = code; return; } }
+
+var originalLegacy = RunLegacyAsync(args);
+originalLegacy.GetAwaiter().GetResult();
+
+[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+static int RunProgrammingCold(string mode, string? parent)
+{
+    try { return Cerebral.Worker.Tests.ProgrammingOwnedDatabaseFixture.RunCold(mode, parent); }
+    catch (Exception error)
+    {
+        // Fixed public diagnostic only; original failed fixture/custody is retained.
+        Console.Error.WriteLine("Programming owned fixture failed: " + error.GetType().Name);
+        return 1;
+    }
+}
+
+[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+static int RunPriorNativeControl(string hostRoot)
+{
+    var progress = new Cerebral.Worker.Tests.ServiceOwnedDatabaseResourceChecks.ControlProgress();
+    try
+    {
+        progress.EntryManagedMask = Cerebral.Worker.Tests.ServiceOwnedDatabaseResourceChecks.ObserveManagedPresence();
+        return Cerebral.Worker.Tests.ServiceOwnedDatabaseResourceChecks.RunPriorMappedNativeOnly(hostRoot, progress);
+    }
+    catch (Exception error)
+    {
+        Cerebral.Worker.Tests.ServiceOwnedDatabaseResourceChecks.WriteControlFailure(true, progress, error);
+        return 1;
+    }
+}
+
+[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+static async Task RunResourceControlAsync(string ownedParent, string hostRoot)
+{
+    var progress = new Cerebral.Worker.Tests.ServiceOwnedDatabaseResourceChecks.ControlProgress();
+    try
+    {
+        progress.EntryManagedMask = Cerebral.Worker.Tests.ServiceOwnedDatabaseResourceChecks.ObserveManagedPresence();
+        var observed = await Cerebral.Worker.Tests.ServiceOwnedDatabaseResourceChecks.RunAsync(ownedParent, hostRoot, progress);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            schema = "cerebral.service-owned-database-controls/1", status = observed.Passed ? "passed" : "failed",
+            observed.ManagedFacadeChecks, observed.LegacyMetadataRetired, observed.NonLastOwnerRetiredWhileOtherActive,
+            observed.RuntimeWeakDead, observed.ContextWeakDead, observed.OwnedDatabaseExclusiveClosed,
+            observed.FailedInitializationOwnerReleased, observed.FailedCloseModuleRetained,
+            expectedFailedCloseQuarantineRetainedToProcessExit = true,
+            legacyPrivateProviderMetadataOnly = true, legacyProviderRetirementQualified = false,
+            requiredFacetAndMinimumRefusedBeforeConstruction = true,
+            tier = "controlled managed facades and owned SQLite/coowner fixture", providerInitialized = true,
+            ownedTreeRetained = true, productionLifecycleQualified = false, installedQualified = false,
+            entryManagedMask = progress.EntryManagedMask, entryManagedCount = progress.EntryManagedCount,
+            phase = progress.Phase.ToString()
+        }));
+        if (!observed.Passed) Environment.ExitCode = 1;
+    }
+    catch (Exception error)
+    {
+        Cerebral.Worker.Tests.ServiceOwnedDatabaseResourceChecks.WriteControlFailure(false, progress, error);
+        Environment.ExitCode = 1;
+    }
+}
+
+[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+static async Task RunLegacyAsync(string[] args)
+{
+if (args.Contains("--programming-wire-frame-only", StringComparer.OrdinalIgnoreCase))
+{
+    if (args.Length != 1 || args[0] != "--programming-wire-frame-only")
+    {
+        Console.Error.WriteLine("Use --programming-wire-frame-only with no additional arguments.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Environment.ExitCode = await Cerebral.Worker.Tests.ProgrammingWireFrameChecks.RunAsync();
+    return;
+}
+
+if (args.Contains("--programming-registration-contract-only", StringComparer.OrdinalIgnoreCase))
+{
+    if (args.Length != 2 || args[0] != "--programming-registration-contract-only" ||
+        !Path.IsPathFullyQualified(args[1]))
+    {
+        Console.Error.WriteLine("Use --programming-registration-contract-only <absolute-owned-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    try
+    {
+        var workflowChecks = Cerebral.Worker.Tests.ProgrammingStagedWorkflowPolicyTests.RunRegistrationDescriptorContracts();
+        var toolChecks = Cerebral.Worker.Tests.ProgrammingSourceGenerationTests.RunRegistrationToolDescriptorContracts(args[1]);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            schema = "cerebral.programming-registration-contract/1", status = "passed",
+            workflowDescriptors = 9, toolDescriptors = 9, workflowChecks, toolChecks, assertions = workflowChecks + toolChecks,
+            tier = "metadata-only", toolCalled = false, generation = false, workflowExecuted = false,
+            packageLoaded = false, installed = false, collectibleRetirementQualified = false
+        }));
+    }
+    catch (Exception error)
+    {
+        Console.Error.WriteLine("Programming registration metadata control refused: " + error.GetType().Name);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
+if (args.Contains("--plugin-schema-retirement-only", StringComparer.OrdinalIgnoreCase))
+{
+    if (args.Length != 2 || args[0] != "--plugin-schema-retirement-only" ||
+        !Path.IsPathFullyQualified(args[1]))
+    {
+        Console.Error.WriteLine("Use --plugin-schema-retirement-only <absolute-owned-scratch-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Environment.ExitCode = Cerebral.Worker.Tests.ServicePluginTests.RunSchemaRetirement(args[1]);
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--worker-lifetime-job-only")
+{
+    if (args.Length != 2 || !Path.IsPathFullyQualified(args[1]))
+    {
+        Console.Error.WriteLine("Use --worker-lifetime-job-only <absolute-owned-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    await Cerebral.Worker.Tests.WorkerLifetimeJobChecks.RunAsync(args[1]);
+    return;
+}
+if (args.Length > 0 && args[0] == "--worker-lifetime-owned-child")
+{
+    if (args.Length != 3)
+    {
+        Console.Error.WriteLine("Use --worker-lifetime-owned-child <closed-mode> <owned-fixture-directory>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Environment.ExitCode = await Cerebral.Worker.Tests.WorkerLifetimeJobChecks.RunChildAsync(args[1], args[2]);
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--hardware-probe-process-only")
+{
+    if (args.Length != 2 || !Path.IsPathFullyQualified(args[1]))
+    {
+        Console.Error.WriteLine("Use --hardware-probe-process-only <absolute-owned-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    await Cerebral.Worker.Tests.GpuMetricsTests.RunOwnedProcessAsync(args[1]);
+    return;
+}
+if (args.Length > 0 && args[0] == "--hardware-probe-owned-child")
+{
+    if (args.Length != 3)
+    {
+        Console.Error.WriteLine("Use --hardware-probe-owned-child <closed-mode> <private-fixture-directory>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Environment.ExitCode = await Cerebral.Worker.Tests.GpuMetricsTests.RunOwnedChildAsync(args[1], args[2]);
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--llama-capacity-fitter-only")
+{
+    if (args.Length != 1)
+    {
+        Console.Error.WriteLine("Use --llama-capacity-fitter-only with no additional arguments.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Cerebral.Worker.Tests.LlamaCapacityFitterTests.Run();
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--prepared-reasoning-schema-probe")
+{
+    if (args.Length != 2 || !Path.IsPathFullyQualified(args[1]))
+    {
+        Console.Error.WriteLine("Use --prepared-reasoning-schema-probe <absolute-owned-packet>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    Environment.ExitCode = await Cerebral.Worker.Tests.PreparedReasoningSchemaProbeChecks.RunAsync(args[1]);
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--canonical-feature-recovery-only")
+{
+    if (args.Length != 2 || !Path.IsPathFullyQualified(args[1]) || !Directory.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Use --canonical-feature-recovery-only <absolute-owned-scratch-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var protocolChecks = await Cerebral.Worker.Tests.FeatureRecoveryProtocolChecks.RunAsync(args[1]);
+    var storageChecks = await Cerebral.Worker.Tests.CanonicalFeatureRecoveryChecks.RunAsync(args[1]);
+    Console.WriteLine($"Canonical feature recovery: PASS {protocolChecks + storageChecks} (codec {protocolChecks}, storage {storageChecks}; actual protocol/component/private SQLite controls; no native caller, workflow dispatch, provider, model, network or installed-state proof).");
+    return;
+}
+
+if (args.Contains("--local-run", StringComparer.Ordinal))
+{
+    Environment.ExitCode = args.Length == 12 && args[3] == "--pipe-name" &&
+        args[4].StartsWith(Cerebral.Worker.Tests.CanonicalFeatureRecoveryChannelChecks.PipePrefix, StringComparison.Ordinal)
+        ? await Cerebral.Worker.Tests.CanonicalFeatureRecoveryChannelChecks.RunHostAsync(args)
+        : await Cerebral.Worker.Tests.InitialServiceFeatureChannelChecks.RunHostAsync(args);
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--initial-service-feature-only")
+{
+    if (args.Length != 2)
+    {
+        Console.Error.WriteLine("Use --initial-service-feature-only <absolute-owned-scratch-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var checks = await Cerebral.Worker.Tests.InitialServiceFeatureChecks.RunAsync(args[1]);
+    Console.WriteLine($"Initial SERVICE feature: PASS {checks} (actual Planning package/registered runtime/private SQLite; controlled backend and SCRIPTED native owner, no Desktop/native ingress/network/model/installed proof).");
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--service-feature-continuation-only")
+{
+    if (args.Length != 2)
+    {
+        Console.Error.WriteLine("Use --service-feature-continuation-only <absolute-owned-scratch-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var checks = await Cerebral.Worker.Tests.ServiceFeatureContinuationChecks.RunAsync(args[1]);
+    Console.WriteLine($"Service feature continuation: PASS {checks} (actual loaded packages/registered runtime/private SQLite; controlled backend, no model/network/native/installed proof).");
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--service-feature-preparation-only")
+{
+    if (args.Length != 2)
+    {
+        Console.Error.WriteLine("Use --service-feature-preparation-only <absolute-owned-scratch-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var checks = await Cerebral.Worker.Tests.ServiceFeaturePreparationChecks.RunAsync(args[1]);
+    Console.WriteLine($"Service feature preparation: PASS {checks} (actual loaded packages/Engine/private SQLite; controlled providers, no model, network, native pipe or installed proof).");
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--initial-task-operation-native-only")
+{
+    if (args.Length != 3)
+    {
+        Console.Error.WriteLine("Use --initial-task-operation-native-only <absolute-owned-scratch-parent> <absolute-endpoint.json>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var checks = await Cerebral.Worker.Tests.InitialPlanningOperationChecks.RunNativeAsync(args[1], args[2]);
+    Console.WriteLine($"Initial task operation native: PASS {checks}");
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--initial-planning-operation-only")
+{
+    if (args.Length != 2)
+    {
+        Console.Error.WriteLine("Use --initial-planning-operation-only <absolute-owned-scratch-parent>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var checks = await Cerebral.Worker.Tests.InitialPlanningOperationChecks.RunAsync(args[1]);
+    Console.WriteLine($"Initial task-operation checks passed ({checks}; actual owned Worker/Conversation/Engine/private SQLite with controlled Cortex and scripted explicit human reply; no real Cortex database, pipe, UI, model or installed proof).");
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--programming-task-process-only")
+{
+    if (args.Length != 5)
+    {
+        Console.Error.WriteLine("Use --programming-task-process-only <absolute-owned-parent> <absolute-V2-bridge-dll> <sha256> <absolute-dotnet-exe>.");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var checks = await Cerebral.Worker.Tests.ProgrammingTaskProcessInterfaceChecks.RunWithFixtureAsync(args[1], args[2], args[3], args[4]);
+    Console.WriteLine($"Programming task process checks passed ({checks}; actual native file/compiler/executable and private Core/SQLite calls with scripted generation only; no live model, installed provider or deployment proof).");
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--logical-worker-baseline-only")
+{
+    var checks = await Cerebral.Worker.Tests.LogicalWorkerCapacityChecks.RunBaselinePoolAsync(args[1]);
+    Console.WriteLine($"Logical worker baseline checks passed ({checks}; real managed scheduler/allocator/private SQLite and deterministic fixture generations only; no physical GPU slots, real model/provider/network/process or human-reply proof).");
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--agent-directory-only")
+{
+    await Cerebral.Worker.Tests.CoordinationHarnessBindingTests.RunAgentDirectoryOnlyAsync();
+    Console.WriteLine("Agent directory checks passed (actual owned Conversation/native handler/private SQLite with scripted models; no real model, provider, filesystem access or installed-state proof).");
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--child-outcome-only")
+{
+    await Cerebral.Worker.Tests.CoordinationHarnessBindingTests.RunChildOutcomeOnlyAsync();
+    Console.WriteLine("Child outcome reader checks passed (actual Conversation/host handler/private SQLite with scripted models; no live model, GPU, provider or installed-state action).");
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--service-package-overlay-only")
+{
+    var checks = await Cerebral.Worker.Tests.ServicePackageOverlayTests.RunAsync();
+    Console.WriteLine($"Service package overlay checks passed ({checks}; actual task-owned repositories/private SQLite and controlled managed plugin recomposition, no installed enrollment, native/model or deployment).");
+    return;
+}
+
+if (args.Length == 1 && args[0] == "--programming-staged-policy-only")
+{
+    Cerebral.Worker.Tests.ProgrammingStagedWorkflowPolicyTests.Run();
+    Console.WriteLine("Programming staged policy checks passed (deterministic staged workflow, binding and settings fixtures; no model, process, provider or deployment proof).");
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--owner-task-cli-only")
+{
+    var checks = await Cerebral.Worker.Tests.OwnerTaskCommandLineChecks.RunAsync(args[1]);
+    Console.WriteLine($"Owner task CLI unit checks passed ({checks}; deterministic parser/catalog/presentation callbacks only, no installed owner capture, pipe, Worker/store/model/provider or CLI runtime positive).");
+    return;
+}
+
+if (args.Length == 4 && args[0] == "--task-workflow-interface-only")
+{
+    var checks = await Cerebral.Worker.Tests.TaskWorkflowInterfaceChecks.RunWithFixtureAsync(args[1], args[2], args[3]);
+    Console.WriteLine($"Task workflow interface checks passed ({checks}; actual Core/MCP and private SQLite with controlled host/transport data; no enrolled pipe, model, process or deployment proof).");
+    return;
+}
+
+if (args.Length == 4 && args[0] == "--task-workflow-retained-evidence-only")
+{
+    var checks = await Cerebral.Worker.Tests.TaskRetainedEvidenceInterfaceChecks.RunWithFixtureAsync(args[1], args[2], args[3]);
+    Console.WriteLine($"Retained evidence interface checks passed ({checks}; actual admitted private-owner ls/export, owned Worker/Core/MCP/private SQLite with controlled transport; no enrolled pipe, model, installed or deployment proof).");
+    return;
+}
+
+if (args.Length == 4 && args[0] == "--task-workflow-progress-only")
+{
+    var checks = await Cerebral.Worker.Tests.TaskProgressInterfaceChecks.RunWithFixtureAsync(args[1], args[2], args[3], null);
+    Console.WriteLine($"Task progress interface checks passed ({checks}; actual owned host/Core/MCP/private SQLite, controlled transport faults; native panel only when observed by the fixed Windows diagnostic).");
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--logical-worker-capacity-only")
+{
+    var checks = await Cerebral.Worker.Tests.LogicalWorkerCapacityChecks.RunAsync(args[1]);
+    Console.WriteLine($"Logical worker capacity checks passed ({checks}; managed scheduler/allocator and private SQLite only; no Worker process/model/GPU/provider/network).");
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--model-package-integrity-only")
+{
+    var checks = await Cerebral.Worker.Tests.ModelPackageImportIntegrityTests.RunAsync(args[1]);
+    Console.WriteLine($"Model package integrity checks passed ({checks}; tiny private synthetic ZIP/GGUF/SQLite only, no real model, Worker, GPU, provider or network execution).");
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--workflow-tool-access-only")
+{
+    var checks = await Cerebral.Worker.Tests.WorkflowToolAccessChecks.RunAsync(args[1]);
+    Console.WriteLine($"Workflow tool access checks passed ({checks}; deterministic permission snapshots and private typed file/SQLite fixtures, no model or installed Worker).");
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--database-location-only")
+{
+    await Cerebral.Worker.Tests.DatabaseLocationTests.RunAsync(args[1]);
+    return;
+}
+
+if (args.Length == 2 && args[0] == "--state-store-fresh-ownership-only")
+{
+    var checks = await Cerebral.Worker.Tests.StateStoreFreshOwnershipTests.RunAsync(args[1]);
+    Console.WriteLine($"Fresh StateStore ownership checks passed ({checks}; private scratch SQLite/files and owned child processes).");
+    return;
+}
+
+if (args.Length == 5 && args[0] == "--fresh-ownership-child")
+{
+    Cerebral.Worker.Tests.StateStoreFreshOwnershipTests.RunChild(args[1], args[2], args[3], args[4]);
+    return;
+}
+
 if (args.Length == 1 && args[0] == "--internet-owner-policy-only")
 {
     var checks = await Cerebral.Worker.Tests.InternetOwnerPolicyChecks.RunAsync();
@@ -264,8 +697,8 @@ if (args.Length > 0 && args[0] == "--local-generation-loader-only")
 {
     var reviewedPackage = args.Length == 4;
     if (args.Length is not (3 or 4) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]) ||
-        reviewedPackage && args[3] is not ("1.0.7" or "1.0.8" or "1.0.9" or "1.0.10" or "1.0.11"))
-        throw new ArgumentException("Loader fixtures require an exact absolute reviewed Conversation manifest and fresh owned parent; the optional expected package version must be 1.0.7 through 1.0.11.");
+        reviewedPackage && args[3] is not ("1.0.7" or "1.0.8" or "1.0.9" or "1.0.10" or "1.0.11" or "1.0.21"))
+        throw new ArgumentException("Loader fixtures require an exact absolute reviewed Conversation manifest and fresh owned parent; the optional expected package version must be 1.0.7 through 1.0.11 or the reviewed 1.0.21.");
     if (reviewedPackage && (new FileInfo(args[1]).Length is <= 0 or > ServicePluginContract.MaxManifestBytes))
         throw new ArgumentException("The reviewed package manifest exceeds its existing byte bound.");
     using var manifest = JsonDocument.Parse(File.ReadAllText(args[1]));
@@ -470,6 +903,8 @@ if (args.Length == 1 && args[0] == "--coordination-harness-only")
     await Cerebral.Worker.Tests.CoordinationEffectRecoveryTests.RunAsync();
     return;
 }
+if (args.Length == 1 && args[0] == "--owner-message-main-only")
+{ await Cerebral.Worker.Tests.CoordinationHarnessBindingTests.RunOwnerMessageOnlyAsync(); return; }
 if (args.Length == 4 && args[0] == "--image-source-live") { await Cerebral.Worker.Tests.LiveImageModelAcceptanceTests.RunAsync(args[1], args[2], args[3]); return; }
 if (args.Length == 1 && args[0] == "--model-components-only") { await Cerebral.Worker.Tests.ModelComponentConfigurationTests.RunAsync(); return; }
 if (args.Length >= 1 && args[0] == "--plugin-stress")
@@ -578,6 +1013,12 @@ if (args.Contains("--portable-registrations-only", StringComparer.Ordinal)) { aw
 if (args.Contains("--client-routes-only", StringComparer.Ordinal)) { await Cerebral.Worker.Tests.CerebralClientRouteTests.RunAsync(); return; }
 if (args.Contains("--installed-native-only", StringComparer.Ordinal)) { await Cerebral.Worker.Tests.InstalledWorkerWindowsTests.RunAsync(); return; }
 if (args.Contains("--installed-registration-only", StringComparer.Ordinal)) { await Cerebral.Worker.Tests.InstalledWorkerRegistrationCommandTests.RunAsync(); return; }
+if (args.Length == 1 && args[0] == "--resident-enrollment-only")
+{
+    Cerebral.Worker.Tests.InstalledUserWorkerEnrollmentTests.Run();
+    await Cerebral.Worker.Tests.InstalledWorkerRegistrationCommandTests.RunAsync();
+    return;
+}
 if (args.Contains("--installed-client-capture-only", StringComparer.Ordinal)) { Cerebral.Worker.Tests.InstalledWorkerClientCaptureTests.Run(); return; }
 if (args.Contains("--installed-binding-only", StringComparer.Ordinal)) { Cerebral.Worker.Tests.InstalledWorkerBindingTests.Run(); return; }
 if (args.Contains("--desktop-plugin-sdk-binding-only", StringComparer.Ordinal)) { Cerebral.Worker.Tests.DesktopPluginSdkBindingTests.RunStandalone(); return; }
@@ -634,6 +1075,12 @@ if (args.Length == 1 && args[0] == "--conversation-failed-review-read-only") { a
 if (args.Length == 1 && args[0] == "--plugin-invoke-assertions-only") { await Cerebral.Worker.Tests.PluginControlTests.RunInvokeAssertionsOnlyAsync(); await Cerebral.Worker.Tests.ConversationHarnessTests.RunInvokePostconditionOnlyAsync(); return; }
 if (args.Length == 1 && args[0] == "--conversation-presentation-projection-only") { await Cerebral.Worker.Tests.ConversationHarnessTests.RunPresentationProjectionOnlyAsync(); return; }
 if (args.Length == 1 && args[0] == "--qa-schema-bootstrap-only") { await Cerebral.Worker.Tests.ConversationHarnessTests.RunQaSchemaBootstrapOnlyAsync(); await Cerebral.Worker.Tests.PluginReviewContinuationTests.RunSchemaPreflightOnlyAsync(); return; }
+if (args.Length == 1 && args[0] == "--structured-rejection-repair-only")
+{
+    var checks = Cerebral.Worker.Tests.ConversationHarnessTests.RunStructuredRejectionRepairOnly();
+    Console.WriteLine($"Structured rejection repair: {checks} deterministic pure-harness checks passed; no real model inference.");
+    return;
+}
 if (args.Contains("--conversation-harness-only", StringComparer.Ordinal)) { await Cerebral.Worker.Tests.ConversationCommandEnvelopeTests.RunAsync(); await Cerebral.Worker.Tests.ConversationHarnessTests.RunAsync(); await Cerebral.Worker.Tests.ConversationHarnessTests.RunPresentationHandoffPolicyOnlyAsync(); return; }
 if (args.Contains("--skills-only", StringComparer.Ordinal)) { await Cerebral.Worker.Tests.SkillCatalogTests.RunAsync(); return; }
 if (args.Contains("--conversation-effects-only", StringComparer.Ordinal)) { await Cerebral.Worker.Tests.WorkflowConversationEffectsTests.RunAsync(); return; }
@@ -721,7 +1168,6 @@ if (args.Length == 1 && args[0] == "--conversation-builtin-lifecycle-only") { aw
 if (args.Length == 4 && args[0] == "--conversation-package-load-live") { await Cerebral.Worker.Tests.ConversationPackageLiveTests.RunAsync(args[1], args[2], args[3]); return; }
 if (args.Length == 1 && args[0] == "--service-package-lifecycle-only") { await Cerebral.Worker.Tests.ServicePackageLifecycleTests.RunAsync(); return; }
 if (args.Length == 1 && args[0] == "--workflow-portable-settings-only") { Cerebral.Worker.Tests.WorkflowPortableSettingsTests.Run(); Cerebral.Worker.Tests.WorkflowPortableSettingsApprovalInputTests.Run(); Cerebral.Worker.Tests.WorkflowPortableSettingsApprovalRuntimeTests.Run(); return; }
-if (args.Contains("--programming-only", StringComparer.Ordinal)) { Cerebral.Worker.Tests.ProgrammingLibraryTests.Run(); return; }
 if (args.Contains("--reliability-only", StringComparer.Ordinal)) { await Cerebral.Worker.Tests.ReliabilityTests.RunAsync(); return; }
 if (args.Contains("--cortex-core-only", StringComparer.Ordinal))
 {
@@ -791,7 +1237,7 @@ await Cerebral.Worker.Tests.PreparedModelTests.RunAsync();
 Cerebral.Worker.Tests.InferenceRetirementObservationTests.Run();
 await Cerebral.Worker.Tests.ModelUsageMetricsTests.RunAsync();
 await Cerebral.Worker.Tests.RemotePreparedInferenceTests.RunResourceUsageOwnershipAsync();
-Cerebral.Worker.Tests.ProgrammingLibraryTests.Run();
+// Programming SQL ran exactly once in the synchronous cold entry.
 await Cerebral.Worker.Tests.QuestionAnswerFlowTests.RunAsync();
 Cerebral.Worker.Tests.AgentPromptTests.Run();
 Cerebral.Worker.Tests.LongFormWorkflowTests.Run();
@@ -999,6 +1445,8 @@ finally
 {
     await local.StopAsync(); await remote.StopAsync(); SqliteConnection.ClearAllPools();
     var full = Path.GetFullPath(root); if (full.StartsWith(Path.GetFullPath(Path.GetTempPath()), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) && Path.GetFileName(full).StartsWith("cerebral-scheduler-tests-", StringComparison.Ordinal)) Directory.Delete(full, true);
+}
+
 }
 
 sealed class FakeExecutor : IAgentExecutor

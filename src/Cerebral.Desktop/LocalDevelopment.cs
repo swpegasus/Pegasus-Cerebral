@@ -39,6 +39,7 @@ public static partial class LocalDevelopment
         var executable = ManagementProcess.WorkerPath;
         Directory.CreateDirectory(DataDirectory);
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(executable)! };
+        DevelopmentMode.PropagateToChild(start);
         foreach (var value in new[] { "--local-run", "--data", DataDirectory, "--url", url }) start.ArgumentList.Add(value);
         // The service owns accepted work. Closing either GUI must not dispose or kill this process.
         using var process = Process.Start(start) ?? throw new IOException("Could not start the local worker.");

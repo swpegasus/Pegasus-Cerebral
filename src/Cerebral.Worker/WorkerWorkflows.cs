@@ -5,6 +5,8 @@ using System.Text;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Routing;
 using Cerebral.Contracts.Workflows;
+using Cerebral.Contracts.Collaboration;
+using Cerebral.Conversation;
 using Cerebral.Core;
 using Cerebral.Engine.Persistence;
 using Cerebral.Engine.Activation;
@@ -71,9 +73,11 @@ public sealed partial class WorkerWorkflows
     public WorkflowStore Store { get; }
     public WorkflowRegistry Registry { get; }
     public WorkflowRuntime Runtime { get; }
+    internal WorkerPluginFeatureAdmission PluginFeatures { get; }
     public ResponseOutputPipeline OutputPipeline { get; }
     public EngineController? Engine { get; }
     public NativeCortexContinuity? NativeContinuity { get; }
+    internal OwnedTaskWorkflow? TaskWorkflow { get; }
 
     private static string ReceiptLookupEffectHash(WorkflowEffect effect) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(CerebralJson.Element(effect).GetRawText())))
@@ -195,9 +199,10 @@ public sealed partial class WorkerWorkflows
         this.workflowSettingsLifecycle = workflowSettingsLifecycle;
         this.attachments = attachments;
         Engine = engine;
-        Journal = journal ?? new EventJournal(Path.Combine(legacy.DirectoryPath, "engine.db"));
+        Journal = journal ?? new EventJournal(legacy.EngineDatabasePath);
         Store = new WorkflowStore(Journal);
         NativeContinuity = tools is null ? null : new NativeCortexContinuity(legacy, configuration, tools, events, Store, Journal);
+        TaskWorkflow = tools is null ? null : new OwnedTaskWorkflow(legacy, configuration, tools, events, this);
         DataCatalog = new WorkflowDataCatalog(legacy);
         packages = new WorkflowPackageBindings(packageBindings.Append(WorkflowDataModule.PackageBinding).ToArray());
         contextContributions = new(legacy, packages, contextRuntime,
@@ -209,12 +214,24 @@ public sealed partial class WorkerWorkflows
         idleEffects = ownedModules.OfType<WorkerWorkflowEffects>().SingleOrDefault();
         var loadedModules = ownedModules.Select(module => WorkerContextContributionProviderGuard.Wrap(module,
                 contextContributions.RegisteredProviderIds, InvokeContextProviderAsync))
-            .Select(AddToolContextProjection).Append(new WorkflowDataModule()).ToArray();
+            .Select(AddToolContextProjection).Append(new WorkflowDataModule())
+            .Select(module => WorkerPluginFeatureDispatch.Wrap(this, module)).ToArray();
         Registry = new WorkflowRegistry(loadedModules);
-        OutputPipeline = new ResponseOutputPipeline(responseHooks, outputObservers);
+        servicePlugins?.HostFeatureCatalog?.RequireRegistered(ownedModules, Registry);
+        PluginFeatures = new(this, legacy, configuration, servicePlugins, idleEffects);
+        var selectedResponseHooks = (responseHooks ?? []).ToArray();
+        var selectedOutputObservers = (outputObservers ?? []).ToArray();
+        initialOutputPolicyCompatible = selectedResponseHooks.Length == 0 && selectedOutputObservers.Length == 0;
+        OutputPipeline = new ResponseOutputPipeline(selectedResponseHooks.Append(
+            new InitialTaskOperationPresentationHook(this, selectedResponseHooks.Select(hook => hook.Descriptor.Id))),
+            selectedOutputObservers);
         Runtime = new WorkflowRuntime(Store, Registry, HasCapabilities, packages.Check, OutputPipeline,
             diagnostic => events.Publish("workflow.output.observer", diagnostic.RequestId, diagnostic), engine,
-            new WorkflowAuditPipeline(auditors), ReadAuditPolicy);
+            new WorkflowAuditPipeline(auditors), ReadAuditPolicy)
+            { HostCommandAdmission = PluginFeatures, InitialHostCommandAdmission = PluginFeatures,
+                InitialHostCancellationLink = PluginFeatures,
+                CommandPreparationHost = PluginFeatures, CommandContinuationHost = PluginFeatures };
+        servicePlugins?.BindPluginFeatureHost(PluginFeatures);
     }
 
     // The host calls this only during admission/restoration, after the frozen registry is built.
@@ -283,6 +300,25 @@ public sealed partial class WorkerWorkflows
     public static T Read<T>(JsonElement input) => input.Deserialize<T>(InputJson)
         ?? throw new ArgumentException("Missing workflow command input.");
 
+    public static WorkflowOwnerMessageRequest ReadOwnerMessage(JsonElement input)
+    {
+        if (input.ValueKind != JsonValueKind.Object) throw new ArgumentException("Owner message input must be an object.");
+        var fields = input.EnumerateObject().ToArray();
+        if (fields.Length != 4 || fields.Select(field => field.Name).Distinct(StringComparer.Ordinal).Count() != 4 ||
+            !fields.Select(field => field.Name).ToHashSet(StringComparer.Ordinal).SetEquals(
+                ["requestId", "runId", "expectedRunRevision", "text"]))
+            throw new ArgumentException("Owner message input requires exactly its four declared fields once each.");
+        if (input.GetProperty("requestId").ValueKind != JsonValueKind.String ||
+            input.GetProperty("runId").ValueKind != JsonValueKind.String ||
+            input.GetProperty("text").ValueKind != JsonValueKind.String ||
+            input.GetProperty("expectedRunRevision").ValueKind != JsonValueKind.Number ||
+            !input.GetProperty("expectedRunRevision").TryGetInt64(out var expectedRevision) ||
+            expectedRevision < 1)
+            throw new ArgumentException("Owner message input has invalid field types.");
+        return new(input.GetProperty("requestId").GetString()!, input.GetProperty("runId").GetString()!,
+            expectedRevision, input.GetProperty("text").GetString()!);
+    }
+
     private static WorkflowAuditPolicy ReadAuditPolicy(WorkflowSubmission submission)
         => submission.AuditPolicy ?? new();
 
@@ -342,13 +378,15 @@ public sealed partial class WorkerWorkflows
         return true;
     });
 
-    internal AgentProfile CoordinationSourcePolicy(string sourceRunId)
+    internal AgentProfile CoordinationSourcePolicy(string sourceRunId, bool forNewInstance = false)
     {
         var source = Store.Get(sourceRunId).Submission;
         if (!ConversationRolePolicy.IsMain(source))
             throw new UnauthorizedAccessException("Coordination requires an accepted Main source policy.");
         var snapshot = WorkerExecutionSnapshot.Read(source.SettingsSnapshot);
-        return WorkerExecutionSnapshot.EffectiveProfile(legacy, snapshot, source.ProfileId);
+        return forNewInstance
+            ? WorkerExecutionSnapshot.NewInstanceProfile(legacy, snapshot, source.ProfileId)
+            : WorkerExecutionSnapshot.EffectiveProfile(legacy, snapshot, source.ProfileId);
     }
 
     internal static AgentProfile IntersectCoordinationPolicy(AgentProfile target, AgentProfile source)
@@ -406,20 +444,30 @@ public sealed partial class WorkerWorkflows
         return ConversationRolePolicy.IsMain(source.Submission) && !source.IsTerminal && !source.CancelRequested;
     }
 
-    internal AgentProfile NarrowOwnedExecutionPolicy(WorkflowSubmission submission, AgentProfile effective) =>
-        OwnedSourceBinding(submission) is { } grant
-            ? IntersectCoordinationPolicy(effective, CoordinationSourcePolicy(grant.SourceRunId)) : effective;
+    internal AgentProfile NarrowOwnedExecutionPolicy(WorkflowSubmission submission, AgentProfile effective,
+        bool forNewInstance = false)
+    {
+        var inherited = OwnedSourceBinding(submission) is { } grant
+            ? IntersectCoordinationPolicy(effective, CoordinationSourcePolicy(grant.SourceRunId, forNewInstance)) : effective;
+        // The original Main ceiling remains first. Only an exact new ParentHost target
+        // additionally inherits its suspended worker's saved/current ceiling.
+        return PluginFeatures.NarrowContinuationPolicy(submission, inherited, forNewInstance);
+    }
 
     internal ScopedPathAccessScope? NarrowOwnedPathScope(WorkflowSubmission submission,
         ScopedPathAccessScope? targetScope, AgentProfile target, bool fullAccess)
     {
-        if (OwnedSourceBinding(submission) is not { } grant) return targetScope;
-        var source = Store.Get(grant.SourceRunId).Submission;
-        var sourceScope = ConversationPathAuthority.Resolve(legacy, Store, source,
-            WorkerExecutionSnapshot.Read(source.SettingsSnapshot), fullAccess) ??
-            ConversationPathGrants.ProfileScope(CoordinationSourcePolicy(grant.SourceRunId));
-        return ConversationPathAuthority.Intersect(
-            targetScope ?? ConversationPathGrants.ProfileScope(target), sourceScope);
+        var narrowed = targetScope;
+        if (OwnedSourceBinding(submission) is { } grant)
+        {
+            var source = Store.Get(grant.SourceRunId).Submission;
+            var sourceScope = ConversationPathAuthority.Resolve(legacy, Store, source,
+                WorkerExecutionSnapshot.Read(source.SettingsSnapshot), fullAccess) ??
+                ConversationPathGrants.ProfileScope(CoordinationSourcePolicy(grant.SourceRunId));
+            narrowed = ConversationPathAuthority.Intersect(
+                targetScope ?? ConversationPathGrants.ProfileScope(target), sourceScope);
+        }
+        return PluginFeatures.NarrowContinuationPathScope(submission, narrowed, target, fullAccess);
     }
 
     internal async Task<WorkflowRun> SubmitServiceAsync(SubmitWorkflowRequest input, string serviceId,
@@ -443,9 +491,13 @@ public sealed partial class WorkerWorkflows
         EventActor? callerOverride, Func<AgentProfile, AgentProfile>? executionProfileTransform,
         CancellationToken cancellationToken, string? parentRunId = null, int? expectedHelperRevision = null,
         SourceBoundWorkflowBinding? sourceBound = null,
-        OwnerVerificationAdmission? ownerVerification = null)
+        OwnerVerificationAdmission? ownerVerification = null,
+        IInitialOperationAdmission? initialOperation = null)
     {
         input = FreezeInput(input); // Freeze metadata and JSON before asynchronous configuration discovery.
+        if (initialOperation is not null && (tools is null || parentRunId is not null || sourceBound is not null ||
+            ownerVerification is not null || input.UserText.Length != 0 || input.AcceptedContent.Count != 0))
+            throw new UnauthorizedAccessException("Initial operations require their private native owner or linked service admission.");
         if (ownerVerification is null && input.OwnerVerification is not null)
             throw new UnauthorizedAccessException("Owner verification requires the authenticated local owner pipe.");
         if (ownerVerification is not null)
@@ -482,6 +534,8 @@ public sealed partial class WorkerWorkflows
             return SubmitDataWorkflow(input, actor, idleAdmission);
         }
         input = PrepareConversationPreferenceInput(input, actor, callerOverride, parentRunId, out var propertiesRevision);
+        if (initialOperation is not null && Store.TryGet(input.RequestId) is not null)
+            throw new WorkflowConflictException("This operation identity already belongs to work; inspect the original intent index.");
         if (tools is null || Store.TryGet(input.RequestId) is not null)
             return SubmitCore(input, actor, null, null, null, callerOverride, parentRunId, idleAdmission,
                 propertiesRevision, preferencesPrepared: true, sourceBound: sourceBound);
@@ -508,7 +562,8 @@ public sealed partial class WorkerWorkflows
             var parent = Store.Get(selectedParent).Submission;
             var parentSnapshot = WorkerExecutionSnapshot.Read(parent.SettingsSnapshot);
             var parentEffective = NarrowOwnedExecutionPolicy(parent,
-                WorkerExecutionSnapshot.EffectiveProfile(legacy, parentSnapshot, parent.ProfileId));
+                WorkerExecutionSnapshot.NewInstanceProfile(legacy, parentSnapshot, parent.ProfileId),
+                forNewInstance: true);
             profile = CerebralJson.Read<AgentProfile>(CerebralJson.Element(profile));
             profile.AllowedTools = parentEffective.AllowedTools.Where(name =>
                 ChatToolPermissions.BaselineTool(profile, name)).Distinct(StringComparer.Ordinal).ToList();
@@ -546,6 +601,8 @@ public sealed partial class WorkerWorkflows
         var expectedProfile = JsonSerializer.Serialize(currentProfile, CerebralJson.Options);
         var expectedCompactionRequestId = input.DefinitionId == ConversationWorkflowModule.DefinitionId
             ? Store.GetPendingConversationCompaction(input.ConversationId)?.RequestId : null;
+        if (initialOperation is not null && expectedCompactionRequestId is not null)
+            throw new WorkflowConflictException("An explicit pending chat compaction must be resolved before a deterministic initial operation.");
         var authenticatedCaller = callerOverride ?? (actor is null
             ? new EventActor(EventActorKind.User, "owner") : new EventActor(EventActorKind.Agent, actor.Id));
         // Freeze the admitted chat policy before the Main model/action ceiling. Coordination
@@ -559,7 +616,7 @@ public sealed partial class WorkerWorkflows
             authenticatedCaller,
             resolvedProjectId, parentRunId, tools.FullAccessActive));
         var snapshot = await WorkerExecutionSnapshot.CaptureWithLocalGenerationAsync(legacy, profile, configuration, tools,
-            packages.Capture(input.DefinitionId), cancellationToken,
+            packages.Capture(input.DefinitionId, initialOperation?.AdditionalPackageContributions ?? []), cancellationToken,
             requireCompactor: expectedCompactionRequestId is not null || IdleCompactionPreference.EnabledFor(profile),
             projectId: resolvedProjectId,
             toolReceiptConsumer: WorkerToolContextProjectionAdmission.FreezeConsumer(definition.Descriptor),
@@ -577,7 +634,8 @@ public sealed partial class WorkerWorkflows
             SourceBoundBackground = sourceBound, ChatPermissions = chatPermissionBinding };
         selectedSnapshot = selectedSnapshot with
         {
-            PackageBindings = packages.Capture(input.DefinitionId, SelectedWorkflowToolOwners(selectedSnapshot))
+            PackageBindings = packages.Capture(input.DefinitionId, SelectedWorkflowToolOwners(selectedSnapshot)
+                .Concat(initialOperation?.AdditionalPackageContributions ?? []).Distinct(StringComparer.Ordinal).ToArray())
         };
         RequireLocalGenerationSnapshot(input.LocalGeneration, selectedSnapshot, definition.Descriptor);
         snapshot = WorkerExecutionSnapshot.Bounded(CaptureWorkflowPortableSettings(
@@ -596,8 +654,18 @@ public sealed partial class WorkerWorkflows
             snapshot = WorkerExecutionSnapshot.BindOwnerVerification(snapshot, ownerVerification);
         }
         cancellationToken.ThrowIfCancellationRequested();
+        if (initialOperation is not null)
+        {
+            var admissionCaller = callerOverride ?? (actor is null ? new EventActor(EventActorKind.User, "owner", "You")
+                : new EventActor(EventActorKind.Agent, actor.Id, actor.Name));
+            var candidate = BuildCapturedSubmission(input, snapshot, currentProfile, admissionCaller,
+                expectedCompactionRequestId, resolvedProjectId, parentRunId,
+                configuration.Get().MaxExecutableAttemptsPerAssignment);
+            initialOperation.Capture(BindDataWorkflowLimits(candidate));
+        }
         return SubmitCore(input, actor, snapshot, expectedProfile, expectedCompactionRequestId, callerOverride, parentRunId, idleAdmission,
-            propertiesRevision, preferencesPrepared: true, pathAdmission: pathAdmission, sourceBound: sourceBound);
+            propertiesRevision, preferencesPrepared: true, pathAdmission: pathAdmission, sourceBound: sourceBound,
+            initialOperation: initialOperation);
     }
 
     private static void ValidateCaller(SubmitWorkflowRequest input, AgentProfile? actor)
@@ -676,8 +744,12 @@ public sealed partial class WorkerWorkflows
     private WorkflowRun SubmitCore(SubmitWorkflowRequest input, AgentProfile? actor, JsonElement? captured,
         string? expectedProfile, string? expectedCompactionRequestId, EventActor? callerOverride, string? parentRunId = null,
         IdleAdmission? idleAdmission = null, long? expectedPropertiesRevision = null, bool preferencesPrepared = false,
-        ConversationPathAuthority.Admission? pathAdmission = null, SourceBoundWorkflowBinding? sourceBound = null)
+        ConversationPathAuthority.Admission? pathAdmission = null, SourceBoundWorkflowBinding? sourceBound = null,
+        IInitialOperationAdmission? initialOperation = null)
     {
+        using var initialFeatureCommit = initialOperation is null ? null :
+            PluginFeatures.EnterInitialFeatureCommitScope(initialOperation.Request ??
+                throw new InvalidOperationException("The exact initial candidate was not captured before commit."));
         var committedInputDelivery = Volatile.Read(ref committedRootUserInputDelivery);
         CommittedRootUserInputReceipt? committedInputReceipt = null;
         if (!preferencesPrepared)
@@ -690,6 +762,9 @@ public sealed partial class WorkerWorkflows
             // A lost response must remain retrievable even after settings, module availability or capacity change.
             if (Store.TryGet(input.RequestId) is { } prior)
             {
+                if (initialOperation is not null)
+                    return Publish(initialOperation.Submit(initialOperation.Request?.Submission ??
+                        throw new InvalidOperationException("The original initial candidate is missing.")));
                 if (sourceBound is not null) RequireEquivalentSourceBoundRetained(prior, sourceBound);
                 RequireEquivalentOwnerVerificationRetained(input.OwnerVerification,
                     prior.Submission.SettingsSnapshot);
@@ -704,8 +779,23 @@ public sealed partial class WorkerWorkflows
                 return Store.Submit(RetainedSubmission(input, prior, parentRunId));
             }
 
-            var (resolvedProjectId, _) = ResolveChatPermissionProject(input, actor,
+            var (resolvedProjectId, firstOwner) = ResolveChatPermissionProject(input, actor,
                 callerOverride, parentRunId, sourceBound);
+            if (ConversationRolePolicy.IsMain(input.DefinitionId, caller, parentRunId))
+                NativeConversationEditionPolicy.RequireCompatibleOwnerTurn(input, firstOwner,
+                    Store.GetConversation(input.DefinitionId, input.ConversationId));
+            if (OwnedContexts.Owner(input.ConversationId) is { } owned)
+            {
+                var main = Store.GetConversation(ConversationWorkflowModule.DefinitionId, owned.MainConversationId) ??
+                    throw new UnauthorizedAccessException("The owning Main is unavailable at native admission.");
+                var currentOwned = OwnedContexts.Require(main.Id, main.ProfileId, main.ProjectId, owned.ContextId);
+                if (currentOwned.Retired || currentOwned.ProfileId != input.ProfileId ||
+                    currentOwned.ProjectId != resolvedProjectId || currentOwned.DefinitionId != input.DefinitionId ||
+                    currentOwned.DefinitionVersion != input.DefinitionVersion)
+                    throw new UnauthorizedAccessException("The actual owned instance retired or changed during admission.");
+                if (currentOwned.PendingAdmissionRunId != input.RequestId)
+                    TaskWorkflow?.RequireReusableInstance(currentOwned);
+            }
             if (tools is not null && captured is null) throw new InvalidOperationException("Use asynchronous admission to capture the execution configuration.");
 
             var profile = legacy.Get<AgentProfile>("agent", input.ProfileId)
@@ -769,21 +859,13 @@ public sealed partial class WorkerWorkflows
                 profile.ModelId, profile.WorkerId, profile.ModelWorkerId, profile.ContextTokens, profile.ResponseTokens,
                 profile.ReasoningMode, profile.ReasoningTokens, profile.Temperature, profile.MaxSteps, profile.MaxSeconds,
                 profile.AllowedRoots, profile.AllowedTools, profile.Capabilities,
-                packageBindings = packages.Capture(input.DefinitionId)
+                packageBindings = packages.Capture(input.DefinitionId, initialOperation?.AdditionalPackageContributions ?? [])
             });
             // A data run already carries its exact source snapshot. Never recapture owner grants
             // into that inherited edition, or alter an existing RID's accepted settings above.
             snapshot = WorkerExecutionSnapshot.Bounded(ConversationPathAuthority.Bind(snapshot, pathAdmission.Binding));
-            var submission = new WorkflowSubmission(input.RequestId, input.ConversationId, input.ProfileId,
-                input.DefinitionId, input.DefinitionVersion, input.UserText, input.AssignmentText,
-                input.Input, snapshot, input.StepLimit, caller)
-                { AcceptedContent = input.AcceptedContent, ActiveTimeLimitSeconds = profile.MaxSeconds,
-                    PolicyStepLimit = PolicyStepLimitFor(input.DefinitionId, profile.MaxSteps),
-                    FailureLimits = new Dictionary<string, int>(StringComparer.Ordinal)
-                    { ["cerebral.host:launch"] = configuration.Get().MaxExecutableAttemptsPerAssignment },
-                    ConversationCompactionRequestId = pendingCompaction?.RequestId,
-                     ProjectId = resolvedProjectId, ParentRunId = parentRunId, AuditPolicy = ConfiguredAuditPolicy(profile),
-                     LocalGeneration = input.LocalGeneration };
+            var submission = BuildCapturedSubmission(input, snapshot, profile, caller, pendingCompaction?.RequestId,
+                resolvedProjectId, parentRunId, configuration.Get().MaxExecutableAttemptsPerAssignment);
             submission = BindDataWorkflowLimits(submission);
             if (sourceBound is not null) RequireSourceBoundPublicProjection(submission, sourceBound);
             if (snapshot.TryGetProperty("resolvedSettingsVersion", out _)) contextContributions.RecheckBeforeAccept(submission);
@@ -798,15 +880,23 @@ public sealed partial class WorkerWorkflows
                 // authority to read bytes. The byte resolver must enforce this scope again at execution.
                 acceptedContentAdmission(submission);
             }
+            // The same capture/current-policy gates apply, but this private entry creates an
+            // actual first host effect and typed activity, never a fabricated first user turn.
+            if (initialOperation is not null)
+            {
+                PluginFeatures.RecheckSavedFeatureEntry();
+                return Publish(initialOperation.Submit(submission));
+            }
             if (committedInputDelivery is null) return Publish(SubmitWithIdle(submission, idleAdmission));
             var committed = SubmitWithIdleAndCommittedRootUserInput(submission, idleAdmission);
             committedInputReceipt = committed.FirstRootUserInput;
             return Publish(committed.Run);
         });
         WorkflowRun Create() => AdmitWithIdle(DurableCreate, idleAdmission);
-        IReadOnlyList<string> additional = captured is { } capturedSnapshot &&
+        IReadOnlyList<string> additional = (captured is { } capturedSnapshot &&
             capturedSnapshot.TryGetProperty("resolvedSettingsVersion", out _)
-                ? WorkflowPortablePackageRoots(WorkerExecutionSnapshot.Read(capturedSnapshot)) : [];
+                ? WorkflowPortablePackageRoots(WorkerExecutionSnapshot.Read(capturedSnapshot)) : [])
+            .Concat(initialOperation?.AdditionalPackageContributions ?? []).Distinct(StringComparer.Ordinal).ToArray();
         // Include optional roots in the same lifecycle critical section as the durable winning commit.
         var accepted = packageAdmissionWithContributions is not null
             ? packageAdmissionWithContributions(input.DefinitionId, input.RequestId, additional, Create)
@@ -843,6 +933,42 @@ public sealed partial class WorkerWorkflows
     internal CoordinationWorkflowBinding ResolveHelperWorkflow(AgentProfile profile, string? parentProjectId)
     {
         var binding = CoordinationWorkflowBinding.Read(profile, parentProjectId);
+        return RequireHelperWorkflow(profile, binding);
+    }
+
+    internal CoordinationWorkflowBinding ResolveHelperWorkflow(AgentProfile profile, string? parentProjectId,
+        WorkflowSubmission parent)
+    {
+        var saved = Store.Get(parent.RequestId).Submission;
+        if (saved.ConversationId != parent.ConversationId || saved.ProfileId != parent.ProfileId ||
+            saved.ProjectId != parentProjectId || saved.DefinitionId != parent.DefinitionId ||
+            saved.DefinitionVersion != parent.DefinitionVersion)
+            throw new UnauthorizedAccessException("The accepted helper parent changed.");
+        var binding = CoordinationWorkflowBinding.Read(profile, parentProjectId);
+        if (NativeConversationEditionPolicy.IsNewEdition(saved.DefinitionId, saved.DefinitionVersion) &&
+            ConversationRolePolicy.IsCoordinator(saved))
+        {
+            var member = OwnedContexts.Owner(saved.ConversationId) ??
+                throw new UnauthorizedAccessException("A new default requires the actual owned Coordinator.");
+            var source = OwnedSourceBinding(saved) ??
+                throw new UnauthorizedAccessException("The owned Coordinator source is missing.");
+            var main = Store.Get(source.SourceRunId).Submission;
+            if (member.Role != "coordinator" || member.DefinitionId != saved.DefinitionId ||
+                member.DefinitionVersion != saved.DefinitionVersion || member.ProfileId != saved.ProfileId ||
+                member.ProjectId != saved.ProjectId || member.MainConversationId != main.ConversationId ||
+                !NativeConversationEditionPolicy.IsSupportedSavedMain(main) ||
+                !NativeConversationEditionPolicy.IsNewEdition(main.DefinitionId, main.DefinitionVersion))
+                throw new UnauthorizedAccessException("The new Coordinator does not match its saved Main ownership.");
+            var root = Store.GetConversation(main.DefinitionId, main.ConversationId) ??
+                throw new UnauthorizedAccessException("The owning Main is unavailable.");
+            _ = OwnedContexts.Require(root.Id, root.ProfileId, root.ProjectId, member.ContextId);
+            binding = CoordinationWorkflowBinding.Read(profile, parentProjectId, saved);
+        }
+        return RequireHelperWorkflow(profile, binding);
+    }
+
+    private CoordinationWorkflowBinding RequireHelperWorkflow(AgentProfile profile, CoordinationWorkflowBinding binding)
+    {
         var definition = Registry.GetDefinition(binding.DefinitionId, binding.DefinitionVersion);
         WorkflowSchema.Validate(binding.Input, definition.Descriptor.InputSchema);
         if (!definition.Descriptor.RequiredCapabilities.All(capability =>
@@ -906,6 +1032,20 @@ public sealed partial class WorkerWorkflows
         return (current?.ProjectId ?? selected, original);
     }
 
+    internal void RequirePreparedFeatureCommandSource(WorkflowSubmission submission, string definitionId,
+        string commandId, IReadOnlyList<string> required)
+    {
+        if (submission.DefinitionId != definitionId ||
+            packages.Check(submission, definitionId) is not null || packages.Check(submission, commandId) is not null)
+            throw new UnauthorizedAccessException("The original definition or target is outside the accepted package graph.");
+        if (!HasCapabilities(submission, required))
+            throw new UnauthorizedAccessException("Saved and current capability grants do not admit this registered command.");
+        var snapshot = WorkerExecutionSnapshot.Read(submission.SettingsSnapshot);
+        _ = NarrowOwnedExecutionPolicy(submission,
+            WorkerExecutionSnapshot.EffectiveProfile(legacy, snapshot, submission.ProfileId));
+        _ = ConversationPathAuthority.Resolve(legacy, Store, submission, snapshot, tools?.FullAccessActive == true);
+    }
+
     public bool HasCapabilities(WorkflowSubmission submission, IReadOnlyList<string> required)
     {
         var current = legacy.Get<AgentProfile>("agent", submission.ProfileId);
@@ -947,9 +1087,64 @@ public sealed partial class WorkerWorkflows
         var run = Store.Get(input.RunId);
         // Receipt retries remain available after completion or package removal.
         if (!run.Steering.Any(entry => entry.RequestId == input.RequestId) &&
+            run.Submission.InitialHostOperation is not null &&
+            run.Submission.DefinitionId == ConversationWorkflowModule.DefinitionId &&
+            run.Submission.DefinitionVersion == ConversationWorkflowModule.DefinitionVersion)
+        {
+            _ = InitialOperationPresentationIdentity(run.Submission);
+            throw new InvalidOperationException("This committed task operation cannot be steered. Use an owner message while Main is waiting, or start a new action after it settles.");
+        }
+        if (!run.Steering.Any(entry => entry.RequestId == input.RequestId) &&
             !Registry.GetDefinition(run.Submission.DefinitionId, run.Submission.DefinitionVersion).Descriptor.SupportsSteering)
             throw new InvalidOperationException("This workflow does not accept steering.");
         var receipt = Store.Steer(input);
+        Publish(Store.Get(input.RunId));
+        return receipt;
+    }
+
+    public WorkflowOwnerMessageReceipt OwnerMessage(WorkflowOwnerMessageRequest input, AgentProfile? actor)
+    {
+        if (actor is not null) throw new UnauthorizedAccessException("A Main owner message requires the human owner interface.");
+        ArgumentNullException.ThrowIfNull(input);
+        var main = Store.Get(input.RunId);
+        if (!NativeConversationEditionPolicy.IsSupportedSavedMain(main.Submission) ||
+            OwnedContexts.Owner(main.Submission.ConversationId) is not null)
+            throw new UnauthorizedAccessException("Only the current Main owner can send this message.");
+        // A lost acknowledgement must observe its original event even after the child or Main advances.
+        if (main.OwnerMessages.Any(entry => entry.RequestId == input.RequestId))
+            return Store.SubmitOwnerMessage(input);
+        NativeConversationEditionPolicy.RequireOwnerReplyPolicy(main);
+        if (main.State.ValueKind != JsonValueKind.Object ||
+            !main.State.TryGetProperty("pendingCollaboration", out var pendingValue) ||
+            pendingValue.ValueKind != JsonValueKind.Object)
+            throw new UnauthorizedAccessException("Only the current Main coordinator wait accepts an owner message.");
+        var pending = pendingValue.Deserialize<CollaborationQuestionBinding>(InputJson) ??
+            throw new InvalidDataException("The saved Main coordinator binding is missing.");
+        if (pending.AttemptId != pending.TargetRunId ||
+            main.WaitingForRunIds.Count != 1 || main.WaitingForRunIds[0] != pending.TargetRunId)
+            throw new UnauthorizedAccessException("The Main wait no longer names its saved coordinator attempt.");
+        var task = new CollaborationStore(Journal).Get(pending.TaskId);
+        var target = Store.Get(pending.TargetRunId);
+        var member = OwnedContexts.Owner(target.Submission.ConversationId);
+        if (task.IsTerminal || task.CancelRequested || task.Revision < pending.TaskRevision ||
+            task.SourceRunId != main.Id || task.AttemptId != pending.AttemptId ||
+            task.TargetRunId != target.Id || task.Request.SourceConversationId != main.Submission.ConversationId ||
+            task.Request.TargetConversationId != target.Submission.ConversationId ||
+            task.SourceProfileId != main.Submission.ProfileId ||
+            task.TargetProfileId != target.Submission.ProfileId ||
+            task.SourceProjectId != main.Submission.ProjectId ||
+            task.TargetProjectId != target.Submission.ProjectId ||
+            !ConversationRolePolicy.IsCoordinator(target.Submission) ||
+            target.Submission.RequestId != pending.AttemptId ||
+            member is not { Role: "coordinator" } ||
+            member.MainConversationId != main.Submission.ConversationId ||
+            member.ProfileId != target.Submission.ProfileId || member.ProjectId != target.Submission.ProjectId ||
+            OwnedSourceBinding(target.Submission) is not { } grant || grant.SourceRunId != main.Id)
+            throw new UnauthorizedAccessException("The exact owned Coordinator task or attempt changed.");
+        if (NativeConversationEditionPolicy.IsNewEdition(main.Submission.DefinitionId, main.Submission.DefinitionVersion))
+            NativeConversationEditionPolicy.RequireMarkerIfPresent(target);
+        RequireInitialOwnerReplyHeadroom(main);
+        var receipt = Store.SubmitOwnerMessage(input);
         Publish(Store.Get(input.RunId));
         return receipt;
     }
@@ -978,6 +1173,12 @@ public sealed partial class WorkerWorkflows
         return result;
     }
 
+    internal void ReportContinuationDiagnostic(string runId, string code)
+    {
+        try { events.Publish("workflow.continuation", runId, new { code }); }
+        catch (Exception error) when (error is not (OutOfMemoryException or StackOverflowException or AccessViolationException)) { }
+    }
+
     // Progress streams are wake-ups. Full durable data is read through bounded command pages.
     internal void NotifyWorkflowUpdated(WorkflowRun run) =>
         events.Publish("workflow.updated", run.Id, new { run.Id, run.Revision, run.Status, run.WaitingReason,
@@ -985,6 +1186,7 @@ public sealed partial class WorkerWorkflows
 
     public WorkflowRun Publish(WorkflowRun run)
     {
+        PluginFeatures.ObserveSettlement(run);
         NotifyWorkflowUpdated(run);
         // Isolated advisory work has no continuity consent, conversation context or compactor.
         if (run.Submission.IsolatedText is not null) return run;
@@ -1124,6 +1326,10 @@ public sealed partial class WorkerWorkflows
                 "requestId":{"type":"string","maxLength":128},"runId":{"type":"string","maxLength":128},
                 "text":{"type":"string","minLength":1,"maxLength":8192},"assignmentText":{"type":["string","null"],"maxLength":8192}
                 """, "\"requestId\",\"runId\",\"text\""), true),
+            new OperationDescriptor("jobs.workflow.owner-message", 1, "Accept one human message for a reply on this exact waiting Main while its owned Coordinator continues. Acceptance is not a reply receipt; retry only with the same request ID and text.", Schema("""
+                "requestId":{"type":"string","maxLength":128},"runId":{"type":"string","maxLength":128},
+                "expectedRunRevision":{"type":"integer","minimum":1},"text":{"type":"string","minLength":1,"maxLength":8192}
+                """, "\"requestId\",\"runId\",\"expectedRunRevision\",\"text\""), true),
             new OperationDescriptor("conversations.rename", 1, "Rename a conversation without changing agent context. Compare expectedTitleRevision and reuse requestId only for an identical retry. Titles allow 160 Unicode scalars and 640 UTF-8 bytes.", Schema("""
                 "requestId":{"type":"string","maxLength":128},"definitionId":{"type":"string","maxLength":128},
                 "conversationId":{"type":"string","maxLength":128},"expectedTitleRevision":{"type":"integer","minimum":0},

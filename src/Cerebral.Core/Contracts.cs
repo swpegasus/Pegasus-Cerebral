@@ -127,6 +127,8 @@ public sealed class HostSettings
     public bool ExternalCommandsEnabled { get; set; }
     public int MaxConcurrentJobs { get; set; } = 2;
     public int QueueCapacity { get; set; } = 32;
+    /// <summary>Optional limit for admitting new retained Coordinator/worker identities in one Main. Null uses 64.</summary>
+    public int? OwnedContextAdmissionLimit { get; set; }
     /// <summary>Maximum queued or active assignments admitted from all paired installations.</summary>
     public int PeerQueueCapacity { get; set; } = 32;
     /// <summary>Execution slots held for owner work while owner work is waiting. Peers may borrow them while the owner is idle.</summary>
@@ -526,6 +528,11 @@ public sealed class SubmitJobRequest
 }
 public sealed record ToolDescriptor(string Name, string Description, JsonElement InputSchema, string Capability)
 {
+    /// <summary>Optional versioned feature declaration, never a grant or dispatch path.
+    /// Null remains absent to preserve legacy descriptor bytes and source fingerprints.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PluginFeatureToolMetadataV1? Feature { get; init; }
+
     /// <summary>
     /// Whether this tool may be projected into a model action schema. Service-owned sinks remain callable by
     /// validated workflows and structured clients while staying unavailable for direct model invocation.
@@ -683,6 +690,8 @@ public sealed record ToolExecutionContext(AgentProfile Profile, string SessionId
     public ScopedPathAccessScope? PathAccess { get; init; }
     /// <summary>Host-owned live Internet scope. Full Access cannot bypass it; model arguments cannot select its owning Main.</summary>
     [JsonIgnore] public IManagedInternetSession? Internet { get; init; }
+    /// <summary>Host-only admission for one exact project task request. Never restored from tool/model JSON.</summary>
+    [JsonIgnore] public CortexTaskWorkflowAuthority? TaskWorkflowAuthority { get; init; }
     // Keep the original compiled constructor available to existing extensions. EffectId belongs to
     // the host's durable workflow, never to a model-authored tool argument or an authorization grant.
     public ToolExecutionContext(AgentProfile Profile, string SessionId, string JobId, string? WorkingDirectory,

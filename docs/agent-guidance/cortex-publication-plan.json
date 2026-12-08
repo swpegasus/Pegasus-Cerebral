@@ -1,0 +1,283 @@
+{
+  "schema": "pegasus.agent-guidance.publication-plan/1",
+  "status": "BLOCKED-PUBLICATION(host-tool-unavailable)",
+  "scope": "Five generalized source-document drafts integrated by Root, with a shared index generated only after committed coordinates are known. Root owns deduplication and all publication. This local manifest is not Cortex tool arguments.",
+  "targetNamespace": "knowledge.shared",
+  "route": {
+    "installedSemanticToolExposure": "No Cortex semantic tools exposed in this contributor's current inventory.",
+    "installedKnowledgeWriteVerified": false,
+    "retainedSearchExecuted": false,
+    "exactRetainedReadsExecuted": false,
+    "matchingRecords": "Unknown; no claim that existing entries are absent.",
+    "pao": "Previously observed user_host_unavailable; unchanged failure not retried for this contribution.",
+    "cli": "Source exposes no general semantic search/exact-read/revise command. import-behavior-pack resolves/creates the current store and opens SQLite, so it is not an admitted replacement for the unavailable semantic route. No installed executable invoked.",
+    "prohibitedWorkarounds": [
+      "Direct database access or import to bypass the semantic host",
+      "Offline initialization retry while admission is unchanged",
+      "Host repair/restart, registration, credential, profile, trust or security changes"
+    ]
+  },
+  "sourceContract": {
+    "evidenceLevel": "Source-inspected and independently reviewed; NOT installed-schema/runtime verification.",
+    "tool": "cortex_knowledge",
+    "create": {
+      "action": "create",
+      "required": [
+        "namespace",
+        "recordId",
+        "idempotencyKey",
+        "kind",
+        "tier",
+        "title",
+        "content",
+        "provenance"
+      ],
+      "absentRecordPrecondition": "Implicit; do not send expectedRevision:0."
+    },
+    "revise": {
+      "action": "revise",
+      "required": [
+        "namespace",
+        "recordId",
+        "expectedRevision",
+        "idempotencyKey",
+        "provenance"
+      ],
+      "changedFields": "At least one of kind/tier/title/content/tags; use the observed existing recordId and revision."
+    },
+    "allowedFields": [
+      "namespace",
+      "action",
+      "recordId",
+      "expectedRevision",
+      "idempotencyKey",
+      "kind",
+      "tier",
+      "title",
+      "content",
+      "tags",
+      "provenance",
+      "replacementRecordId",
+      "afterRecordId",
+      "limit",
+      "maxUtf8Bytes"
+    ],
+    "provenanceFields": [
+      "source",
+      "sourceId",
+      "evidence"
+    ],
+    "forbiddenInventedFields": [
+      "links",
+      "index",
+      "summary",
+      "actor",
+      "capturedAtUtc",
+      "format"
+    ],
+    "exactContentRead": {
+      "tool": "cortex_read",
+      "coordinateFields": [
+        "namespace",
+        "recordType",
+        "recordId",
+        "revision"
+      ],
+      "recordType": "knowledge",
+      "maximumBatch": 8,
+      "note": "cortex_knowledge action:read is a compact receipt in the inspected SQLite adapter, not full content."
+    },
+    "bounds": {
+      "identifierCharacters": 128,
+      "titleCharacters": 512,
+      "contentCharacters": 24576,
+      "maximumTags": 32,
+      "provenanceEvidenceCharacters": 4096,
+      "compactResponseUtf8Bytes": [
+        512,
+        65536
+      ]
+    },
+    "writeConfirmation": "Check namespace/record/revision echo and appended/idempotent disposition, then exact-read the committed revision. conflict/stale-revision are not writes.",
+    "idempotency": "Scoped by namespace + actual actor + key. Retry only the identical request through the same verified caller/key. Changed payload or expected revision requires a distinct key; a normal envelope/exit is not write proof.",
+    "evidence": [
+      {
+        "repository": "Pegasus Cortex",
+        "path": "src/PegasusCortex.Mcp/V2/CortexV2McpContract.cs",
+        "sha256": "22f203eca0a069f88846b294fbbaac0b28611594844c1595497a4b82530f97b3"
+      },
+      {
+        "repository": "Pegasus Cortex",
+        "path": "src/PegasusCortex.Core/V2/CortexV2Application.cs",
+        "sha256": "32c18033371b1dbe4f42bbe0d527312146ba05e3b6d56d8570fb81916a852230"
+      },
+      {
+        "repository": "Pegasus Cortex",
+        "path": "src/PegasusCortex.Persistence.Sqlite/V2/SqliteCortexV2OperationalStore.cs",
+        "sha256": "f84aafb63f9045bd8cd974004aa202c6c596a67101a8899e2b5ba871653ff7f1"
+      },
+      {
+        "repository": "Pegasus Cortex",
+        "path": "src/PegasusCortex.Persistence.Sqlite/V2/SqliteCortexV2Store.cs",
+        "sha256": "8aa13a2a8b08d4c0be78d0e16e06d82e89eb1491c8f1bb5078ebfd81268c832e"
+      }
+    ]
+  },
+  "entries": [
+    {
+      "topic": "modular-projects",
+      "proposedRecordId": "guide.modular-projects",
+      "title": "Break a project into modules",
+      "bodyFile": "modular-projects.md",
+      "bodySha256": "4cd5c7fa9ae07fdfbc97ba0805f8250f9b370d12e204d5bd4678c9faaf3a45c0",
+      "bodyUtf8Bytes": 4867,
+      "search": {
+        "tool": "cortex_search",
+        "arguments": { "namespaces": ["knowledge.shared"], "text": "modular project decomposition contracts delegation", "limit": 4, "maxUtf8Bytes": 2048, "format": "compact" }
+      },
+      "metadata": {
+        "kind": "tenet",
+        "tier": "inferred",
+        "tags": ["agent-guidance", "architecture", "modularity", "delegation", "verification"],
+        "provenance": { "source": "agent", "sourceId": "shared-guidance-modular-projects", "evidence": "Reusable engineering playbook reviewed for bounded responsibility, contracts, proportional checks, integration and truthful evidence tiers. No live product acceptance or new action authority." }
+      },
+      "relatedTopics": ["pipes-mcp", "cortex-continuity", "forward-updates-and-receipts"]
+    },
+    {
+      "topic": "windows-files-and-elevation",
+      "proposedRecordId": "guide.windows-files-and-elevation",
+      "title": "Windows filesystem and elevation boundaries",
+      "bodyFile": "windows-files-and-elevation.md",
+      "bodySha256": "94d77ca9e9d7bad36825b9cff76ddfbe01edab2bcaab1ac23e7a446f41a4480b",
+      "bodyUtf8Bytes": 4322,
+      "search": {
+        "tool": "cortex_search",
+        "arguments": { "namespaces": ["knowledge.shared"], "text": "Windows filesystem paths token elevation permissions", "limit": 4, "maxUtf8Bytes": 2048, "format": "compact" }
+      },
+      "metadata": {
+        "kind": "tenet",
+        "tier": "inferred",
+        "tags": ["agent-guidance", "windows", "filesystem", "permissions", "elevation"],
+        "provenance": { "source": "agent", "sourceId": "shared-guidance-windows-files-elevation", "evidence": "General source-reviewed guidance distinguishes task authorization, ordinary access, actual token elevation, resident execution context and qualified handle-sharing guarantees. Synthetic examples only." }
+      },
+      "relatedTopics": ["pipes-mcp", "forward-updates-and-receipts"]
+    },
+    {
+      "topic": "forward-updates-and-receipts",
+      "proposedRecordId": "guide.forward-updates-and-receipts",
+      "title": "Safe forward updates and receipts",
+      "bodyFile": "forward-updates-and-receipts.md",
+      "bodySha256": "f527f7ab09afa2f0a77dafd2d5b0157f62ff2cb4db4fd427e121fb454fc2415e",
+      "bodyUtf8Bytes": 4559,
+      "search": {
+        "tool": "cortex_search",
+        "arguments": { "namespaces": ["knowledge.shared"], "text": "forward update receipts uncertain outcomes idempotency", "limit": 4, "maxUtf8Bytes": 2048, "format": "compact" }
+      },
+      "metadata": {
+        "kind": "tenet",
+        "tier": "inferred",
+        "tags": ["agent-guidance", "updates", "receipts", "idempotency", "verification"],
+        "provenance": { "source": "agent", "sourceId": "shared-guidance-forward-updates-receipts", "evidence": "General source-reviewed protected and uncertain-effect workflow; ordinary reversible edits remain lightweight. Separates acceptance, execution, partial failure, terminal receipt and current postcondition. No deployment authorization." }
+      },
+      "relatedTopics": ["modular-projects", "windows-files-and-elevation", "cortex-continuity"]
+    },
+    {
+      "topic": "pipes-mcp",
+      "proposedRecordId": "guide.pipes-mcp",
+      "title": "Pipes, MCP and tool discovery",
+      "bodyFile": "pipes-mcp.md",
+      "bodySha256": "e92d91240196f18ab2fe2fff960ed0de696fd3c2a79ea7a9770503a76fe32906",
+      "bodyUtf8Bytes": 3480,
+      "search": {
+        "tool": "cortex_search",
+        "arguments": {
+          "namespaces": [
+            "knowledge.shared"
+          ],
+          "text": "pipes MCP tool discovery",
+          "limit": 4,
+          "maxUtf8Bytes": 2048,
+          "format": "compact"
+        }
+      },
+      "metadata": {
+        "kind": "tenet",
+        "tier": "inferred",
+        "tags": [
+          "agent-guidance",
+          "pipes",
+          "mcp",
+          "tool-discovery",
+          "verification"
+        ],
+        "provenance": {
+          "source": "agent",
+          "sourceId": "shared-guidance-pipes-mcp",
+          "evidence": "General procedure reviewed against current project guidance, Cortex source contracts and the official MCP revision notes. No installed-provider or retained-record verification."
+        }
+      },
+      "relatedTopics": [
+        "cortex-continuity",
+        "windows-files-and-elevation",
+        "forward-updates-and-receipts"
+      ]
+    },
+    {
+      "topic": "cortex-continuity",
+      "proposedRecordId": "guide.cortex-continuity",
+      "title": "Cortex continuity with bounded context",
+      "bodyFile": "cortex-continuity.md",
+      "bodySha256": "d8a1c22bbc39277ee7154359e9a04df1333528d9745147d320d4313ff28a4e02",
+      "bodyUtf8Bytes": 3647,
+      "search": {
+        "tool": "cortex_search",
+        "arguments": {
+          "namespaces": [
+            "knowledge.shared"
+          ],
+          "text": "Cortex continuity bounded context",
+          "limit": 4,
+          "maxUtf8Bytes": 2048,
+          "format": "compact"
+        }
+      },
+      "metadata": {
+        "kind": "tenet",
+        "tier": "inferred",
+        "tags": [
+          "agent-guidance",
+          "cortex",
+          "continuity",
+          "retrieval",
+          "context-efficiency"
+        ],
+        "provenance": {
+          "source": "agent",
+          "sourceId": "shared-guidance-continuity",
+          "evidence": "General procedure reviewed against the project operations guide, current V2 semantic schema, exact-read adapter and revision/idempotency implementation. No installed semantic calls or publication."
+        }
+      },
+      "relatedTopics": [
+        "pipes-mcp",
+        "modular-projects",
+        "forward-updates-and-receipts"
+      ]
+    }
+  ],
+  "publicationPlan": [
+    "Keep these local bodies discoverable while publication is blocked. They are not published Cortex records or starter data.",
+    "When a separately authorized native semantic route is available, Root discovers its actual installed schema and uses the verified caller and explicit knowledge.shared namespace.",
+    "Run bounded subject searches, refine or page where relevant, then cortex_read selected observed knowledge coordinates. Search previews or one empty page do not establish exhaustive absence.",
+    "Reuse the matching existing record and its observed expectedRevision; skip identical content. Create a proposed ID only after resolving matching entries and absence. Proposed IDs are not claimed published coordinates.",
+    "Read the chosen bodyFile and verify bodySha256. Construct final arguments with content as the full string plus reviewed metadata; manifest-only fields are never sent to the tool.",
+    "Derive a stable identifier-length idempotency key from the complete final action/payload including expectedRevision. Preserve that exact request and verified caller for an uncertain retry.",
+    "Check typed disposition and namespace/record/revision echoes; exact-read the committed revision. Report conflicts or uncertainty rather than creating a duplicate.",
+    "Publish or revise Root's shared index after actual coordinates are known. Put typed links in index content; the tool schema has no links/index field. Resolve related topic titles through that index.",
+    "Report only actual publication status and useful coordinates. Do not include private reasoning, transcripts, secrets, personal bodies or source dumps."
+  ],
+  "review": "Both guide bodies independently source-reviewed with no material corrections. No tests/builds/SDK or product state changes.",
+  "primaryReference": {
+    "url": "https://blog.modelcontextprotocol.io/posts/2026-07-28/",
+    "use": "Protocol lifecycle varies by revision; does not establish Cortex's installed protocol revision."
+  }
+}

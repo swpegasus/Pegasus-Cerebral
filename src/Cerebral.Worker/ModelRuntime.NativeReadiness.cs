@@ -9,6 +9,7 @@ public sealed partial class ModelRuntime
     internal async Task<RegisteredNativeReadinessLease> AcquireReadyRegisteredNativeTextAsync(
         RemotePreparedModelBinding accepted, CancellationToken token)
     {
+        using var resourceTurn = await EnterNativeResourceTurnAsync(token).ConfigureAwait(false);
         var modelId = accepted?.Id is { Length: > 0 and <= 128 } id && !id.Contains('\0') ? id : "unavailable";
         using var owned = new NativeReadinessOwnershipScope(Accounting, modelId);
         var gateHeld = false;

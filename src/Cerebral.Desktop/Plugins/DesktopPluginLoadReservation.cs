@@ -13,12 +13,21 @@ public sealed class DesktopPluginLoadReservation : IDisposable
     internal readonly string Root;
     internal readonly Dictionary<string, DesktopPluginLoadPlan> Pending;
     internal bool Closed;
+    private IReadOnlyDictionary<string, DesktopPluginPreparedFeature>? preparedFeatures;
+    internal IReadOnlyDictionary<string, DesktopPluginPreparedFeature>? PreparedFeatures => preparedFeatures;
+    internal int ConvertedCredits;
 
     internal DesktopPluginLoadReservation(DesktopPluginLoadLedger ledger, string root, IEnumerable<DesktopPluginLoadPlan> plans)
     { Ledger = ledger; Root = root; Pending = plans.ToDictionary(plan => plan.Id, StringComparer.Ordinal); }
 
     internal void Bind(string root, IReadOnlyList<DesktopPluginLoadPlan> plans) => Ledger.Bind(this, root, plans);
     internal void Track(string id, AssemblyLoadContext context) => Ledger.Track(this, id, context);
+    internal void AttachPreparation(IReadOnlyDictionary<string, DesktopPluginPreparedFeature> preparation) => Ledger.AttachPreparation(this, preparation);
+    internal void SetPreparationOnce(IReadOnlyDictionary<string, DesktopPluginPreparedFeature> preparation)
+    {
+        if (preparedFeatures is not null) throw new InvalidOperationException("Native preparation is already attached.");
+        preparedFeatures = preparation;
+    }
     /// <summary>Exact admitted candidate bytes for publication's copy-time verification.</summary>
     public string CandidateFingerprint(string pluginId) => Ledger.Fingerprint(this, pluginId);
     public void Dispose() => Ledger.Release(this);
@@ -26,6 +35,8 @@ public sealed class DesktopPluginLoadReservation : IDisposable
 
 internal sealed record DesktopPluginLoadPlan(string Id, string Directory, string Version, string Fingerprint,
     bool PublishedDirectoryPending = false);
+internal sealed record DesktopPluginPreparedFeature(string Fingerprint, string Declaration,
+    IReadOnlyList<LocalWorkerFeatureRequirementStatus> Requirements);
 
 /// <summary>
 /// Counts reservations plus native generations until both their context and assemblies are observed dead.
@@ -87,6 +98,8 @@ internal sealed class DesktopPluginLoadLedger
             RequireOpen(reservation);
             if (Normalize(root) != reservation.Root)
                 throw new InvalidOperationException("The native admission reservation belongs to a different catalog root.");
+            if (reservation.PreparedFeatures is not null && plans.Count != reservation.Pending.Count)
+                throw new InvalidOperationException("The prepared native closure changed before admission.");
             // Validate the whole plan before changing any credit. A publication ticket may bind
             // once to the resulting immutable directory only if the copied file-set fingerprint agrees.
             foreach (var plan in plans)
@@ -97,6 +110,25 @@ internal sealed class DesktopPluginLoadLedger
                     throw new InvalidOperationException("The exact native load plan changed before admission; no active instance was replaced.");
             }
             foreach (var plan in plans) reservation.Pending[plan.Id] = plan with { PublishedDirectoryPending = false };
+        }
+    }
+
+    internal void AttachPreparation(DesktopPluginLoadReservation reservation,
+        IReadOnlyDictionary<string, DesktopPluginPreparedFeature> preparation)
+    {
+        lock (gate)
+        {
+            RequireOpen(reservation);
+            if (reservation.PreparedFeatures is not null)
+                throw new InvalidOperationException("Native preparation is already attached to this ticket.");
+            var copy = new Dictionary<string, DesktopPluginPreparedFeature>(StringComparer.Ordinal);
+            foreach (var pair in preparation)
+            {
+                if (!reservation.Pending.TryGetValue(pair.Key, out var plan) || plan.Fingerprint != pair.Value.Fingerprint)
+                    throw new InvalidOperationException("Native preparation differs from its exact reserved package.");
+                copy.Add(pair.Key, pair.Value with { Requirements = Array.AsReadOnly(pair.Value.Requirements.ToArray()) });
+            }
+            reservation.SetPreparationOnce(new System.Collections.ObjectModel.ReadOnlyDictionary<string, DesktopPluginPreparedFeature>(copy));
         }
     }
 
@@ -123,6 +155,7 @@ internal sealed class DesktopPluginLoadLedger
             contexts.Add(context, generation);
             generations.Add(generation);
             reservation.Pending.Remove(id); // Atomic reserved-to-observed conversion; never double count.
+            reservation.ConvertedCredits++; // Witness on this original ticket, never on Bind/Dispose.
         }
     }
 

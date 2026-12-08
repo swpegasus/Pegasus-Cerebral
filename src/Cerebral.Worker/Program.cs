@@ -8,18 +8,36 @@ using Cerebral.Core;
 using Cerebral.Tools;
 using Cerebral.Worker;
 
+try { args = DevelopmentMode.InitializeFromArguments(args); }
+catch (Exception error) when (error is ArgumentException or InvalidOperationException)
+{
+    Console.Error.WriteLine("Cerebral development-mode arguments could not be admitted.");
+    return 2;
+}
+if (DevelopmentMode.Current.Enabled) Console.Error.WriteLine(DevelopmentMode.WarningText);
+
+// Preserve the common verification policy above, then admit this closed user-side
+// client before any host/recovery/store composition. A misplaced verb cannot fall through.
+if (args.Contains("owner-task", StringComparer.Ordinal))
+    return await OwnerTaskCommandLine.RunInstalledWithAdmissionAsync(args,
+        RetainedGenerationEntryGate.RequireInstalledUser);
+
 var sourceRecoveryRequested = args.Contains("--source-recovery-manifest", StringComparer.Ordinal);
 var offlinePackageRecoveryRequested = args.Contains("--service-package-recover", StringComparer.Ordinal);
 var modelAdmissionClosed = args.Contains("--model-admission-closed", StringComparer.Ordinal);
 // Operator MCP is an explicit user-side client mode. Its closed argument admission
 // rejects mixed host/recovery/private invocations before any Worker initialization.
 if (args.Contains("--operator", StringComparer.Ordinal))
-    return await OperatorMcpHost.RunInstalledAsync(args);
+    return await OperatorMcpHost.RunInstalledWithAdmissionAsync(args, CancellationToken.None,
+        OwnerTaskCommandLine.OperatorOperations, RetainedGenerationEntryGate.RequireInstalledUser);
 if (!sourceRecoveryRequested && !offlinePackageRecoveryRequested &&
     ApplicationVersion.TryWrite(args, "Worker")) return 0;
 
 StreamWriter? localLog = null;
 ConsoleCancelEventHandler? sourceRecoveryCancel = null;
+CancellationTokenRegistration hardwareStopping = default;
+Exception? workerFailure = null;
+HostOwnedDatabaseResources? databaseResources = null;
 try
 {
     if (sourceRecoveryRequested && offlinePackageRecoveryRequested)
@@ -39,10 +57,16 @@ try
     {
         // A stopped-owner package repair is a separate, bounded maintenance process. It must
         // finish before StateStore, native packages, Engine or any transport is composed.
-        if (offlinePackageRecoveryRequested) return ServicePackageOfflineRecovery.Run(args);
-        if (await ManagementCommands.TryRunAsync(args) is int managementResult) return managementResult;
-        if (args.FirstOrDefault() == "connector") return await ToolDispatcher.RunConnectorAsync(args.Skip(1).ToArray());
-        if (args.FirstOrDefault() is "command" or "mcp") return await DirectAccess.RunAsync(args);
+        if (offlinePackageRecoveryRequested) return ServicePackageOfflineRecovery.RunWithAdmission(args,
+            RetainedGenerationEntryGate.RequireSelectedDataRoot);
+        if (await ManagementCommands.TryRunWithAdmissionAsync(args,
+            RetainedGenerationEntryGate.RequireSelectedDataRoot,
+            RetainedGenerationEntryGate.RequireUnknownTarget) is int managementResult) return managementResult;
+        if (args.FirstOrDefault() == "connector") return await ToolDispatcher.RunConnectorAsync(
+            args.Skip(1).ToArray(), CancellationToken.None,
+            (_, _, _) => RetainedGenerationEntryGate.RequireUnknownTarget());
+        if (args.FirstOrDefault() is "command" or "mcp") return await DirectAccess.RunAsync(args,
+            RetainedGenerationEntryGate.RequireUnknownTarget);
     }
     // Runtime admission precedes owner directories, settings, native plugin initialization and
     // engine selection. A compatible transport alone is insufficient for persisted checkpoints.
@@ -111,10 +135,33 @@ try
         Option("--source-recovery-manifest") ?? throw new ArgumentException("source_recovery_manifest_required")) : null;
     sourceManifest?.ValidateStartup(args, dataPath, pipeEndpoint,
         Environment.ProcessPath ?? throw new InvalidOperationException("source_recovery_executable_unknown"));
+    RetainedGenerationEntryGate.RequireSelectedDataRoot(dataPath);
     if (sourceManifest is null) Directory.CreateDirectory(dataPath);
     // One service owns each store; a second source run must not compete with an installation.
     using var stateLock = new FileStream(Path.Combine(dataPath, "service.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    var databaseOwner = installedUserEnrollment?.OwnerSid ?? installedBinding?.OwnerSid ?? sourceManifest?.OwnerSid
+        ?? DatabaseLocationManagement.DataOwnerIdForComposition(dataPath);
+    var databaseLocation = DatabaseLocations.Resolve(dataPath, databaseOwner);
+    // Source manifests pin files relative to SourceRoot. Until that versioned
+    // manifest explicitly pins a separate DB root, refuse rather than read old state.
+    if (sourceManifest is not null && (!databaseLocation.IsLegacyRoot ||
+        databaseLocation.ExplicitSelection && !databaseLocation.InitializationCompleted))
+        throw new SourceRecoveryException(SourceRecoveryFailure.database_root_unpinned);
+    using var databaseLease = DatabaseLocations.AcquireRootLease(databaseLocation,
+        createDirectory: !databaseLocation.ExplicitSelection);
+    // Source recovery already owns a stronger manifest-pinned read-only preflight,
+    // including immutable Engine reads. Do not open SQLite ahead of that contract.
+    // The optional profile is established before ANY SQLite startup admission,
+    // including StateStore. Source recovery cannot acquire an unpinned new profile.
+    databaseResources = sourceManifest is null ? HostOwnedDatabaseResources.Bootstrap(AppContext.BaseDirectory) : null;
+    var databaseStorageState = sourceManifest is null
+        ? DatabaseLocationAdmission.VerifyForStartup(databaseLocation) : "source-recovery";
+    if (databaseLocation.ExplicitSelection && !databaseLocation.InitializationCompleted && databaseStorageState == "existing")
+        databaseLocation = DatabaseLocationManagement.CompleteInitialization(databaseLease, stateLock);
     var localRun = new LocalRunControl(args.Contains("--local-run", StringComparer.Ordinal) || installedUserPipe);
+    // Establish inheritance before recovery, plugins, models or hardware can create a child.
+    // The handle is rooted until OS process death, including owner-bound forced exit.
+    if (OperatingSystem.IsWindows()) ManagedProcess.EstablishCurrentWorkerLifetimeJob();
     var eventHub = new EventHub();
     var preflight = sourceManifest is null ? null : SourceRecoveryPreflight.Verify(sourceManifest, CancellationToken.None);
     await using var recovery = sourceManifest is null ? null : new SourceRecoveryStartup(sourceManifest, preflight!, localRun);
@@ -147,7 +194,15 @@ try
         localLog = new StreamWriter(Path.Combine(dataPath, "local-worker.log"), false) { AutoFlush = true };
         Console.SetOut(localLog); Console.SetError(localLog);
     }
-    var store = new StateStore(dataPath, deferDiagnosticPruning: recovery is not null); var configuration = new Configuration(store);
+    var store = new StateStore(databaseLocation, deferDiagnosticPruning: recovery is not null, locationAdmitted: true);
+    databaseResources?.ReserveHostDatabases(store.DatabasePath, store.EngineDatabasePath);
+    // Only a newly selected empty root needs the pair completed before defaults or
+    // plugins run. Preserve legacy/recovery journal-initializer ordering otherwise.
+    var operationalJournal = databaseLocation.ExplicitSelection && databaseStorageState == "fresh-empty"
+        ? new Cerebral.Engine.Persistence.EventJournal(store.EngineDatabasePath) : null;
+    if (operationalJournal is not null && !databaseLocation.InitializationCompleted)
+        databaseLocation = DatabaseLocationManagement.CompleteInitialization(databaseLease, stateLock);
+    var configuration = new Configuration(store);
     var inferenceAccounting = ModelExecutionAccounting.For(store, coverageComplete: true, initiallyClosed: modelAdmissionClosed);
     if (recovery is not null) configuration.AttachSourceRecoverySnapshot(recovery.ReadDetachedSettingsWhileClosed);
     var settings = configuration.Get();
@@ -191,18 +246,22 @@ try
     var skillCatalog = new SkillCatalog(store, eventHub);
     if (recovery is null) skillCatalog.EnsureBuiltIns();
     services.AddSingleton(skillCatalog);
-    var servicePluginRoot = WorkerPluginPaths.ResolveServiceRoot(Option("--service-plugins"),
-        localRun.Enabled, installedPipe || installedUserPipe, groupedPortable, packageRoot, AppContext.BaseDirectory);
+    var serviceRepositories = WorkerPluginPaths.ResolveServiceRepositories(Option("--service-plugins"),
+        localRun.Enabled, installedPipe, groupedPortable, packageRoot, AppContext.BaseDirectory, installedUserEnrollment);
+    var servicePluginRoot = serviceRepositories.Primary;
     var desktopSdkPath = DesktopPluginSdkBinding.Resolve(Option("--desktop-sdk"), localRun.Enabled,
         installedPipe || installedUserPipe, packageRoot, groupedPortable);
+    // Built-in implementation metadata is available before loading third-party code.
+    var hostFeatureCatalog = WorkerHostFeatureCatalog.CreateImplemented();
     using var servicePlugins = new ServicePluginRuntime(servicePluginRoot,
         Path.Combine(dataPath, "PluginData"), eventHub,
-        (pluginId, packageVersion, policy) => new ScopedPluginSettingsAccess(store, pluginId, packageVersion, policy));
+        (pluginId, packageVersion, policy) => new ScopedPluginSettingsAccess(store, pluginId, packageVersion, policy),
+        serviceRepositories.Fallback, hostFeatureCatalog, databaseResources);
     var conversation = ConversationModuleSelection.Compose(servicePlugins.WorkflowModules,
         servicePlugins.PackageBindings);
     services.AddSingleton(servicePlugins);
     services.AddSingleton(new ServicePackageLifecycle(servicePluginRoot, servicePlugins, eventHub,
-        hostBuiltInPackages: conversation.HostBuiltInPackages));
+        hostBuiltInPackages: conversation.HostBuiltInPackages, fallbackRepositoryRoot: serviceRepositories.Fallback));
     services.AddSingleton(eventHub); services.AddSingleton(sp =>
     {
         var runtime = new ModelRuntime(store, configuration.Get, sp.GetRequiredService<EventHub>());
@@ -248,7 +307,7 @@ try
             .Append(sp.GetRequiredService<CollaborationToolExtension>())
             .Append(sp.GetRequiredService<SkillToolExtension>())
             .Append(sp.GetRequiredService<PluginScaffoldToolExtension>()), store.DirectoryPath));
-    services.AddSingleton(new Cerebral.Engine.Persistence.EventJournal(Path.Combine(dataPath, "engine.db")));
+    services.AddSingleton(operationalJournal ?? new Cerebral.Engine.Persistence.EventJournal(store.EngineDatabasePath));
     services.AddSingleton(sp => new Cerebral.Engine.Persistence.CollaborationStore(
         sp.GetRequiredService<Cerebral.Engine.Persistence.EventJournal>()));
     services.AddSingleton(sp => new Cerebral.Engine.Persistence.ConversationCommunicationStore(
@@ -336,6 +395,7 @@ try
         try
         {
             var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+            hardwareStopping = lifetime.ApplicationStopping.Register(HardwareProbe.RequestShutdown);
             localRun.Stop = lifetime.StopApplication;
             if (recovery is not null)
             {
@@ -363,6 +423,7 @@ try
         }
     }
     await using var app = builder!.Build();
+    hardwareStopping = app.Lifetime.ApplicationStopping.Register(HardwareProbe.RequestShutdown);
     app.Services.GetRequiredService<ActivityJournal>().RecoverInterrupted();
     new KnowledgeProposals(store, configuration, app.Services.GetRequiredService<IToolDispatcher>(), app.Services.GetRequiredService<EventHub>()).RecoverInterrupted();
     app.Services.GetRequiredService<CollaborationService>().Recover();
@@ -440,31 +501,53 @@ try
     await app.WaitForShutdownAsync();
     return 0;
 }
-catch (OperationCanceledException) when (sourceRecoveryRequested)
-{ Console.Error.WriteLine("Pegasus Cerebral: source_recovery_stopped_or_unconfirmed"); return 1; }
+catch (OperationCanceledException error) when (sourceRecoveryRequested)
+{ workerFailure = error; Console.Error.WriteLine("Pegasus Cerebral: source_recovery_stopped_or_unconfirmed"); return 1; }
 catch (Exception ex)
 {
+    workerFailure = ex;
     Console.Error.WriteLine("Pegasus Cerebral: " + (sourceRecoveryRequested ?
         ex is SourceRecoveryException recoveryError ? recoveryError.Code : "source_recovery_startup_unconfirmed" : ex.Message));
     return 1;
 }
 finally
 {
-    if (sourceRecoveryCancel is not null) Console.CancelKeyPress -= sourceRecoveryCancel;
-    localLog?.Dispose();
+    // Host/transport shutdown has bounded waits. Those budgets never release an owned
+    // hardware query: this final join also runs after failed startup and host disposal.
+    var cleanupFailures = new List<Exception>();
+    try { if (databaseResources is not null) await databaseResources.CloseAndDrainAsync().ConfigureAwait(false); }
+    catch (Exception error) { cleanupFailures.Add(error); }
+    try { await HardwareProbe.CloseAndDrainAsync().ConfigureAwait(false); }
+    catch (Exception error) { cleanupFailures.Add(error); }
+    try { hardwareStopping.Dispose(); } catch (Exception error) { cleanupFailures.Add(error); }
+    try { if (sourceRecoveryCancel is not null) Console.CancelKeyPress -= sourceRecoveryCancel; }
+    catch (Exception error) { cleanupFailures.Add(error); }
+    try { localLog?.Dispose(); } catch (Exception error) { cleanupFailures.Add(error); }
+    if (cleanupFailures.Count != 0)
+    {
+        if (workerFailure is not null) cleanupFailures.Insert(0, workerFailure);
+        throw new AggregateException("Worker primary and final cleanup failures.", cleanupFailures);
+    }
 }
 
 public partial class Program { }
 
 internal static class DirectAccess
 {
-    public static async Task<int> RunAsync(string[] args)
+    public static async Task<int> RunAsync(string[] args, Action? beforeReadKey = null)
     {
         string? Option(string name) => args.SkipWhile(x => x != name).Skip(1).FirstOrDefault();
         var keyPath = Option("--key-file") ?? throw new ArgumentException("Provide --key-file; access keys are not command-line arguments.");
-        var key = (await File.ReadAllTextAsync(keyPath)).Trim();
         var profile = Option("--profile") ?? throw new ArgumentException("Provide --profile for saved grants.");
-        using var http = new HttpClient { BaseAddress = new Uri((Option("--url") ?? CerebralDefaults.WorkerUrl).TrimEnd('/') + "/"), Timeout = TimeSpan.FromHours(8) };
+        if (keyPath.StartsWith("--", StringComparison.Ordinal) || profile.StartsWith("--", StringComparison.Ordinal))
+            throw new ArgumentException("Direct access requires complete key-file and profile options.");
+        var operation = args[0] == "command" ? args.ElementAtOrDefault(1) ?? "" : "";
+        if (args[0] == "command" && (string.IsNullOrWhiteSpace(operation) || operation.StartsWith("--", StringComparison.Ordinal)))
+            throw new ArgumentException("Provide command operation.");
+        var address = new Uri((Option("--url") ?? CerebralDefaults.WorkerUrl).TrimEnd('/') + "/");
+        beforeReadKey?.Invoke(); // No argv/key path proves the target's registered data root.
+        var key = (await File.ReadAllTextAsync(keyPath)).Trim();
+        using var http = new HttpClient { BaseAddress = address, Timeout = TimeSpan.FromHours(8) };
         http.DefaultRequestHeaders.Add("X-Cerebral-Key", key);
         async Task<CommandResult> Execute(string operation, JsonElement arguments)
         {
@@ -473,7 +556,6 @@ internal static class DirectAccess
         }
         if (args[0] == "command")
         {
-            var operation = args.ElementAtOrDefault(1) ?? throw new ArgumentException("Provide command operation.");
             var json = Option("--json-file") is { } file ? await File.ReadAllTextAsync(file) : Option("--json") ?? "{}";
             using var input = JsonDocument.Parse(json); var result = await Execute(operation, input.RootElement);
             Console.WriteLine(JsonSerializer.Serialize(result, CerebralJson.Options)); return result.Success ? 0 : 1;

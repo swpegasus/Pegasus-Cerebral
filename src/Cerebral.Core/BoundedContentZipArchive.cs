@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Security.Cryptography;
 
 namespace Cerebral.Core;
 
@@ -44,6 +45,34 @@ public sealed class BoundedContentZipArchive : IDisposable
         catch
         {
             source.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Admits the caller's actual retained readable/seekable stream through the
+    /// same archive validator. ZipArchive owns it exactly when leaveOpen is false.</summary>
+    public static BoundedContentZipArchive OpenRead(Stream source, bool leaveOpen)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ZipArchive? opened = null;
+        try
+        {
+            if (!source.CanRead || !source.CanSeek)
+                throw new ArgumentException("A retained readable and seekable archive stream is required.", nameof(source));
+            opened = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen);
+            return new BoundedContentZipArchive(opened, Validate(opened));
+        }
+        catch (Exception primary)
+        {
+            try
+            {
+                if (opened is not null) opened.Dispose();
+                else if (!leaveOpen) source.Dispose();
+            }
+            catch (Exception cleanup)
+            {
+                throw new AggregateException("Archive admission and owned-stream cleanup both failed.", primary, cleanup);
+            }
             throw;
         }
     }
@@ -122,7 +151,16 @@ public sealed class BoundedContentZipArchive : IDisposable
     }
 
     /// <summary>Extracts to an existing, empty, caller-owned temporary directory.</summary>
-    public void ExtractToNewDirectory(string destination)
+    public void ExtractToNewDirectory(string destination) => ExtractCore(destination, hashes: false, CancellationToken.None);
+
+    /// <summary>Expected identities are measured from the actual retained ZIP bytes as the
+    /// same extraction loop writes them. They are comparison data, never filesystem authority.</summary>
+    public sealed record ExtractedEntry(string RelativePath, long Length, string Sha256);
+
+    public IReadOnlyList<ExtractedEntry> ExtractToNewDirectoryWithHashes(string destination, CancellationToken cancellationToken = default) =>
+        ExtractCore(destination, hashes: true, cancellationToken);
+
+    private IReadOnlyList<ExtractedEntry> ExtractCore(string destination, bool hashes, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
@@ -142,34 +180,66 @@ public sealed class BoundedContentZipArchive : IDisposable
         }).ToArray();
 
         long expanded = 0;
+        var result = new List<ExtractedEntry>();
         foreach (var item in targets)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var target = item.Target;
             var parent = Path.GetDirectoryName(target)!;
             ScopedFilePolicy.RejectLinks(parent);
             Directory.CreateDirectory(parent);
             ScopedFilePolicy.RejectLinks(target);
-            using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            expanded = checked(expanded + CopyBounded(item.Entry, output, MaximumExpandedBytes - expanded));
+            using var digest = hashes ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
+            var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            Exception? primary = null;
+            long copied;
+            try
+            {
+                copied = CopyBounded(item.Entry, output, MaximumExpandedBytes - expanded, digest, cancellationToken);
+                expanded = checked(expanded + copied);
+            }
+            catch (Exception failure) { primary = failure; throw; }
+            finally
+            {
+                try { output.Dispose(); }
+                catch (Exception cleanup) when (primary is not null)
+                { throw new AggregateException("Archive extraction and output cleanup both failed.", primary, cleanup); }
+            }
+            if (digest is not null)
+                result.Add(new(item.Entry.FullName, copied, Convert.ToHexStringLower(digest.GetHashAndReset())));
         }
+        return result.AsReadOnly();
     }
 
-    private static long CopyBounded(ZipArchiveEntry entry, Stream output, long maximum)
+    private static long CopyBounded(ZipArchiveEntry entry, Stream output, long maximum, IncrementalHash? digest = null, CancellationToken cancellationToken = default)
     {
-        using var input = entry.Open();
-        var buffer = new byte[64 * 1024];
-        long copied = 0;
-        int count;
-        while ((count = input.Read(buffer, 0, buffer.Length)) != 0)
+        var input = entry.Open();
+        Exception? primary = null;
+        try
         {
-            copied = checked(copied + count);
-            if (copied > entry.Length || copied > maximum)
-                throw new InvalidDataException("An archive entry exceeded its declared or allowed expanded size.");
-            output.Write(buffer, 0, count);
+            var buffer = new byte[64 * 1024];
+            long copied = 0;
+            int count;
+            while ((count = input.Read(buffer, 0, buffer.Length)) != 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                copied = checked(copied + count);
+                if (copied > entry.Length || copied > maximum)
+                    throw new InvalidDataException("An archive entry exceeded its declared or allowed expanded size.");
+                output.Write(buffer, 0, count);
+                digest?.AppendData(buffer, 0, count);
+            }
+            if (copied != entry.Length)
+                throw new InvalidDataException("An archive entry did not match its declared expanded size.");
+            return copied;
         }
-        if (copied != entry.Length)
-            throw new InvalidDataException("An archive entry did not match its declared expanded size.");
-        return copied;
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            try { input.Dispose(); }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Archive read and input cleanup both failed.", primary, cleanup); }
+        }
     }
 
     public void Dispose()

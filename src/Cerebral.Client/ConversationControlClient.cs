@@ -7,13 +7,14 @@ namespace Cerebral.Client;
 
 public sealed record ConversationControlSnapshot(string ConversationId, bool DispatchPending, bool Uncertain,
     WorkflowSteeringRequest? Steering = null, ConversationRenameRequest? Rename = null,
-    ConversationCompactionRequest? Compaction = null)
+    ConversationCompactionRequest? Compaction = null, WorkflowOwnerMessageRequest? OwnerMessage = null)
 {
-    public string? RequestId => Steering?.RequestId ?? Rename?.RequestId ?? Compaction?.RequestId;
+    public string? RequestId => Steering?.RequestId ?? Rename?.RequestId ?? Compaction?.RequestId ?? OwnerMessage?.RequestId;
 }
 
 public sealed record ConversationControlReceipt(WorkflowSteeringReceipt? Steering = null,
-    ConversationRenameResult? Rename = null, ConversationCompactionReceipt? Compaction = null);
+    ConversationRenameResult? Rename = null, ConversationCompactionReceipt? Compaction = null,
+    WorkflowOwnerMessageReceipt? OwnerMessage = null);
 
 /// <summary>
 /// One captured service connection and one conversation. Retains exact mutation input after an
@@ -47,6 +48,21 @@ public sealed class ConversationControlClient
         return ExecuteAsync<WorkflowSteeringReceipt>("jobs.workflow.steer", request, request, null, null,
             result => result.RequestId == request.RequestId && result.RunId == request.RunId &&
                 result.Sequence > 0 && result.AcceptedAt != default, token);
+    }
+
+    public Task<WorkflowOwnerMessageReceipt> OwnerMessageAsync(WorkflowOwnerMessageRequest request,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        Identifier(request.RequestId, nameof(request.RequestId)); Identifier(request.RunId, nameof(request.RunId));
+        if (request.ExpectedRunRevision is < 1 or long.MaxValue || string.IsNullOrWhiteSpace(request.Text))
+            throw new ArgumentException("A current waiting run and nonempty owner message are required.");
+        BoundedText(request.Text, 8192, nameof(request.Text));
+        return ExecuteAsync<WorkflowOwnerMessageReceipt>("jobs.workflow.owner-message", request,
+            null, null, null, result => result.RequestId == request.RequestId &&
+                result.RunId == request.RunId && result.MessageEventId is { Length: > 0 and <= 128 } &&
+                result.AcceptedRunRevision == request.ExpectedRunRevision + 1 && result.AcceptedAt != default,
+            token, request);
     }
 
     public Task<ConversationRenameResult> RenameAsync(ConversationRenameRequest request, CancellationToken token = default)
@@ -86,6 +102,8 @@ public sealed class ConversationControlClient
         if (!retained.Uncertain || retained.DispatchPending)
             throw new InvalidOperationException("There is no unconfirmed control request to retry.");
         if (retained.Steering is { } steering) return new(Steering: await SteerAsync(steering, token).ConfigureAwait(false));
+        if (retained.OwnerMessage is { } ownerMessage)
+            return new(OwnerMessage: await OwnerMessageAsync(ownerMessage, token).ConfigureAwait(false));
         if (retained.Rename is { } rename) return new(Rename: await RenameAsync(rename, token).ConfigureAwait(false));
         if (retained.Compaction is { } compaction) return new(Compaction: await RequestCompactionAsync(compaction, token).ConfigureAwait(false));
         throw new InvalidOperationException("The retained control request is missing.");
@@ -93,7 +111,7 @@ public sealed class ConversationControlClient
 
     private async Task<T> ExecuteAsync<T>(string operation, object arguments, WorkflowSteeringRequest? steering,
         ConversationRenameRequest? rename, ConversationCompactionRequest? compaction,
-        Func<T, bool> validate, CancellationToken token)
+        Func<T, bool> validate, CancellationToken token, WorkflowOwnerMessageRequest? ownerMessage = null)
     {
         if (!await gate.WaitAsync(0, token).ConfigureAwait(false))
             throw new InvalidOperationException("Wait for the pending control request's receipt.");
@@ -101,10 +119,12 @@ public sealed class ConversationControlClient
         {
             token.ThrowIfCancellationRequested();
             var previous = Snapshot;
-            if (previous.Uncertain && (previous.Steering != steering || previous.Rename != rename || previous.Compaction != compaction))
+            if (previous.Uncertain && (previous.Steering != steering || previous.Rename != rename ||
+                previous.Compaction != compaction || previous.OwnerMessage != ownerMessage))
                 throw new InvalidOperationException("Retry the retained request unchanged before sending a different action.");
             var frozen = CerebralJson.Element(arguments);
-            Volatile.Write(ref snapshot, previous with { DispatchPending = true, Steering = steering, Rename = rename, Compaction = compaction });
+            Volatile.Write(ref snapshot, previous with { DispatchPending = true, Steering = steering,
+                Rename = rename, Compaction = compaction, OwnerMessage = ownerMessage });
             try
             {
                 // ProfileId intentionally absent: neither rename nor owner steering impersonates an agent.

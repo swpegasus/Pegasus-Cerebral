@@ -84,10 +84,12 @@ function Invoke-WorkerHealth([string]$Worker, [string]$Runtime) {
     }
 }
 
+if (Test-Path -LiteralPath (Join-Path $PackageRoot 'win-x86')) {
+    throw 'Windows x86 standalone Worker payload is unsupported.'
+}
 $targets = @(
     [pscustomobject]@{ Rid='win-x64'; Machine=0x8664; Runnable=[Environment]::Is64BitOperatingSystem },
-    [pscustomobject]@{ Rid='win-arm64'; Machine=0xAA64; Runnable=$env:PROCESSOR_ARCHITECTURE -eq 'ARM64' },
-    [pscustomobject]@{ Rid='win-x86'; Machine=0x014C; Runnable=$true }
+    [pscustomobject]@{ Rid='win-arm64'; Machine=0xAA64; Runnable=$env:PROCESSOR_ARCHITECTURE -eq 'ARM64' }
 )
 $results = [Collections.Generic.List[object]]::new()
 foreach ($target in $targets) {

@@ -2,8 +2,12 @@ using System.IO;
 using System.Text.Json;
 using System.Net.Http;
 using Cerebral.Client;
+using Cerebral.Desktop;
 using Cerebral.Contracts.Workflows;
 using Cerebral.Core;
+using Cerebral.Contracts.Plugins;
+using Cerebral.Contracts.Collaboration;
+using Cerebral.Contracts;
 
 namespace Cerebral.Orchestrator;
 
@@ -24,6 +28,69 @@ public sealed partial class OrchestratorWindow
     private long? freshChatPreparedRevision;
     private bool freshChatInitialAccepted;
     private bool freshChatInitialDispatchAttempted;
+    private (string Id, int Revision)? displayedOwnerChatProfile;
+    private OwnerChatSelectionState? ownerChatSelection;
+    private OwnerOperationPathPreparation? ownerOperationPathPreparation;
+    private bool ownerChatSelectionShutdownRegistered;
+    private bool ownerChatProjectChangePending;
+    private sealed class OwnerChatSelectionState : IDisposable
+    {
+        internal readonly LocalWorkerOwnerChatSelectionV1 Selection;
+        internal readonly string ConversationId;
+        internal readonly string Generation;
+        internal readonly CancellationTokenSource Lifetime = new();
+        internal readonly CancellationToken Token;
+        internal OwnerChatSelectionState(LocalWorkerOwnerChatSelectionV1 selection, string conversationId, string generation)
+        { Selection = selection; ConversationId = conversationId; Generation = generation; Token = Lifetime.Token; }
+        private int disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+            Lifetime.Cancel(); Lifetime.Dispose();
+        }
+    }
+    // Called only after Main renders the actual profile summary (including its real default).
+    // This never rewrites a draft's null/default profile choice or selects a Worker fallback.
+    private void RecordDisplayedOwnerChatProfile(AgentProfile? profile)
+    {
+        Dispatcher.VerifyAccess();
+        (string Id, int Revision)? displayed = profile is null ? null : (profile.Id, profile.Revision);
+        if (displayedOwnerChatProfile != displayed) InvalidateOwnerChatSelection();
+        displayedOwnerChatProfile = displayed;
+        if (ownerChatSelection is { } state && !OwnerChatSelectionCurrent(state)) InvalidateOwnerChatSelection();
+    }
+    private void InvalidateOwnerChatSelection() => Interlocked.Exchange(ref ownerChatSelection, null)?.Dispose();
+    private void BeginOwnerChatProjectChange() { ownerChatProjectChangePending = true; InvalidateOwnerChatSelection(); }
+    private void EndOwnerChatProjectChange() { ownerChatProjectChangePending = false; InvalidateOwnerChatSelection(); }
+    private bool OwnerChatSelectionCurrent(OwnerChatSelectionState state)
+    {
+        Dispatcher.VerifyAccess();
+        return ReferenceEquals(ownerChatSelection, state) && !ownerChatProjectChangePending && !Lifetime.IsCancellationRequested &&
+            !state.Token.IsCancellationRequested && state.ConversationId == CurrentConversationId &&
+            state.Generation == pluginGeneration && state.Selection.SelectionVersion == conversationSelectionVersion &&
+            state.Selection.ProjectId == ConversationProjectId &&
+            displayedOwnerChatProfile == (state.Selection.ProfileId, state.Selection.ProfileRevision) &&
+            TryConversationProfile() is { } profile && profile.Id == state.Selection.ProfileId && profile.Revision == state.Selection.ProfileRevision;
+    }
+    private OwnerChatSelectionState? CaptureOwnerChatSelection(LocalWorkerNativeFeatureOriginV1 origin)
+    {
+        Dispatcher.VerifyAccess();
+        if (Lifetime.IsCancellationRequested || ownerChatProjectChangePending || origin.ConversationId != CurrentConversationId || origin.ChatGeneration != pluginGeneration ||
+            TryConversationProfile() is not { } profile || displayedOwnerChatProfile != (profile.Id, profile.Revision)) return null;
+        if (ownerChatSelection is { } current && OwnerChatSelectionCurrent(current)) return current;
+        InvalidateOwnerChatSelection();
+        if (!ownerChatSelectionShutdownRegistered)
+        {
+            // The window lifetime owns this one shutdown registration.
+            _ = Lifetime.Token.Register(InvalidateOwnerChatSelection);
+            ownerChatSelectionShutdownRegistered = true;
+        }
+        var state = new OwnerChatSelectionState(new(profile.Id, profile.Revision, ConversationProjectId, conversationSelectionVersion),
+            origin.ConversationId, origin.ChatGeneration);
+        ownerChatSelection = state;
+        if (Lifetime.IsCancellationRequested) { InvalidateOwnerChatSelection(); return null; }
+        return state;
+    }
     private string? InitialAcceptedProfileId => freshChatInitialAccepted &&
         freshChatPreparation is { } initial && FreshChatPreparationBindingCurrent(initial) ? initial.ProfileId : null;
 
@@ -45,6 +112,10 @@ public sealed partial class OrchestratorWindow
     private static InitialChatPathGrant[] ReadInitialChatGrants(JsonElement arguments)
     {
         if (!arguments.TryGetProperty("initialPathGrants", out var value)) return [];
+        return ReadInitialChatGrantValues(value);
+    }
+    private static InitialChatPathGrant[] ReadInitialChatGrantValues(JsonElement value)
+    {
         if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > 32)
             throw new ArgumentException("Choose at most 32 initial path grants.");
         var grants = new List<InitialChatPathGrant>();
@@ -101,6 +172,7 @@ public sealed partial class OrchestratorWindow
 
     private void InstallFreshChatDraft(FreshChatSelection? selection)
     {
+        InvalidateOwnerChatSelection(); ownerOperationPathPreparation = null;
         freshChatDraft = new(durableConversationId!, selection ?? new(null, null, []),
             SemanticAttachClient(), ServiceConnection, ServiceConnectionIdentity,
             knowledgeConnectionVersion, conversationSelectionVersion);
@@ -177,6 +249,9 @@ public sealed partial class OrchestratorWindow
     private void CaptureFreshChatPreparation(WorkflowConversationSubmission request, AgentProfile profile,
         string? mainProjectId, string? mainWorkingDirectory, bool exactDefinition)
     {
+        if (ownerOperationPathPreparation is { State.SaveAttempted: true } owner &&
+            owner.Paths.ConversationId == durableConversationId && owner.State.State != "accepted_owner_observed" && nativeChat?.Snapshot?.Run is null)
+            throw new InvalidOperationException("Resolve the original retained owner operation before preparing a different first human request.");
         if (freshChatDraft?.Selection.ProfileId is null || nativeChat?.Snapshot?.Run is not null || freshChatInitialAccepted && freshChatPreparation?.Draft.ConversationId == durableConversationId) return;
         if (freshChatPreparation is { } existing)
         {
@@ -224,27 +299,367 @@ public sealed partial class OrchestratorWindow
         freshChatPreparation is { } prepared && ReferenceEquals(prepared.Request, request) &&
         prepared.Draft.ConversationId == durableConversationId;
 
-    private static object FreshChatInitialTuple(FreshChatPreparation prepared) => new
+    private sealed record InitialOwnerPathPreparation(string ConversationId, string FirstRequestId,
+        string ProfileId, int ProfileRevision, string? ProjectId, string? WorkingDirectory, InitialChatPathGrant[] Grants);
+    private sealed class InitialOwnerPathState
     {
-        firstRequestId = prepared.Request.RequestId, profileId = prepared.ProfileId,
+        internal bool SaveAttempted;
+        internal bool DispatchAttempted;
+        internal string State = "intent";
+        internal long? PreparedRevision;
+    }
+    private sealed record OwnerOperationPathPreparation(InitialOwnerPathPreparation Paths, InitialOwnerPathState State,
+        LocalWorkerNativeFeatureOriginV1 Origin, string IntentKey, string ProposalSha256,
+        LocalWorkerOwnerChatSelectionV1 Selection, CerebralClient? Client, object Connection, string Identity, int Source);
+    private async Task PrepareInitialOwnerTaskOperationAsync(PluginFeatureProposalV1 proposal,
+        LocalWorkerNativeFeatureOriginV1 origin, OwnerChatSelectionState selection, CancellationToken token,
+        LocalWorkerFeatureRowV1? captureRow = null, LocalWorkerFeatureCaptureEntryRefV1? captureEntry = null,
+        Action<LocalWorkerFeatureRowV1>? rowUpdated = null)
+    {
+        Dispatcher.VerifyAccess();
+        string firstRequestId;
+        if (CerebralTaskWorkflowOperationContract.IsTaskWorkflowOperation(proposal.Requirement))
+        {
+            _ = CerebralTaskWorkflowOperationContract.ReadInput(proposal.Arguments);
+            firstRequestId = CerebralTaskWorkflowOperationContract.MainRunId(proposal);
+        }
+        else
+        {
+            // SERVICE reaches this private preparation only after the Worker's positive
+            // loaded-own-command classification. This pure name is not that proof.
+            firstRequestId = PluginFeatureInitialOperationIdentity.MainRunId(proposal);
+        }
+        var client = SemanticAttachClient(); var connection = ServiceConnection;
+        var identity = ServiceConnectionIdentity; var source = knowledgeConnectionVersion;
+        void Current()
+        {
+            token.ThrowIfCancellationRequested(); RequireSemanticAttachCurrent();
+            if (!OwnerChatSelectionCurrent(selection) || !ReferenceEquals(client, SemanticAttachClient()) ||
+                !ReferenceEquals(connection, ServiceConnection) || identity != ServiceConnectionIdentity || source != knowledgeConnectionVersion)
+                throw new InvalidOperationException("The captured task-operation owner selection changed.");
+        }
+        Current();
+        using var captured = nativePreferenceCommandOverride is null ? CreateIndependentClient() : null;
+        var command = NativePreferenceCommand(captured);
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token, Lifetime.Token);
+        bounded.CancelAfter(TimeSpan.FromSeconds(15));
+        var read = await command("conversations.paths.get", new { id = origin.ConversationId }, bounded.Token);
+        Current();
+        if (read.Success && read.Data.ValueKind == JsonValueKind.Object && read.Data.TryGetProperty("rootState", out var rootState) &&
+            rootState.ValueKind == JsonValueKind.String && rootState.GetString() is "bound" or "unbound")
+        {
+            // Existing accepted conversations keep their historical path owner. The NEW
+            // operation identity is never substituted for that historical first request.
+            var saved = ConversationPathSnapshot.Read(read.Data, origin.ConversationId);
+            if (saved.ProfileId != selection.Selection.ProfileId || saved.ProjectId != selection.Selection.ProjectId)
+                throw new InvalidOperationException("The saved conversation owner differs from the displayed task-operation selection.");
+            if (ownerOperationPathPreparation is { } prior && prior.Paths.ConversationId == origin.ConversationId)
+            { prior.State.State = "accepted_owner_observed"; prior.State.DispatchAttempted = true; }
+            return;
+        }
+        if (freshChatPreparation is not null || retainedNativeSubmission is not null || freshChatInitialDispatchAttempted ||
+            freshChatAuthoritySaveAttempted || nativeChat?.Snapshot?.Run is not null)
+            throw new InvalidOperationException("Resolve the retained first human request before starting a different initial owner operation.");
+        var draft = freshChatDraft;
+        if (draft is null || draft.ConversationId != origin.ConversationId ||
+            draft.Selection.ProfileId is not null && !FreshChatDraftBindingCurrent(draft))
+            throw new InvalidOperationException("The original fresh-chat selection is unavailable for this owner operation.");
+        var retained = ownerOperationPathPreparation;
+        if (retained is not null)
+        {
+            if (retained.IntentKey != proposal.IntentKey || retained.ProposalSha256 != proposal.ProposalSha256 ||
+                retained.Origin != origin || retained.Selection != selection.Selection ||
+                !ReferenceEquals(retained.Client, client) || !ReferenceEquals(retained.Connection, connection) ||
+                retained.Identity != identity || retained.Source != source)
+                throw new InvalidOperationException("Inspect the original retained owner operation; its preparation cannot be retargeted.");
+        }
+        else
+        {
+            // An existing unaccepted owner record is not evidence that THIS feature action
+            // created it. In particular never borrow another human/plugin's first request.
+            var exactSavedPreparation = read.Success && captureRow is { AuthorityState: "initial", PreparationRevision: > 0 } &&
+                captureEntry is not null && captureRow.PreparationCaptureEntry == captureEntry &&
+                captureEntry.ConsumerId == origin.PluginId && captureEntry.IntentKey == proposal.IntentKey &&
+                captureEntry.ProposalSha256 == proposal.ProposalSha256;
+            if (read.Success && !exactSavedPreparation)
+                throw new InvalidOperationException("An existing initial preparation has no matching retained owner-action commitment.");
+            var profile = ConversationProfile();
+            var projectRoot = EffectiveNavigation().FirstOrDefault(item => item.Id == selection.Selection.ProjectId && item.Kind == "project")?.Path;
+            var root = string.IsNullOrWhiteSpace(projectRoot) ? null : ConversationPathSnapshot.CanonicalPath(projectRoot);
+            if (root is not null && !profile.AllowedRoots.Any(allowed => NavigationPathInside(root, allowed)))
+                throw new InvalidOperationException("The selected project folder is outside the displayed profile's granted paths.");
+            // Restart recovery uses the exact already-approved grants only after the saved
+            // entry reference matches. The new matcher still checks Initial/FID/profile/root.
+            var grants = exactSavedPreparation ? ReadInitialChatGrantValues(read.Data.GetProperty("grants")) : draft.Selection.Grants.ToArray();
+            var paths = new InitialOwnerPathPreparation(origin.ConversationId, firstRequestId, profile.Id, profile.Revision,
+                selection.Selection.ProjectId, root, grants);
+            if (exactSavedPreparation && !CapturedPathMatches(read.Data, paths, captureRow!, captureEntry))
+                throw new InvalidOperationException("The saved preparation differs from this exact original action and current owner selection.");
+            retained = new(paths, new(), origin,
+                proposal.IntentKey, proposal.ProposalSha256, selection.Selection, client, connection, identity, source);
+            ownerOperationPathPreparation = retained;
+        }
+        if (retained.Paths.FirstRequestId != firstRequestId)
+            throw new InvalidOperationException("The retained initial owner-operation identity differs from the original proposal.");
+        void ProfileCurrent()
+        {
+            Current();
+            if (TryConversationProfile() is not { } profile || profile.Id != retained.Paths.ProfileId || profile.Revision != retained.Paths.ProfileRevision)
+                throw new InvalidOperationException("The displayed profile changed during initial owner preparation.");
+        }
+        if (captureRow is not null)
+            await PrepareCapturedPathAuthorityAsync(retained.Paths, retained.State, captureRow, captureEntry, Current,
+                ProfileCurrent, () => { }, rowUpdated, bounded.Token);
+        else await EnsureInitialOwnerPathAuthorityAsync(retained.Paths, retained.State, Current, ProfileCurrent, () => { }, bounded.Token);
+        Current();
+    }
+    private sealed class OwnerFeatureIdleAdoption : IDisposable
+    {
+        private readonly WorkflowWorkspace workspace;
+        private readonly string runId, conversationId;
+        private readonly CancellationTokenSource invalidation = new();
+        private string? observedRoot;
+        private bool changed, disposed;
+        internal OwnerFeatureIdleAdoption(WorkflowWorkspace workspace, string runId, string conversationId)
+        { this.workspace = workspace; this.runId = runId; this.conversationId = conversationId; workspace.SnapshotChanged += Changed; }
+        private void Changed(object? sender, EventArgs args)
+        {
+            if (disposed || changed) return;
+            if (!workspace.MutationPending && workspace.Snapshot is { MutationUncertain: false } snapshot && snapshot.ConversationId == conversationId &&
+                (observedRoot is not null && snapshot.RunId == observedRoot || snapshot.RunId == runId &&
+                    snapshot.Run is { IsTerminal: true } prior && prior.EffectState != WorkflowEffectState.Unknown)) return;
+            changed = true; invalidation.Cancel(); // Sticky: selecting away then back cannot rebase this capture.
+        }
+        internal bool Matches(WorkflowWorkspace current) => !disposed && !changed && ReferenceEquals(current, workspace) &&
+            !workspace.MutationPending && workspace.Snapshot is { MutationUncertain: false, Run: { IsTerminal: true } run } snapshot &&
+            snapshot.ConversationId == conversationId && snapshot.RunId == runId && run.Id == runId && run.EffectState != WorkflowEffectState.Unknown;
+        internal string RunId => runId;
+        internal CancellationToken Token => invalidation.Token;
+        internal void AllowObservedRoot(string actualRunId) { if (!disposed && !changed) observedRoot = actualRunId; }
+        public void Dispose() { if (disposed) return; disposed = true; workspace.SnapshotChanged -= Changed; invalidation.Dispose(); }
+    }
+    private OwnerFeatureIdleAdoption? CaptureOwnerFeatureIdleAdoption()
+    {
+        Dispatcher.VerifyAccess();
+        if (!IsNativeChat || nativeChat is not { MutationPending: false } workspace ||
+            workspace.Snapshot is not { MutationUncertain: false, Run: { IsTerminal: true } run } snapshot ||
+            snapshot.RunId != run.Id || snapshot.ConversationId != CurrentConversationId || run.EffectState == WorkflowEffectState.Unknown)
+            return null;
+        return new(workspace, run.Id, snapshot.ConversationId);
+    }
+    private async Task<bool> ObserveAcceptedOwnerTaskRunAsync(PluginFeatureReceiptV1 receipt,
+        LocalWorkerNativeFeatureOriginV1 origin, OwnerFeatureRead read, Func<bool> bindingCurrent, CancellationToken token,
+        OwnerFeatureIdleAdoption? idleAdoption = null)
+    {
+        Dispatcher.VerifyAccess();
+        var admission = receipt.Admission ?? throw new InvalidDataException("The original admission is unavailable.");
+        var workspace = nativeChat;
+        if (!IsNativeChat || workspace is null || TryConversationProfile() is not { } visible) return false;
+        // A stored receipt after a lost reply may be observed after the proposing call ended.
+        // Capture only the exact currently displayed terminal run; chronological proof below
+        // prevents an older original from replacing a newer selection. This is not a latest lookup.
+        using var observedIdle = admission.ProviderRuntime == "service" && idleAdoption is null ? CaptureOwnerFeatureIdleAdoption() : null;
+        var idle = idleAdoption ?? observedIdle;
+        var displayed = new LocalWorkerOwnerChatSelectionV1(visible.Id, visible.Revision, ConversationProjectId, conversationSelectionVersion);
+        if (origin.OwnerChatSelection is { } committed && committed != displayed) return false;
+        var generation = pluginGeneration; var workflowChoice = mainChatWorkflowChoiceRevision;
+        bool CanAdopt()
+        {
+            Dispatcher.VerifyAccess();
+            return !Lifetime.IsCancellationRequested && bindingCurrent() && ReferenceEquals(nativeChat, workspace) &&
+                IsNativeChat && CurrentConversationId == origin.ConversationId && pluginGeneration == generation &&
+                conversationSelectionVersion == displayed.SelectionVersion && mainChatWorkflowChoiceRevision == workflowChoice &&
+                !ownerChatProjectChangePending && ConversationProjectId == displayed.ProjectId &&
+                TryConversationProfile() is { } current && current.Id == displayed.ProfileId && current.Revision == displayed.ProfileRevision &&
+                pendingSubmission is null && retainedNativeSubmission is null && !workspace.MutationPending &&
+                workspace.Snapshot is { MutationUncertain: false } snapshot && snapshot.ConversationId == origin.ConversationId &&
+                (snapshot.RunId is null || snapshot.RunId == admission.RunId ||
+                    admission.ProviderRuntime == "service" && idle?.Matches(workspace) == true);
+        }
+        if (!CanAdopt()) return false;
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token, Lifetime.Token);
+        bounded.CancelAfter(TimeSpan.FromSeconds(15));
+        // Read only the ACTUAL returned original RID. Predictable names never select work.
+        var reply = await read("jobs.workflow.get", new { id = admission.RunId }, bounded.Token);
+        if (!CanAdopt()) return false;
+        if (!reply.Success || reply.Data.ValueKind != JsonValueKind.Object ||
+            System.Text.Encoding.UTF8.GetByteCount(reply.Data.GetRawText()) > 1024 * 1024)
+            throw new InvalidDataException("The original Main run could not be confirmed.");
+        var run = CerebralJson.Read<WorkflowRun>(reply.Data);
+        if (run.Id != admission.RunId || run.Submission is not { } submitted || submitted.RequestId != admission.RunId ||
+            submitted.ConversationId != origin.ConversationId || submitted.ProfileId != displayed.ProfileId ||
+            submitted.ProjectId != displayed.ProjectId || submitted.ParentRunId is not null ||
+            submitted.DefinitionId != ConversationControlClient.ChatDefinitionId ||
+            submitted.InitialHostOperation is not { } marker || marker.SchemaVersion != WorkflowInitialHostOperationContract.SchemaVersion ||
+            marker.HostRequestId != admission.RequestId || marker.EffectId != admission.EffectId ||
+            run.HostCommands is null || run.HostCommands.Any(item => item is null))
+            throw new InvalidDataException("The original Main run differs from its recorded owner admission.");
+        var originals = run.HostCommands.Where(item => item.RequestId == admission.RequestId).ToArray();
+        if (originals.Length != 1 || originals[0].EffectId != admission.EffectId || originals[0].IntentKey != receipt.IntentKey ||
+            originals[0].ClientIntentSha256 != receipt.ProposalSha256 || originals[0].IntentSha256 != admission.AdmissionSha256)
+            throw new InvalidDataException("The original Main entry differs from its feature receipt.");
+        if (admission.ProviderRuntime == "service")
+        {
+            ValidateOwnerInitialServiceRoot(run, originals[0], receipt, origin);
+            if (idle?.Matches(workspace) == true && idle.RunId != run.Id)
+            {
+                var previousReply = await read("jobs.workflow.get", new { id = idle.RunId }, bounded.Token);
+                if (!CanAdopt()) return false;
+                if (!previousReply.Success || previousReply.Data.ValueKind != JsonValueKind.Object ||
+                    System.Text.Encoding.UTF8.GetByteCount(previousReply.Data.GetRawText()) > 1024 * 1024)
+                    throw new InvalidDataException("The captured prior Main run could not be confirmed.");
+                var previous = CerebralJson.Read<WorkflowRun>(previousReply.Data);
+                if (previous.Id != idle.RunId || previous.Submission.ConversationId != origin.ConversationId ||
+                    previous.Submission.ProfileId != submitted.ProfileId || previous.Submission.ProjectId != submitted.ProjectId ||
+                    previous.Submission.ParentRunId is not null || previous.Submission.DefinitionId != ConversationControlClient.ChatDefinitionId ||
+                    previous.Status is not (WorkflowStatus.Completed or WorkflowStatus.Failed or WorkflowStatus.Cancelled) ||
+                    previous.Effect?.State == WorkflowEffectState.Unknown || submitted.ConversationSequence <= previous.Submission.ConversationSequence)
+                    throw new InvalidDataException("The returned service root does not advance the captured terminal Main run.");
+            }
+        }
+        var paths = await read("conversations.paths.get", new { id = origin.ConversationId }, bounded.Token);
+        if (!CanAdopt()) return false;
+        if (!paths.Success) throw new InvalidDataException("The accepted Main path owner could not be read.");
+        var saved = ConversationPathSnapshot.Read(paths.Data, origin.ConversationId);
+        if (saved.ProfileId != submitted.ProfileId || saved.ProjectId != submitted.ProjectId ||
+            submitted.ConversationSequence == 0 && saved.Initial?.FirstRequestId != run.Id)
+            throw new InvalidDataException("The recorded Main path owner differs from its actual initial admission.");
+        idle?.AllowObservedRoot(run.Id); // Only after actual root/context/entry/path proof, never a derived-ID hint.
+        var selected = await workspace.OpenRunSnapshotAsync(admission.RunId, CanAdopt, bounded.Token);
+        if (!CanAdopt() || selected.RunId != run.Id || selected.ConversationId != origin.ConversationId || selected.Run?.ProfileId != submitted.ProfileId)
+            throw new InvalidDataException("The original Main view was not adopted by its captured owner.");
+        if (ownerOperationPathPreparation is { } retained && retained.Paths.ConversationId == origin.ConversationId)
+        { retained.State.State = "accepted_owner_observed"; retained.State.DispatchAttempted = true; }
+        return true;
+    }
+    private static void ValidateOwnerInitialServiceRoot(WorkflowRun run, WorkflowHostCommandEntry entry,
+        PluginFeatureReceiptV1 receipt, LocalWorkerNativeFeatureOriginV1 origin)
+    {
+        // Main has no Conversation/Worker dependency. This closed DATA join is deliberately
+        // limited to the original native ROOT, not a provider instance or descendant frame.
+        var admission = receipt.Admission ?? throw new InvalidDataException("The original service admission is unavailable.");
+        var context = run.Submission.InitialHostOperation?.HostContext ?? throw new InvalidDataException("The original service context is unavailable.");
+        if (JsonSerializer.SerializeToUtf8Bytes(context).Length > WorkflowInitialHostOperationContract.MaximumContextBytes)
+            throw new InvalidDataException("The original service context exceeds its bound.");
+        OwnerServiceFields(context, ["schemaVersion", "executionShape", "mode", "mainConversationId", "rootRunId", "coordinateRequestId", "proposal", "target"]);
+        if (!OwnerServiceVersion(context) || OwnerServiceText(context, "executionShape", 64) != "service-command/1" ||
+            OwnerServiceText(context, "mode", 16) != "main" || OwnerServiceText(context, "mainConversationId", 128) != origin.ConversationId ||
+            OwnerServiceText(context, "rootRunId", 128) != run.Id)
+            throw new InvalidDataException("The service context is not the actual original Main root.");
+        var proposal = PluginFeatureContractV1.ReadProposal(context.GetProperty("proposal"));
+        if (proposal.ExpectedChat.ConversationId != origin.ConversationId || proposal.IntentKey != receipt.IntentKey ||
+            proposal.ProposalSha256 != receipt.ProposalSha256 || proposal.Requirement.ProviderRuntime != "service" ||
+            proposal.Requirement.ProviderId != admission.ProviderId || proposal.Requirement.Operation != admission.Operation ||
+            PluginFeatureInitialOperationIdentity.MainRunId(proposal) != run.Id ||
+            OwnerServiceText(context, "coordinateRequestId", 128) != PluginFeatureInitialOperationIdentity.CoordinateRequestId(proposal))
+            throw new InvalidDataException("The original service proposal differs from the returned Main root.");
+        var target = context.GetProperty("target");
+        OwnerServiceFields(target, ["providerId", "providerVersion", "providerGeneration", "providerFingerprint", "mappingSha256",
+            "commandId", "commandVersion", "inputSchemaSha256", "outputSchemaSha256"]);
+        var command = OwnerServiceText(target, "commandId", 256);
+        var commandVersion = target.GetProperty("commandVersion");
+        if (OwnerServiceText(target, "providerId", 100) != admission.ProviderId ||
+            OwnerServiceText(target, "providerVersion", 160) != admission.ProviderVersion ||
+            OwnerServiceText(target, "providerGeneration", 160) != admission.ProviderGeneration ||
+            !command.StartsWith(admission.ProviderId + ":", StringComparison.Ordinal) ||
+            commandVersion.ValueKind != JsonValueKind.Number || !commandVersion.TryGetInt32(out var version) || version is < 1 or > 65535 ||
+            OwnerServiceDigest(target, "inputSchemaSha256") != admission.Operation.InputSchemaSha256 ||
+            OwnerServiceDigest(target, "outputSchemaSha256") != admission.Operation.OutputSchemaSha256)
+            throw new InvalidDataException("The original service mapping differs from its admission.");
+        var fingerprint = OwnerServiceDigest(target, "providerFingerprint");
+        var mapping = OwnerServiceDigest(target, "mappingSha256");
+        var provenance = entry.HostProvenance ?? throw new InvalidDataException("The original service provenance is unavailable.");
+        if (JsonSerializer.SerializeToUtf8Bytes(provenance).Length > WorkflowHostCommandContract.MaximumProvenanceBytes)
+            throw new InvalidDataException("The original service provenance exceeds its bound.");
+        if (!provenance.TryGetProperty("schemaVersion", out var provenanceSchema) || !provenanceSchema.TryGetInt32(out var provenanceVersion))
+            throw new InvalidDataException("The original service provenance version is invalid.");
+        string[] provenanceFields = ["schemaVersion", "providerRuntime", "providerId", "providerVersion", "providerGeneration", "providerFingerprint",
+            "operation", "targetKind", "targetId", "targetVersion", "mappingSha256", "outputSchema", "consumerRuntime", "consumerId", "mainConversationId", "hostOperation"];
+        if (provenanceVersion == 2)
+        {
+            OwnerServiceFields(provenance, [.. provenanceFields, "ownerAdmission"]);
+            ValidateOwnerRecoveryEvidence(provenance.GetProperty("ownerAdmission"), proposal);
+        }
+        else
+        {
+            if (provenanceVersion != 1) throw new InvalidDataException("Unsupported original service provenance version.");
+            OwnerServiceFields(provenance, provenanceFields);
+        }
+        var hostOperation = provenance.GetProperty("hostOperation");
+        OwnerServiceFields(hostOperation, ["executionShape", "nativeInputSchemaSha256", "nativeOutputSchemaSha256"]);
+        if (OwnerServiceText(provenance, "providerRuntime", 16) != "service" ||
+            OwnerServiceText(provenance, "providerId", 100) != admission.ProviderId ||
+            OwnerServiceText(provenance, "providerVersion", 160) != admission.ProviderVersion ||
+            OwnerServiceText(provenance, "providerGeneration", 160) != admission.ProviderGeneration ||
+            OwnerServiceDigest(provenance, "providerFingerprint") != fingerprint || OwnerServiceDigest(provenance, "mappingSha256") != mapping ||
+            OwnerServiceText(provenance, "targetKind", 32) != "workflow-command" || OwnerServiceText(provenance, "targetId", 256) != command ||
+            provenance.GetProperty("targetVersion").ValueKind != JsonValueKind.Number ||
+            !provenance.GetProperty("targetVersion").TryGetInt32(out var retainedVersion) || retainedVersion != version ||
+            OwnerServiceText(provenance, "consumerRuntime", 16) != "desktop" || OwnerServiceText(provenance, "consumerId", 100) != origin.PluginId ||
+            OwnerServiceText(provenance, "mainConversationId", 128) != origin.ConversationId ||
+            OwnerServiceText(hostOperation, "executionShape", 64) != "owned-main-service-command/1" ||
+            OwnerServiceDigest(hostOperation, "nativeInputSchemaSha256") != admission.Operation.InputSchemaSha256 ||
+            OwnerServiceDigest(hostOperation, "nativeOutputSchemaSha256") != admission.Operation.OutputSchemaSha256 ||
+            PluginFeatureContractV1.ComputeSchemaSha256(provenance.GetProperty("outputSchema")) != admission.Operation.OutputSchemaSha256)
+            throw new InvalidDataException("The retained service provenance differs from the original root.");
+        var operation = provenance.GetProperty("operation");
+        OwnerServiceFields(operation, ["id", "contractId", "version", "inputSchemaSha256", "outputSchemaSha256"]);
+        if (OwnerServiceText(operation, "id", 128) != admission.Operation.Id || OwnerServiceText(operation, "contractId", 128) != admission.Operation.ContractId ||
+            operation.GetProperty("version").ValueKind != JsonValueKind.Number || !operation.GetProperty("version").TryGetInt32(out var operationVersion) ||
+            operationVersion != admission.Operation.Version || OwnerServiceDigest(operation, "inputSchemaSha256") != admission.Operation.InputSchemaSha256 ||
+            OwnerServiceDigest(operation, "outputSchemaSha256") != admission.Operation.OutputSchemaSha256)
+            throw new InvalidDataException("The retained service operation differs from its receipt.");
+    }
+    private static void OwnerServiceFields(JsonElement value, string[] names)
+    {
+        if (value.ValueKind != JsonValueKind.Object) throw new InvalidDataException("The service metadata must be a closed object.");
+        var fields = value.EnumerateObject().Select(field => field.Name).ToArray();
+        if (fields.Length != names.Length || fields.Distinct(StringComparer.Ordinal).Count() != fields.Length ||
+            fields.Except(names, StringComparer.Ordinal).Any()) throw new InvalidDataException("The service metadata contains ambiguous or unsupported fields.");
+    }
+    private static bool OwnerServiceVersion(JsonElement value) => value.GetProperty("schemaVersion").ValueKind == JsonValueKind.Number &&
+        value.GetProperty("schemaVersion").TryGetInt32(out var version) && version == 1;
+    private static string OwnerServiceText(JsonElement value, string name, int maximum)
+    {
+        var field = value.GetProperty(name);
+        if (field.ValueKind != JsonValueKind.String || field.GetString() is not { } text || string.IsNullOrWhiteSpace(text) ||
+            text.Length > maximum || text.Any(char.IsControl)) throw new InvalidDataException("The original service metadata has invalid text.");
+        _ = new System.Text.UTF8Encoding(false, true).GetByteCount(text); return text;
+    }
+    private static string OwnerServiceDigest(JsonElement value, string name)
+    {
+        var digest = OwnerServiceText(value, name, 64);
+        if (digest.Length != 64 || digest.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+            throw new InvalidDataException("The original service metadata digest is invalid.");
+        return digest;
+    }
+    private static InitialOwnerPathPreparation OwnerPathPreparation(FreshChatPreparation prepared) => new(
+        prepared.Draft.ConversationId, prepared.Request.RequestId, prepared.ProfileId, prepared.ProfileRevision,
+        prepared.ProjectId, prepared.WorkingDirectory, prepared.Grants);
+    private static object FreshChatInitialTuple(FreshChatPreparation prepared) => InitialOwnerPathTuple(OwnerPathPreparation(prepared));
+    private static object InitialOwnerPathTuple(InitialOwnerPathPreparation prepared) => new
+    {
+        firstRequestId = prepared.FirstRequestId, profileId = prepared.ProfileId,
         expectedProfileRevision = prepared.ProfileRevision, projectId = prepared.ProjectId,
         workingDirectory = prepared.WorkingDirectory
     };
 
-    private static bool InitialChatReadbackMatches(JsonElement value, FreshChatPreparation prepared, bool acceptedOwner = false)
+    private static bool InitialChatReadbackMatches(JsonElement value, FreshChatPreparation prepared, bool acceptedOwner = false) =>
+        OwnerPathReadbackMatches(value, OwnerPathPreparation(prepared), acceptedOwner);
+    private static bool OwnerPathReadbackMatches(JsonElement value, InitialOwnerPathPreparation prepared, bool acceptedOwner = false)
     {
         if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Select(x => x.Name).Distinct(StringComparer.Ordinal).Count() != value.EnumerateObject().Count()) return false;
         bool Text(JsonElement item, string name, string? expected) => item.TryGetProperty(name, out var actual) &&
             (expected is null ? actual.ValueKind == JsonValueKind.Null :
                 actual.ValueKind == JsonValueKind.String && actual.GetString() == expected);
-        if (!Text(value, "id", prepared.Draft.ConversationId) || !Text(value, "profileId", prepared.ProfileId) ||
+        if (!Text(value, "id", prepared.ConversationId) || !Text(value, "profileId", prepared.ProfileId) ||
             !Text(value, "projectId", prepared.ProjectId) || !Text(value, "root", prepared.WorkingDirectory) ||
             !Text(value, "rootState", acceptedOwner ? prepared.WorkingDirectory is null ? "unbound" : "bound" : "prepared") ||
             !Text(value, "initialState", acceptedOwner ? "accepted" : "prepared") ||
             !value.TryGetProperty("revision", out var revision) || revision.ValueKind != JsonValueKind.Number || !revision.TryGetInt64(out var number) || (acceptedOwner ? number < 1 : number != 1) ||
             !value.TryGetProperty("initial", out var initial) || initial.ValueKind != JsonValueKind.Object ||
             initial.EnumerateObject().Count() != 5 ||
-            !Text(initial, "firstRequestId", prepared.Request.RequestId) || !Text(initial, "profileId", prepared.ProfileId) ||
+            !Text(initial, "firstRequestId", prepared.FirstRequestId) || !Text(initial, "profileId", prepared.ProfileId) ||
             !Text(initial, "projectId", prepared.ProjectId) || !Text(initial, "workingDirectory", prepared.WorkingDirectory) ||
             !initial.TryGetProperty("expectedProfileRevision", out var expected) || expected.ValueKind != JsonValueKind.Number || !expected.TryGetInt32(out var profileRevision) ||
             profileRevision != prepared.ProfileRevision) return false;
@@ -282,6 +697,28 @@ public sealed partial class OrchestratorWindow
             if (TryConversationProfile() is not { } profile || profile.Id != prepared.ProfileId || profile.Revision != prepared.ProfileRevision)
                 throw new InvalidOperationException("The first request's persisted profile changed. Start a new chat.");
         }
+        var state = new InitialOwnerPathState { SaveAttempted = freshChatAuthoritySaveAttempted,
+            DispatchAttempted = freshChatInitialDispatchAttempted, State = freshChatAuthorityState, PreparedRevision = freshChatPreparedRevision };
+        void Publish()
+        {
+            if (!ReferenceEquals(freshChatPreparation, prepared)) return;
+            freshChatAuthoritySaveAttempted = state.SaveAttempted; freshChatInitialDispatchAttempted = state.DispatchAttempted;
+            freshChatAuthorityState = state.State; freshChatPreparedRevision = state.PreparedRevision;
+        }
+        // This is the SAME real retained human request, not a synthetic plugin or JSON
+        // approval. Captured-only DATA reserved no Initial, so it cannot lock this chat.
+        var recoveryRow = await ReadRecoveryRowAsync(prepared.Draft.ConversationId, Current, token);
+        ProfileCurrent();
+        if (recoveryRow is { AuthorityState: "captured-only" } ||
+            state.SaveAttempted && recoveryRow is { AuthorityState: "initial", PreparationCaptureEntry: null })
+            await PrepareCapturedPathAuthorityAsync(OwnerPathPreparation(prepared), state, recoveryRow!, null,
+                Current, ProfileCurrent, Publish, null, token);
+        else await EnsureInitialOwnerPathAuthorityAsync(OwnerPathPreparation(prepared), state, Current, ProfileCurrent, Publish, token);
+    }
+
+    private async Task EnsureInitialOwnerPathAuthorityAsync(InitialOwnerPathPreparation prepared, InitialOwnerPathState state,
+        Action Current, Action ProfileCurrent, Action Publish, CancellationToken token)
+    {
         Current();
         using var captured = nativePreferenceCommandOverride is null ? CreateIndependentClient() : null;
         var command = NativePreferenceCommand(captured);
@@ -289,32 +726,32 @@ public sealed partial class OrchestratorWindow
         bounded.CancelAfter(TimeSpan.FromSeconds(15));
         async Task<bool> Read()
         {
-            var reply = await command("conversations.paths.get", new { id = prepared.Draft.ConversationId }, bounded.Token);
+            var reply = await command("conversations.paths.get", new { id = prepared.ConversationId }, bounded.Token);
             Current();
             if (!reply.Success) return false;
-            if (InitialChatReadbackMatches(reply.Data, prepared, acceptedOwner: true))
+            if (OwnerPathReadbackMatches(reply.Data, prepared, acceptedOwner: true))
             {
-                freshChatInitialDispatchAttempted = true;
-                freshChatAuthorityState = "accepted_owner_observed";
+                state.DispatchAttempted = true;
+                state.State = "accepted_owner_observed"; Publish();
                 return true;
             }
-            if (!InitialChatReadbackMatches(reply.Data, prepared)) return false;
+            if (!OwnerPathReadbackMatches(reply.Data, prepared)) return false;
             ProfileCurrent();
-            freshChatPreparedRevision = 1; freshChatAuthorityState = "prepared"; return true;
+            state.PreparedRevision = 1; state.State = "prepared"; Publish(); return true;
         }
         try
         {
             // An uncertain earlier attempt is read first. Only an explicit retry can reach this method again.
-            if (freshChatAuthoritySaveAttempted && await Read()) return;
+            if (state.SaveAttempted && await Read()) return;
             ProfileCurrent();
-            freshChatAuthoritySaveAttempted = true;
-            freshChatAuthorityState = "held";
+            state.SaveAttempted = true;
+            state.State = "held"; Publish();
             try
             {
                 var reply = await command("conversations.paths.save", new
                 {
-                    id = prepared.Draft.ConversationId, expectedRevision = 0,
-                    grants = prepared.Grants, initial = FreshChatInitialTuple(prepared)
+                    id = prepared.ConversationId, expectedRevision = 0,
+                    grants = prepared.Grants, initial = InitialOwnerPathTuple(prepared)
                 }, bounded.Token);
                 Current();
                 if (!reply.Success) throw new InvalidOperationException("The initial path preparation was refused.");
@@ -334,7 +771,7 @@ public sealed partial class OrchestratorWindow
         }
         catch
         {
-            freshChatAuthorityState = "held"; freshChatPreparedRevision = null;
+            state.State = "held"; state.PreparedRevision = null; Publish();
             throw;
         }
     }

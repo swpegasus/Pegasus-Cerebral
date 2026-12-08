@@ -1,6 +1,10 @@
 using System.Runtime.ExceptionServices;
+using System.Text.Json;
+using Cerebral.Contracts;
+using Cerebral.Contracts.Context;
 using Cerebral.Contracts.Models;
 using Cerebral.Contracts.Workflows;
+using Cerebral.Core;
 
 namespace Cerebral.Worker;
 
@@ -13,6 +17,51 @@ internal sealed class WorkflowGenerationCleanup
     private Exception? primaryException, cleanupException;
     private IRegisteredNativeReadinessFailure? readinessFailure, knownReadinessFailure, unconfirmedReadinessFailure;
     private int generationInvoked;
+    private IRegisteredNativeWorkflowPreparation? rejectionPreparation;
+    private IPreparedModelGeneration? rejectionOwner;
+    private ModelGenerationResult? rejectionResult;
+    private WorkerWorkflowEffects.GenerationData? rejectionProjection;
+    private ContextWindow? rejectionWindow;
+    private bool preparationSettled, readinessSettled;
+
+    // Capture the actual returned object before host-only PromptCache normalization. Equal-looking
+    // external results cannot acquire the native instance's private proof.
+    internal void CaptureGeneration(IPreparedModelGeneration prepared, ModelGenerationResult actual,
+        WorkerWorkflowEffects.GenerationData projection, ContextWindow? window)
+    {
+        rejectionOwner = prepared;
+        rejectionPreparation = prepared as IRegisteredNativeWorkflowPreparation;
+        rejectionResult = actual;
+        rejectionProjection = projection; rejectionWindow = window;
+    }
+
+    internal bool CanClassifyKnownOutputRejection(WorkflowCommandResult result, CancellationToken token)
+    {
+        if (!preparationSettled || !readinessSettled || token.IsCancellationRequested ||
+            PrimaryException is not null || CleanupUnconfirmed || ReadinessFailure is not null ||
+            result.State != WorkflowEffectState.Unknown || rejectionPreparation is null ||
+            rejectionResult is not { Finish: ModelGenerationFinish.Unknown, Text.Length: 0 } actual ||
+            rejectionProjection is not { OutputOmitted: false, Context.Status: ContextProjectionStatus.Ready } projection ||
+            rejectionWindow is null || projection.Context.ContextRevision != rejectionWindow.Revision ||
+            projection.Context.ExclusionRevision != rejectionWindow.ExclusionRevision ||
+            projection.Context.Metadata != projection.Prepared ||
+            projection.Generation != (actual with { PromptCache = null }) ||
+            result.Error != actual.Error || result.Data is not { } data ||
+            !JsonElement.DeepEquals(data, CerebralJson.Element(projection)))
+            return false;
+        try
+        {
+            var observation = rejectionPreparation.Observe();
+            return observation is { GenerationInvoked: true, LifetimeSettled: true,
+                CleanupUnconfirmed: false, PublisherFailureType: null,
+                RegistryCleanup: { GenerationStarted: true, LogicalRetirement: true, DelegatedDisposeReturned: true } } &&
+                observation.Metadata == projection.Prepared &&
+                observation.Binding.InstanceId == projection.Prepared.InstanceId &&
+                observation.OutputRejection?.Matches(actual, projection.Prepared) == true;
+        }
+        catch (Exception error) when (Ordinary(error))
+        { RecordPrimary(error); return false; }
+    }
 
     internal Exception? PrimaryException => Volatile.Read(ref primaryException);
     internal Exception? CleanupException => Volatile.Read(ref cleanupException);
@@ -135,7 +184,7 @@ internal sealed class WorkflowGenerationCleanup
 
     internal WorkflowCommandResult DisposeReadiness(IDisposable? readiness, WorkflowCommandResult result)
     {
-        try { readiness?.Dispose(); }
+        try { readiness?.Dispose(); readinessSettled = true; }
         catch (Exception error) when (Ordinary(error)) { RecordCleanup(error); }
         return Apply(result);
     }
@@ -155,7 +204,11 @@ internal sealed class WorkflowGenerationCleanup
         }
         finally
         {
-            try { await prepared.DisposeAsync().ConfigureAwait(false); }
+            try
+            {
+                await prepared.DisposeAsync().ConfigureAwait(false);
+                if (ReferenceEquals(prepared, rejectionOwner)) preparationSettled = true;
+            }
             catch (Exception error) when (Ordinary(error))
             {
                 if (!ObserveCleanup(error)) RecordCleanup(error);

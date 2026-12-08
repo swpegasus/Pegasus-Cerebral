@@ -22,30 +22,29 @@ internal static class AttachExistingStartup
         var hasSemantic = args.Contains(semanticFlag, StringComparer.Ordinal);
         if (hasObservation && hasSemantic)
             throw new ArgumentException("Choose either layout-only observation or semantic Main control, never both.");
-        if (hasSemantic && (args.Length is not (7 or 9 or 13) || args[^1] != semanticFlag ||
+        if (hasSemantic && (args.Length is not (13 or 15 or 19) || args[^1] != semanticFlag ||
             args.Count(x => x == semanticFlag) != 1))
             throw new ArgumentException("Place --main-semantic-control once, after the complete existing-Worker attachment and optional Configuration state.");
-        if (hasObservation && (args.Length is not (7 or 9 or 13) || args[^1] != observationFlag ||
+        if (hasObservation && (args.Length is not (13 or 15 or 19) || args[^1] != observationFlag ||
             args.Count(x => x == observationFlag) != 1))
             throw new ArgumentException("Place --input-guidance-layout-control once, after the complete existing-Worker attachment and optional Configuration state.");
         var attachmentArguments = hasObservation || hasSemantic ? args[..^1] : args;
         var hasConfiguration = attachmentArguments.Contains("--configuration-state", StringComparer.Ordinal);
-        if (hasConfiguration && (attachmentArguments.Length is not (8 or 12) || attachmentArguments[6] != "--configuration-state"))
+        if (hasConfiguration && (attachmentArguments.Length is not (14 or 18) || attachmentArguments[12] != "--configuration-state"))
             throw new ArgumentException("Use the existing Worker binding, optional Configuration state, optional Configuration entry/hash pair, then one control-mode flag.");
-        if (attachmentArguments.Length == 12 && (attachmentArguments[8] != "--configuration-entry" || attachmentArguments[10] != "--configuration-entry-sha256"))
+        if (attachmentArguments.Length == 18 && (attachmentArguments[14] != "--configuration-entry" || attachmentArguments[16] != "--configuration-entry-sha256"))
             throw new ArgumentException("Place --configuration-entry ENTRY --configuration-entry-sha256 SHA256 after Configuration state.");
-        var worker = ExistingWorkerDesktopOptions.FromArguments(hasConfiguration ? attachmentArguments[..6] : attachmentArguments)
+        var worker = ExistingWorkerDesktopOptions.FromArguments(hasConfiguration ? attachmentArguments[..12] : attachmentArguments)
             ?? throw new ArgumentException("An explicit existing Worker binding is required for private desktop startup.");
-        var configuration = hasConfiguration ? ValidateConfigurationState(worker, attachmentArguments[7]) : null;
-        var entry = attachmentArguments.Length == 12
-            ? ConfigurationLaunchEntry.Parse(attachmentArguments[9], attachmentArguments[11]) : null;
+        var configuration = hasConfiguration ? ValidateConfigurationState(worker, attachmentArguments[13]) : null;
+        var entry = attachmentArguments.Length == 18
+            ? ConfigurationLaunchEntry.Parse(attachmentArguments[15], attachmentArguments[17]) : null;
         return new(worker, configuration, hasObservation, hasSemantic, entry);
     }
 
     private static string ValidateConfigurationState(ExistingWorkerDesktopOptions worker, string directory)
     {
-        var target = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", worker.Endpoint.PipeName,
-            worker.Endpoint.InstanceId, worker.WorkerDataDirectory, directory, worker.InstallationId])!;
+        var target = worker.WithDesktopState(directory);
         if (ScopedFilePolicy.IsWithin(target.DesktopDataDirectory, worker.DesktopDataDirectory) ||
             ScopedFilePolicy.IsWithin(worker.DesktopDataDirectory, target.DesktopDataDirectory))
             throw new ArgumentException("Configuration state must be separate from this private interface's state.");
@@ -54,12 +53,17 @@ internal static class AttachExistingStartup
 
     // This route never calls SourceLocalStartup, discovery, Worker startup or model preparation.
     internal static OrchestratorWindow CreateWindow(ExistingWorkerDesktopOptions options, string? configurationState = null,
-        ConfigurationLaunchEntry? configurationEntry = null)
+        ConfigurationLaunchEntry? configurationEntry = null) =>
+        throw new InvalidOperationException("Attached Main requires its original Worker owner capture before creating a window.");
+
+    internal static OrchestratorWindow CreateWindow(ExistingWorkerDesktopOptions options, ExistingWorkerOwnerCapture capture,
+        string? configurationState = null, ConfigurationLaunchEntry? configurationEntry = null)
     {
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(capture);
         // Internal callers share the same admission checks as the command-line boundary.
-        options = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", options.Endpoint.PipeName,
-            options.Endpoint.InstanceId, options.WorkerDataDirectory, options.DesktopDataDirectory, options.InstallationId])!;
+        options = ExistingWorkerDesktopOptions.FromArguments(options.ToArguments())!;
+        capture.RequireOptions(options);
         if (configurationState is not null) configurationState = ValidateConfigurationState(options, configurationState);
         if (configurationEntry is not null && configurationState is null)
             throw new ArgumentException("Configuration entry requires explicit Configuration state.");
@@ -71,9 +75,10 @@ internal static class AttachExistingStartup
         var paths = DesktopInstancePaths.UseAttachedExisting(desktop, AppContext.BaseDirectory);
         var window = new OrchestratorWindow(new DesktopPluginCatalog(Path.Combine(desktop, "Plugins", "Desktop")),
             paths.PluginDataDirectory, composerDraftPaths: paths, attachedComposerStartup: options);
-        window.UseExistingLocalWorker(options.Endpoint, options.WorkerDataDirectory, options.InstallationId, configurationState);
+        window.UseExistingLocalWorker(options, capture, configurationState);
         if (configurationEntry is not null)
             window.ConfigureConfigurationLaunch(options, configurationState ?? throw new ArgumentException("Configuration entry requires explicit Configuration state."), configurationEntry);
+        DevelopmentModeBranding.Apply(window);
         return window;
     }
 
@@ -81,6 +86,10 @@ internal static class AttachExistingStartup
     {
         var parsed = ParseOptions(args);
         var options = parsed.Worker;
+        if (Application.Current is not null || SynchronizationContext.Current is System.Windows.Threading.DispatcherSynchronizationContext)
+            throw new InvalidOperationException("Original Worker capture must run before WPF application and dispatcher-context initialization.");
+        // Capture once before singleton activation, preferences or UI composition. Reconnects reuse it.
+        using var capture = ExistingWorkerOwnerCapture.CaptureAsync(options, CancellationToken.None).GetAwaiter().GetResult();
         using var instance = new DesktopApplicationInstance(options.GetApplicationId("Orchestrator"), options.ApplicationIdentity);
         if (!instance.IsPrimary)
         {
@@ -120,7 +129,7 @@ internal static class AttachExistingStartup
                 try
                 {
                     splash.SetProgress("Interface · Loading the selected private workspace…");
-                    window = CreateWindow(options, parsed.ConfigurationState, parsed.ConfigurationEntry);
+                    window = CreateWindow(options, capture, parsed.ConfigurationState, parsed.ConfigurationEntry);
                     window.Closed += (_, _) =>
                     {
                         if (ShowEarlyWindowCloseFailure(splash, replacingSplash, startupFailureShown,

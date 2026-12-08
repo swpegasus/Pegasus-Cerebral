@@ -137,12 +137,22 @@ public sealed partial class CollaborationStore
         return command.ExecuteScalar() is string payload ? Deserialize<WorkflowRun>(payload) : null;
     }
 
-    private static bool IsOwnerMain(WorkflowRun run) =>
-        run.Submission.ParentRunId is null &&
-        (run.Submission.Caller is null or { Kind: EventActorKind.User }) &&
-        run.Submission.DefinitionId == ConversationWorkflowContract.DefinitionId &&
-        // Only these owner-Main editions share the qualified owned-coordination source contract.
-        // The coordinator target retains its separate exact built-in workflow binding.
-        run.Submission.DefinitionVersion is ConversationWorkflowContract.DefinitionVersion or
-            "1.0.2-generic-context.1" or "1.0.3-tool-context.1";
+    // The target edition follows the saved Main source, not the target's requested version.
+    // Earlier qualified sources retain the built-in target; the new native owner is exact.
+    internal static string? ExpectedOwnedCoordinatorVersion(WorkflowRun source)
+    {
+        var submission = source.Submission;
+        if (submission.ParentRunId is not null ||
+            submission.DefinitionId != ConversationWorkflowContract.DefinitionId ||
+            submission.Caller is not (null or { Kind: EventActorKind.User }))
+            return null;
+        const string repair = "1.0.9-structured-rejection-repair.1";
+        if (submission.DefinitionVersion == repair)
+            return submission.Caller is { Id: "owner" } ? repair : null;
+        return submission.DefinitionVersion is ConversationWorkflowContract.DefinitionVersion or
+            "1.0.2-generic-context.1" or "1.0.3-tool-context.1"
+            ? ConversationWorkflowContract.DefinitionVersion : null;
+    }
+
+    private static bool IsOwnerMain(WorkflowRun run) => ExpectedOwnedCoordinatorVersion(run) is not null;
 }

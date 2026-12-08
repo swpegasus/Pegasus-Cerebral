@@ -7,9 +7,16 @@ using Cerebral.Core;
 
 namespace Cerebral.Worker;
 
+// Worker-private evidence follows only the actual retained native preparation. It is never
+// serialized, inferred from Error, or supplied by a remote/generic adapter.
+internal interface INativeOutputRejectionSource
+{
+    LlamaPreparedReasoningGeneration.OutputRejectionProof? ObserveOutputRejection();
+}
+
 /// <summary>One immutable, measured chat request. Adopted callbacks remain terminal-only;
 /// an optional public-channel draft is provisional. Provider reasoning is never forwarded.</summary>
-internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneration, IProviderGenerationTelemetry, IBoundGenerationDraft
+internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneration, IProviderGenerationTelemetry, IBoundGenerationDraft, INativeOutputRejectionSource
 {
     internal static ModelAdapterDescriptor Adapter { get; } = new("llama.cpp.prepared.reasoning.text", "1.0.0",
         Array.AsReadOnly(new[] { "text" }), SupportsReasoning: true);
@@ -23,7 +30,31 @@ internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneratio
     private readonly GenerationDraftChannel draft = new();
     private JsonElement body;
     private Task<ModelGenerationResult>? generation;
-    private bool disposed;
+    private bool disposed, disposalCompleted, prematureDisposal;
+    private CancellationToken invocationToken;
+    private OutputRejectionProof? outputRejection;
+
+    internal sealed class OutputRejectionProof
+    {
+        private readonly LlamaPreparedReasoningGeneration owner;
+        private readonly ModelGenerationResult result;
+        internal OutputRejectionProof(LlamaPreparedReasoningGeneration owner, ModelGenerationResult result)
+        { this.owner = owner; this.result = result; }
+        internal bool Matches(ModelGenerationResult candidate, PreparedModelMetadata metadata)
+        {
+            lock (owner.gate)
+                return ReferenceEquals(owner.outputRejection, this) && ReferenceEquals(result, candidate) &&
+                    owner.Metadata == metadata && owner.generation?.IsCompletedSuccessfully == true &&
+                    owner.disposalCompleted && !owner.prematureDisposal && !owner.invocationToken.IsCancellationRequested;
+        }
+    }
+
+    public OutputRejectionProof? ObserveOutputRejection()
+    {
+        lock (gate)
+            return generation?.IsCompletedSuccessfully == true && disposalCompleted &&
+                outputRejection is { } proof && proof.Matches(generation.Result, Metadata) ? proof : null;
+    }
     public PreparedModelMetadata Metadata { get; }
     private Action<ProviderGenerationMeasurement>? telemetryObserver;
     public void SetTelemetryObserver(Action<ProviderGenerationMeasurement>? observer) => telemetryObserver = observer;
@@ -107,7 +138,7 @@ internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneratio
             ObjectDisposedException.ThrowIf(disposed, this);
             if (generation is not null) throw new InvalidOperationException("A prepared generation can be used only once.");
             done = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            generation = done.Task;
+            generation = done.Task; invocationToken = cancellationToken;
             draft.Start();
         }
         _ = CompleteGenerationAsync(done, onText, cancellationToken);
@@ -129,6 +160,7 @@ internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneratio
         using var intent = CancellationTokenSource.CreateLinkedTokenSource(token, disposal.Token);
         using var transport = new CancellationTokenSource();
         var acknowledged = 0; var sent = false; var rejected = false;
+        var jsonRejected = false; var nativeCleanupConfirmed = false;
         var visible = new StringBuilder();
         ModelGenerationResult result = new(ModelGenerationFinish.Unknown, "", Error: "Reasoning stream ended without a terminal receipt and usage.");
         using var cancel = intent.Token.Register(() =>
@@ -242,7 +274,7 @@ internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneratio
                         result = result with { Finish = ModelGenerationFinish.Unknown, Error = "Reasoning input count changed between preparation and generation; output was not adopted." };
                     else if (generated > Metadata.CombinedGenerationBudget)
                         result = result with { Finish = ModelGenerationFinish.Unknown, Error = "Reasoning output exceeded the prepared combined generation cap; output was not adopted." };
-                    else if (outcome == ModelGenerationFinish.Stop) ValidateVisible(visible.ToString(), requireJson);
+                    else if (outcome == ModelGenerationFinish.Stop) ValidateVisible(visible.ToString(), requireJson, () => jsonRejected = true);
                 }
             }
         }
@@ -268,6 +300,7 @@ internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneratio
             else if (intent.IsCancellationRequested)
                 result = result with { Finish = ModelGenerationFinish.Cancelled, CancellationConfirmed = true, Error = null };
             slot.Dispose(); body = default;
+            nativeCleanupConfirmed = confirmed && !intent.IsCancellationRequested;
         }
         // The adopted callback still waits for confirmed idle; drafts never adopt an action.
         if (result.Finish == ModelGenerationFinish.Stop && intent.IsCancellationRequested)
@@ -277,6 +310,11 @@ internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneratio
         if (result.Finish != ModelGenerationFinish.Stop || result.Error is not null) result = result with { Text = "" };
         draft.Complete(result.Finish == ModelGenerationFinish.Stop && result.Error is null);
         if (result.Finish == ModelGenerationFinish.Stop && result.Error is null) onText?.Invoke(result.Text);
+        // Mint only after the exact rejection branch and successful native finalization.
+        // Normal post-terminal disposal must still finish before this proof is observable.
+        if (jsonRejected && nativeCleanupConfirmed && !intent.IsCancellationRequested &&
+            result.Finish == ModelGenerationFinish.Unknown && result.Text.Length == 0)
+            lock (gate) { if (!prematureDisposal) outputRejection = new(this, result); }
         return result;
     }
 
@@ -290,23 +328,52 @@ internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneratio
                 throw new LlamaProtocolException("Reasoning frame contained duplicated fields.");
     }
 
-    private static void ValidateVisible(string text, bool requireJson)
+    private static void ValidateVisible(string text, bool requireJson, Action jsonRejected)
     {
         if (string.IsNullOrWhiteSpace(text)) throw new LlamaProtocolException("Reasoning completed without visible content; verify template separation.");
         if (text.Contains("<think>", StringComparison.OrdinalIgnoreCase) || text.Contains("</think>", StringComparison.OrdinalIgnoreCase))
             throw new LlamaProtocolException("Reasoning returned unseparated tagged content; output was not adopted.");
         if (requireJson)
         {
-            try
+            JsonDocument document;
+            try { document = JsonDocument.Parse(text); }
+            catch (JsonException error)
             {
-                using var document = JsonDocument.Parse(text);
-                if (document.RootElement.ValueKind != JsonValueKind.Object) throw new JsonException();
+                jsonRejected();
+                throw JsonRejection(text.Length, JsonValueKind.Undefined, error.LineNumber, error.BytePositionInLine);
+            }
+            using (document)
+            {
+                if (document.RootElement.ValueKind != JsonValueKind.Object)
+                {
+                    jsonRejected();
+                    throw JsonRejection(text.Length, document.RootElement.ValueKind);
+                }
                 // JSON escaping must not hide tagged reasoning inside an otherwise valid action.
                 if (HasTaggedContent(document.RootElement))
                     throw new LlamaProtocolException("Reasoning returned tagged content inside its structured action; output was not adopted.");
             }
-            catch (JsonException) { throw new LlamaProtocolException("Reasoning did not return one structured JSON object; output was not adopted."); }
         }
+    }
+
+    private static LlamaProtocolException JsonRejection(int visibleLength, JsonValueKind rootKind,
+        long? line = null, long? position = null)
+    {
+        // ValidateVisible is reached only after native Stop and valid usage/count/budget evidence.
+        // Closed values and three nonnegative numbers bound this suffix below 256 characters.
+        // Never retain JsonException.Message/Path: either can disclose rejected model content.
+        static string Number(long? value) => value is >= 0
+            ? value.Value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "na";
+        var root = rootKind switch
+        {
+            JsonValueKind.Array => "array", JsonValueKind.String => "string", JsonValueKind.Number => "number",
+            JsonValueKind.True => "true", JsonValueKind.False => "false", JsonValueKind.Null => "null",
+            _ => "unknown"
+        };
+        var reason = rootKind == JsonValueKind.Undefined ? "parse" : "non-object";
+        var suffix = FormattableString.Invariant(
+            $" [json-rejection/1 reason={reason} root={root} nativeFinish=stop utf16Length={visibleLength} line={Number(line)} byte={Number(position)}]");
+        return new LlamaProtocolException("Reasoning did not return one structured JSON object; output was not adopted." + suffix);
     }
 
     private static bool HasTaggedContent(JsonElement value) => value.ValueKind switch
@@ -326,10 +393,12 @@ internal sealed class LlamaPreparedReasoningGeneration : IPreparedModelGeneratio
         lock (gate)
         {
             if (disposed) return;
+            prematureDisposal |= generation is { IsCompleted: false };
             disposed = true; disposal.Cancel(); active = generation;
         }
         draft.Complete(accepted: false);
         try { if (active is not null) await active; }
         finally { slot.Dispose(); body = default; disposal.Dispose(); }
+        lock (gate) disposalCompleted = true;
     }
 }

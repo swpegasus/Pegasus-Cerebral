@@ -50,19 +50,51 @@ public sealed partial class DesktopPluginRuntime
         RequireOwner(); cancellationToken.ThrowIfCancellationRequested();
         if (activationUpdateDepth != 0 || changingContributions || loadingDepth != 0)
             throw new InvalidOperationException("A native activation or construction is already in progress in this owner.");
-        using var update = catalog.BeginActivationUpdate(manifestPath);
-        var previous = update.Previous;
+        DesktopPluginInfo previous;
+        PublicationPreparation capturedCandidate;
+        string previousState;
+        string previousFingerprint;
+        using (var observation = catalog.TryBeginObservation() ?? throw DesktopPluginPublicationLease.Busy())
+        {
+            var candidateManifest = catalog.Inspect(manifestPath);
+            previous = catalog.List().SingleOrDefault(item => item.Id == candidateManifest.Id)
+                ?? throw new DirectoryNotFoundException("Install the native plugin before applying an update.");
+            previousState = catalog.ActivationSelectionState(previous.Id);
+            previousFingerprint = Cerebral.Core.NativeDesktopPluginPackage.ComputeFingerprint(previous.ManifestPath, cancellationToken);
+            capturedCandidate = CapturePublicationPreparation(manifestPath, previous.Enabled || enableCandidate, cancellationToken);
+        }
         if (previous.Enabled && !LoadedExact(previous))
             throw new InvalidOperationException("The previous selected native package is not working in this owner. Refresh and inspect it before attempting a hot update.");
         var affected = UpdateClosure(previous.Id);
-        using var candidateAdmission = reservedAdmission ?? (previous.Enabled || enableCandidate ? ReserveForPublication(manifestPath, true) : null);
+        using var candidateAdmission = reservedAdmission ?? (previous.Enabled || enableCandidate ?
+            await ReserveForPublicationAsync(manifestPath, true, cancellationToken) : null);
         var actualFingerprint = candidateAdmission?.CandidateFingerprint(previous.Id) ??
-            Cerebral.Core.NativeDesktopPluginPackage.ComputeFingerprint(manifestPath);
+            Cerebral.Core.NativeDesktopPluginPackage.ComputeFingerprint(manifestPath, cancellationToken);
         if (expectedFingerprint is not null && actualFingerprint != expectedFingerprint)
             throw new IOException("The reviewed native candidate changed before publication.");
         // Reserve capacity for recovery before retiring anything, rather than discovering after
         // failure that the previous native assembly cannot be admitted again.
-        using var recoveryAdmission = previous.Enabled ? ReserveForPublication(previous.ManifestPath, true) : null;
+        using var recoveryAdmission = previous.Enabled ? await ReserveForPublicationAsync(previous.ManifestPath, true, cancellationToken) : null;
+        RequireOwner(); cancellationToken.ThrowIfCancellationRequested();
+        if (activationUpdateDepth != 0 || changingContributions || loadingDepth != 0)
+            throw new InvalidOperationException("Another native lifecycle operation started during preparation.");
+        DesktopPluginCatalog.ActivationUpdate update;
+        // Short writer section: compare and BeginActivationUpdate must see the same owner.
+        // There is no await or read-to-write lease upgrade in this section.
+        using (var publication = catalog.BeginPublication())
+        {
+            if (catalog.ActivationSelectionState(previous.Id) != previousState ||
+                !SamePublicationPreparation(capturedCandidate, CapturePublicationPreparation(manifestPath, previous.Enabled || enableCandidate, cancellationToken)))
+                throw new InvalidOperationException("The previous native selection or exact update closure changed during preparation.");
+            if (candidateAdmission is not null) RequirePublicationTicket(candidateAdmission, capturedCandidate);
+            if (recoveryAdmission is not null)
+                RequirePublicationTicket(recoveryAdmission, CapturePublicationPreparation(previous.ManifestPath, true, cancellationToken));
+            RequireOwner(); cancellationToken.ThrowIfCancellationRequested();
+            update = catalog.BeginActivationUpdate(manifestPath);
+        }
+        using var preparedUpdate = update;
+        if (!SamePackage((update.Previous.Directory, update.Previous.Version), previous) || update.Previous.Enabled != previous.Enabled || update.PreviousFingerprint != previousFingerprint)
+            throw new InvalidOperationException("The activation owner did not capture the prepared previous selection.");
         activationUpdateId = previous.Id;
         activationUpdateDepth++;
         try

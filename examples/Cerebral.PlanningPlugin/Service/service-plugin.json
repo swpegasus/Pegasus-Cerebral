@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 2,
+  "contract": "pegasus.cerebral.service",
+  "apiVersion": 1,
+  "id": "pegasus.planning",
+  "name": "Planning domain service",
+  "version": "0.1.0",
+  "description": "Explicit plan browsing, exact reads and plan creation through the admitted host task workflow.",
+  "assembly": "Cerebral.PlanningPlugin.Service.dll",
+  "entryType": "Cerebral.PlanningPlugin.PlanningServicePlugin",
+  "dependencies": [],
+  "requiredHostFacets": [
+    "plugin-feature-invocation/1",
+    "plugin-feature-continuation/1"
+  ],
+  "featureRequirements": [
+    {
+      "key": "task-workflow",
+      "providerRuntime": "host",
+      "providerId": "cerebral.host",
+      "exactVersion": null,
+      "minimumVersion": "1.4.0",
+      "maximumVersionExclusive": "2.0.0",
+      "optional": false,
+      "operation": {
+        "id": "task-workflow-operation",
+        "contractId": "cerebral.task-workflow-operation",
+        "version": 1,
+        "inputSchemaSha256": "9ef1ee655be9b1ec8b54991156cf5f559bbc87a647a33fd2b7b53d3f87cbcc8d",
+        "outputSchemaSha256": "e9dbe0902c0d7c5ac84df448abb3950eeeb09e4a68e22c77d1bd1e5435245812"
+      }
+    }
+  ]
+}

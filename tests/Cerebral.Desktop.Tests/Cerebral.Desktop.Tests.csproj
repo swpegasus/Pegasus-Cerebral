@@ -5,8 +5,14 @@
     <ProjectReference Include="../../examples/Cerebral.AppearanceThemePlugin/Cerebral.AppearanceThemePlugin.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../src/Cerebral.Engine/Workflows/WorkflowSchema.cs" Link="PlanningRender/WorkflowSchema.cs" />
     <Compile Include="../../src/Cerebral.Orchestrator/ConfigurationLaunchEntry.cs" Link="ConfigurationLaunchEntry.cs" />
     <Compile Include="../../src/Cerebral.Orchestrator/ComposerDraftPresentation.cs" Link="ComposerDraftPresentation.cs" />
+    <Compile Include="../../src/Cerebral.SetupBootstrap/InstallerRequest.cs" Link="BootstrapParser/InstallerRequest.cs" />
+    <Compile Include="../../src/Cerebral.WorkerSetupBootstrap/WorkerInstallerRequest.cs" Link="BootstrapParser/WorkerInstallerRequest.cs" />
+    <Compile Include="../../tools/SharedInstallerBootstrap/v1/BootstrapContracts.cs" Link="BootstrapParser/BootstrapContracts.cs" />
+    <Compile Include="../../tools/SharedInstallerBootstrap/v1/NativeHandoff.cs" Link="BootstrapParser/NativeHandoff.cs" />
+    <Compile Include="../../tools/SharedInstallerBootstrap/v1/BootstrapControlPipe.cs" Link="BootstrapParser/BootstrapControlPipe.cs" />
   </ItemGroup>
   <PropertyGroup Condition="'$(CerebralIncludeBooks)' == 'true'">
     <DefineConstants>$(DefineConstants);CEREBRAL_BOOKS</DefineConstants>

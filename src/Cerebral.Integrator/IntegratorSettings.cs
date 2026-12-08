@@ -61,7 +61,8 @@ public sealed partial class IntegratorWindow
             windowsStartupAvailability.Visibility = Visibility.Visible;
             SetSettingsControlHelp(startWithWindows, windowsStartupAvailability.Text);
         }
-        return FocusedSettingsPage("General", "Startup preferences for this Windows user.", content);
+        content.Children.Add(DevelopmentModeSettingsContent());
+        return FocusedSettingsPage("General", "Startup and development preferences for this Windows user.", content);
     }
 
     private UIElement AppearanceSettingsPage()
@@ -133,7 +134,7 @@ public sealed partial class IntegratorWindow
         content.Children.Add(SettingsPresetsContent());
         content.Children.Add(Ui.Text("Named presets include supported plugin preferences and window layout. Complete exports require all eligible preferences to be covered. Credentials, model files, conversations and domain content remain separate.", 13, Ui.Muted));
         content.Children.Add(SettingsSection("Start with fresh defaults",
-            "Extract a new portable Cerebral package into a different empty folder and open Start-CerebralPortable.cmd there. The new folder gets its own Data and UserData; your existing Cerebral folder, disabled registrations, models and conversations stay in place. No in-place reset is available while the current Worker owns its data.",
+            "For fresh core operational records, open Folders → Core operational databases and choose a fresh database folder. The guided change closes this desktop's applications before switching; you can later select the original databases. File-backed preferences, model files, engine packages and Cortex keep their existing locations. For a completely separate workspace, extract a new portable Cerebral package into an empty folder and open Start-CerebralPortable.cmd there; that workspace gets its own Data and UserData.",
             Ui.Text("To bring selected settings into the fresh workspace, export configuration from the old workspace first. In the new Configuration window, use Restore configuration to preview the file and confirm its exact changes. Leave Cortex unconfigured unless you deliberately choose it in setup.", 13, Ui.Muted)));
         return FocusedSettingsPage("Backup & restore", "Transfer or recover the core configuration.", content);
     }
@@ -141,6 +142,7 @@ public sealed partial class IntegratorWindow
     private UIElement FoldersSettingsPage()
     {
         var content = new StackPanel();
+        content.Children.Add(CoreDatabaseLocationsContent());
         content.Children.Add(ReadOnlySettingsRows(
             ("folders.projects", "Projects folder", true),
             ("folders.models", "Model repository", true),
@@ -514,36 +516,63 @@ public sealed partial class IntegratorWindow
         var picker = new OpenFolderDialog { Title = "Select folder on this computer", InitialDirectory = Directory.Exists(form.Value(key)) ? form.Value(key) : "" };
         if (picker.ShowDialog(form) == true) form.SetValue(key, picker.FolderName);
     }
+    private const string OwnedContextAdmissionField = "ownedContextAdmissionLimit";
+    private const string OwnedContextAdmissionCaption = "Owned Coordinator and worker identities per Main";
+
     private async Task EditQueueSettings()
     {
         var session = await BeginRegistrationEditAsync();
+        var form = CreateQueueSettingsForm(session);
+        await ShowAutoSavedSettingsAsync(session, form, baseline => QueueSettingsCandidate(session, baseline, form));
+    }
+
+    private FieldsDialog CreateQueueSettingsForm(RegistrationEditSession session)
+    {
         var current = session.Settings;
-        var form = new FieldsDialog(this, "Resources & queues",
-            "The queue contains unfinished work only. Processor changes apply after the Worker restarts. A blank allowed list reserves logical processor 0 for the operating system; enter 0 explicitly if Cerebral may use it.")
+        var policyHelp = " This identity policy admits NEW retained Coordinator and worker identities. Lowering it keeps existing identities valid and reusable; it does not create or retire workers. Job/inference slots, queues and storage limits are separate. " +
+            (session.OwnedContextAdmissionSupported
+                ? "Blank keeps the current setting; an unset supported Worker initially uses 64."
+                : "This Worker does not report support for the identity limit. That field is read-only; other resource settings remain editable.");
+        return new FieldsDialog(this, "Resources & queues",
+            "The queue contains unfinished work only. Processor changes apply after the Worker restarts. A blank allowed list reserves logical processor 0 for the operating system; enter 0 explicitly if Cerebral may use it." + policyHelp)
             .Add("capacity", "Maximum unfinished owner jobs (including running and waiting)", current.QueueCapacity.ToString())
             .Add("peerCapacity", "Maximum unfinished peer jobs", current.PeerQueueCapacity.ToString())
             .Add("concurrency", "Simultaneous jobs", current.MaxConcurrentJobs.ToString())
             .Add("ownerSlots", "Slots reserved when owner work is waiting", current.ReservedOwnerSlots.ToString())
             .Add("workflowExpiry", "Idle days before interrupted workflows expire (0 = disabled)", current.WorkflowIdleExpiryDays.ToString())
+            .Add(OwnedContextAdmissionField, OwnedContextAdmissionCaption,
+                current.OwnedContextAdmissionLimit?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "")
+            .DescribeInput(OwnedContextAdmissionField, OwnedContextAdmissionCaption)
+            .SetReadOnly(OwnedContextAdmissionField, !session.OwnedContextAdmissionSupported)
             .Add("processorMaximum", "Maximum logical processors (0 = no additional maximum)", current.MaxLogicalProcessorCount.ToString())
             .Add("processors", "Allowed logical processors (comma-separated; blank = all except 0)", string.Join(", ", current.AllowedLogicalProcessors.Order()))
             .Add("memory", "Memory to keep free for the system (MiB)", current.ReservedMemoryMb.ToString())
             .Add("modelIdle", "Default model idle unload minutes (0 = never)", current.DefaultModelIdleMinutes.ToString())
             .Add("executableAttempts", "Maximum launches of the same executable per assignment", current.MaxExecutableAttemptsPerAssignment.ToString());
-        await ShowAutoSavedSettingsAsync(session, form, baseline =>
+    }
+
+    private static HostSettings QueueSettingsCandidate(RegistrationEditSession session, HostSettings baseline, FieldsDialog form)
+    {
+        var candidate = CopyHostSettings(baseline);
+        candidate.QueueCapacity = form.Number("capacity", 1, 1000); candidate.PeerQueueCapacity = form.Number("peerCapacity", 1, 1000);
+        candidate.MaxConcurrentJobs = form.Number("concurrency", 1, 16); candidate.ReservedOwnerSlots = form.Number("ownerSlots", 0, 16);
+        candidate.WorkflowIdleExpiryDays = form.Number("workflowExpiry", 0, HostSettings.MaximumWorkflowIdleExpiryDays);
+        if (candidate.ReservedOwnerSlots > candidate.MaxConcurrentJobs) throw new ArgumentException("Reserved owner slots cannot exceed simultaneous jobs.");
+        if (form.Value(OwnedContextAdmissionField).Length != 0)
         {
-            var candidate = CopyHostSettings(baseline);
-            candidate.QueueCapacity = form.Number("capacity", 1, 1000); candidate.PeerQueueCapacity = form.Number("peerCapacity", 1, 1000);
-            candidate.MaxConcurrentJobs = form.Number("concurrency", 1, 16); candidate.ReservedOwnerSlots = form.Number("ownerSlots", 0, 16);
-            candidate.WorkflowIdleExpiryDays = form.Number("workflowExpiry", 0, HostSettings.MaximumWorkflowIdleExpiryDays);
-            if (candidate.ReservedOwnerSlots > candidate.MaxConcurrentJobs) throw new ArgumentException("Reserved owner slots cannot exceed simultaneous jobs.");
-            candidate.MaxLogicalProcessorCount = form.Number("processorMaximum", 0, 1024);
-            candidate.AllowedLogicalProcessors = ParseLogicalProcessors(form.Value("processors"));
-            candidate.ReservedMemoryMb = form.Number("memory", 0, 1_048_576);
-            candidate.DefaultModelIdleMinutes = form.Number("modelIdle", 0, 10_080);
-            candidate.MaxExecutableAttemptsPerAssignment = form.Number("executableAttempts", 1, 20);
-            return candidate;
-        });
+            if (!session.OwnedContextAdmissionSupported)
+                throw new ArgumentException("This Worker does not report support for the owned identity limit.");
+            try { candidate.OwnedContextAdmissionLimit = form.Number(OwnedContextAdmissionField, 1, int.MaxValue); }
+            catch (ArgumentException)
+            { throw new ArgumentException("Owned Coordinator and worker identities per Main must be a whole number from 1 through 2147483647, or leave blank to keep the current setting."); }
+        }
+        // Blank deliberately leaves the cloned nullable baseline intact; it never means unlimited/reset.
+        candidate.MaxLogicalProcessorCount = form.Number("processorMaximum", 0, 1024);
+        candidate.AllowedLogicalProcessors = ParseLogicalProcessors(form.Value("processors"));
+        candidate.ReservedMemoryMb = form.Number("memory", 0, 1_048_576);
+        candidate.DefaultModelIdleMinutes = form.Number("modelIdle", 0, 10_080);
+        candidate.MaxExecutableAttemptsPerAssignment = form.Number("executableAttempts", 1, 20);
+        return candidate;
     }
 
     private async Task EditQuestionSettings()

@@ -77,6 +77,7 @@ public static class ManagementProcess
     {
         var path = ApplicationPath(name);
         var start = new ProcessStartInfo(path) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(path)!, CreateNoWindow = true };
+        DevelopmentMode.PropagateToChild(start);
         var paths = DesktopInstancePaths.Current;
         if (paths.Portable && PortablePackageAdmission.IsValidatedAt(paths.InstallDirectory) &&
             name is ("Integrator" or "Orchestrator"))
@@ -100,6 +101,7 @@ public static class ManagementProcess
     {
         if (!File.Exists(WorkerPath)) throw new FileNotFoundException("The management executable is unavailable. Build or install the complete deployment layout.", WorkerPath);
         var start = new ProcessStartInfo(WorkerPath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        DevelopmentMode.PropagateToChild(start);
         start.ArgumentList.Add("manage"); foreach (var argument in arguments) start.ArgumentList.Add(argument);
         using var process = Process.Start(start) ?? throw new IOException("Could not start the management command.");
         var output = ReadBoundedAsync(process.StandardOutput, token); var errors = ReadBoundedAsync(process.StandardError, token);
@@ -124,6 +126,7 @@ public static class ManagementProcess
             WorkingDirectory = Path.GetDirectoryName(WorkerPath)!,
             WindowStyle = ProcessWindowStyle.Hidden
         };
+        DevelopmentMode.PropagateToChild(start);
         start.ArgumentList.Add("manage");
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         using var process = Process.Start(start) ?? throw new IOException("Could not start elevated Cerebral management.");

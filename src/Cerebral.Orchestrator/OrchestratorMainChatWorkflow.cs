@@ -16,6 +16,7 @@ public sealed partial class OrchestratorWindow
     // Fresh Main consumes ordinary optional context without opting into detailed tool receipts.
     private const string NormalMainChatDefinitionVersion = "1.0.2-generic-context.1";
     private const string DetailedToolFeedbackDefinitionVersion = "1.0.3-tool-context.1";
+    private const string StructuredRejectionRepairDefinitionVersion = "1.0.9-structured-rejection-repair.1";
     private readonly CheckBox detailedToolFeedback = new()
     {
         Content = "Detailed tool feedback", Visibility = Visibility.Collapsed,

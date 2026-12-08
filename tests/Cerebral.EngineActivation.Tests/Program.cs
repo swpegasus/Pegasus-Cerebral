@@ -7,6 +7,13 @@ using Cerebral.Engine.Contracts;
 using Cerebral.Engine.Persistence;
 using Cerebral.Engine.Workflows;
 
+
+if (args.Any(value => string.Equals(value, "--retained-package", StringComparison.OrdinalIgnoreCase)))
+{
+    Environment.ExitCode = await RetainedEnginePackageChecks.RunAsync(args);
+    return;
+}
+
 var checks = 0;
 void Check(bool value, string message) { if (!value) throw new InvalidOperationException(message); checks++; }
 async Task Reject(Func<Task> action, string message)
@@ -245,3 +252,373 @@ sealed class Handler : IWorkflowCommandHandler
 }
 sealed class Module(Definition definition, Handler handler) : IWorkflowModule
 { public string Id => "fixture"; public IReadOnlyList<IWorkflowDefinition> Workflows => [definition]; public IReadOnlyList<IWorkflowCommandHandler> Commands => [handler]; }
+
+
+// This opt-in SPI fixture uses a prelaunch signed test-host bundle. It never replaces an
+// already bound assembly, regenerates package metadata, or exercises model/provider effects.
+static class RetainedEnginePackageChecks
+{
+    private sealed record Pin(string Name, long Bytes, string Sha256);
+    private sealed record Held(string Path, Pin Pin, FileStream Stream);
+    private static readonly string[] PackageNames = ["Cerebral.Engine.Default.dll", "engine.ini", "engine-settings.ini"];
+    private static readonly string[] HostNames = ["Cerebral.Engine.dll", "Cerebral.Engine.Contracts.dll", "Cerebral.Contracts.dll"];
+    private static readonly StringComparer Paths = StringComparer.OrdinalIgnoreCase;
+
+    public static async Task<int> RunAsync(string[] arguments)
+    {
+        var step = "arguments";
+        var checks = 0;
+        var posts = 0;
+        var cleanup = 0;
+        var callbackCalls = 0;
+        var failures = new List<string>();
+        var holds = new List<Held>();
+        EngineController? controller = null;
+        FileStream? reservation = null;
+        string? scratch = null;
+        bool bodySucceeded = false;
+        string? admittedManifestSha = null;
+        Pin[] reportedPackage = [];
+        Pin[] reportedHost = [];
+        void Check(bool value) { if (!value) throw new InvalidDataException("Retained engine guard refused."); checks++; }
+        try
+        {
+            Check(arguments.Length == 3 && arguments[0] == "--retained-package" && IsSha(arguments[2]));
+            Check(OperatingSystem.IsWindows());
+            var manifestPath = Absolute(arguments[1]);
+            step = "manifest";
+            var manifestPin = new Pin(Path.GetFileName(manifestPath), 0, arguments[2]);
+            var manifest = Open(manifestPath, manifestPin, 32 * 1024, false);
+            holds.Add(manifest);
+            var manifestBytes = ReadAll(manifest.Stream, 32 * 1024);
+            var jsonText = new UTF8Encoding(false, true).GetString(manifestBytes);
+            Check(!jsonText.StartsWith('\uFEFF'));
+            using var document = JsonDocument.Parse(jsonText, new JsonDocumentOptions { MaxDepth = 8 });
+            var root = document.RootElement;
+            Closed(root, "schema", "scratchParent", "scratchName", "packageDirectory", "packageFiles", "hostDirectory", "hostFiles");
+            Check(Text(root, "schema") == "cerebral.retained-engine-qualification/1");
+            var parent = Absolute(Text(root, "scratchParent"));
+            OrdinaryDirectory(parent);
+            Check(Paths.Equals(Path.GetDirectoryName(manifestPath), parent));
+            var name = Text(root, "scratchName");
+            Check(name.StartsWith("retained-engine-", StringComparison.Ordinal) && name.Length is >= 17 and <= 80 &&
+                name.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'));
+            var package = Absolute(Text(root, "packageDirectory"));
+            var host = Absolute(Text(root, "hostDirectory"));
+            // Fixed task layout prevents a manifest from selecting installed roots or another host.
+            Check(Paths.Equals(package, Path.Combine(parent, "EngineInput", "A")) &&
+                Paths.Equals(host, Path.Combine(parent, "EngineRun")) &&
+                Paths.Equals(host, Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory))));
+            OrdinaryDirectory(package);
+            OrdinaryDirectory(host);
+            var packagePins = Pins(root.GetProperty("packageFiles"), PackageNames);
+            var hostPins = Pins(root.GetProperty("hostFiles"), HostNames);
+            step = "input-custody";
+            var originals = new List<Held>();
+            foreach (var pin in packagePins)
+            {
+                var held = Open(Path.Combine(package, pin.Name), pin, pin.Name.EndsWith(".dll", StringComparison.Ordinal) ? 32 * 1024 * 1024 : 32 * 1024);
+                holds.Add(held); originals.Add(held);
+            }
+            foreach (var pin in hostPins) holds.Add(Open(Path.Combine(host, pin.Name), pin, 32 * 1024 * 1024));
+            // These types are statically referenced. Root must install the signed cohort in the
+            // test bundle BEFORE launch; a second LoadFrom or resolver would not prove this join.
+            var locations = new[]
+            {
+                typeof(EngineController).Assembly.Location,
+                typeof(IEnginePlugin).Assembly.Location,
+                typeof(WorkflowRun).Assembly.Location
+            };
+            for (var i = 0; i < HostNames.Length; i++)
+                Check(Paths.Equals(Absolute(locations[i]), Path.Combine(host, HostNames[i])));
+            Check(EngineProtocol.Id == "pegasus.cerebral.engine" && EngineProtocol.Version == 1);
+            admittedManifestSha = arguments[2];
+            reportedPackage = packagePins;
+            reportedHost = hostPins;
+            step = "scratch";
+            scratch = Path.Combine(parent, name);
+            Check(scratch.Length <= 200);
+            RequireAbsent(scratch);
+            // The exclusive reservation serializes cooperative fixture invocations. This is
+            // ordinary filesystem custody, not hostile same-owner or private-ACL attestation.
+            reservation = new FileStream(scratch + ".reserve", FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
+            RequireAbsent(scratch);
+            Directory.CreateDirectory(scratch);
+            OrdinaryDirectory(scratch);
+            Check(!Directory.EnumerateFileSystemEntries(scratch).Any());
+            var engines = Path.Combine(scratch, "Engines");
+            var slot = Path.Combine(engines, "A");
+            Directory.CreateDirectory(slot);
+            OrdinaryDirectory(slot);
+            foreach (var original in originals)
+            {
+                original.Stream.Position = 0;
+                var target = Path.Combine(slot, original.Pin.Name);
+                using (var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    var buffer = new byte[64 * 1024];
+                    long copied = 0;
+                    int read;
+                    while ((read = original.Stream.Read(buffer, 0, buffer.Length)) != 0)
+                    {
+                        copied = checked(copied + read);
+                        Check(copied <= original.Pin.Bytes);
+                        output.Write(buffer, 0, read);
+                    }
+                    Check(copied == original.Pin.Bytes);
+                    output.Flush(true);
+                }
+                holds.Add(Open(target, original.Pin, original.Pin.Name.EndsWith(".dll", StringComparison.Ordinal) ? 32 * 1024 * 1024 : 32 * 1024));
+            }
+            Check(Directory.EnumerateFiles(slot).Select(Path.GetFileName).Order(StringComparer.Ordinal)
+                .SequenceEqual(PackageNames.Order(StringComparer.Ordinal)));
+            Check(!Directory.EnumerateDirectories(slot).Any());
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            // Cancellation is cooperative: every issued task is awaited to actual terminality.
+            // There is no timeout-detach or hard shutdown guarantee for arbitrary plugin code.
+            var token = deadline.Token;
+            step = "initialize";
+            controller = new EngineController(engines, Path.Combine(scratch, "state"));
+            await controller.InitializeAsync(token);
+            Ready(controller, packagePins, Check);
+            var epoch = controller.Status().Epoch;
+            Check(epoch == 1);
+            step = "transition";
+            var canary = JsonSerializer.SerializeToElement(new { canary = true });
+            using (var lease = await controller.EvaluateAsync("retained-transition", 7, "cerebral.workflow.transition", 1,
+                WorkflowContract.EmptyObject, ct =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    callbackCalls++;
+                    return Task.FromResult(canary);
+                }, token))
+            {
+                Envelope(lease.Decision, "retained-transition", 7, epoch, packagePins[2].Sha256, "cerebral.workflow.step", Check);
+                Check(callbackCalls == 1 && lease.Decision.Payload.ValueKind == JsonValueKind.Object &&
+                    lease.Decision.Payload.EnumerateObject().Count() == 1 && lease.Decision.Payload.GetProperty("canary").ValueKind == JsonValueKind.True);
+                Check(lease.Commit(value => value.Payload.GetProperty("canary").GetBoolean()));
+                var twiceRefused = false;
+                try { lease.Commit(_ => true); } catch (InvalidOperationException) { twiceRefused = true; }
+                Check(twiceRefused && controller.Status().ActiveEvaluations == 1);
+            }
+            Check(controller.Status().ActiveEvaluations == 0 && controller.Status().CommittedDecisions == 1);
+            step = "agents-plan";
+            var assignments = JsonSerializer.SerializeToElement(new { assignments = new[] { new { slot = 1 } } });
+            using (var lease = await controller.EvaluateAsync("retained-plan", 8, "cerebral.agents.plan", 1,
+                assignments, _ => throw new InvalidOperationException("Unexpected feature callback."), token))
+            {
+                Envelope(lease.Decision, "retained-plan", 8, epoch, packagePins[2].Sha256, "cerebral.agents.assignment-plan", Check);
+                Closed(lease.Decision.Payload, "assignments");
+                Check(lease.Decision.Payload.GetProperty("assignments").GetRawText() == assignments.GetProperty("assignments").GetRawText());
+                Check(lease.Commit(_ => true));
+            }
+            step = "idle-policy";
+            foreach (var value in new[] { (Minutes: 0, Elapsed: 60_000L, Expected: false),
+                (Minutes: 1, Elapsed: 59_999L, Expected: false), (Minutes: 1, Elapsed: 60_000L, Expected: true) })
+            {
+                using var lease = await controller.EvaluateAsync("retained-idle", 9, "cerebral.model.idle", 1,
+                    JsonSerializer.SerializeToElement(new { idleMinutes = value.Minutes, idleMilliseconds = value.Elapsed }),
+                    _ => throw new InvalidOperationException("Unexpected feature callback."), token);
+                Envelope(lease.Decision, "retained-idle", 9, epoch, packagePins[2].Sha256, "cerebral.model.idle-decision", Check);
+                Closed(lease.Decision.Payload, "unload");
+                var unload = lease.Decision.Payload.GetProperty("unload");
+                Check((unload.ValueKind is JsonValueKind.True or JsonValueKind.False) && unload.GetBoolean() == value.Expected);
+                Check(lease.Commit(_ => true));
+                // This observes a pure decision only; no model or unload handler is present.
+            }
+            Check(callbackCalls == 1 && controller.Status().ActiveEvaluations == 0 && controller.Status().CommittedDecisions == 5);
+            step = "epoch-fences";
+            Check(controller.Pause(epoch).Paused);
+            var pausedRefused = false;
+            try
+            {
+                using var unexpected = await controller.EvaluateAsync("retained-paused", 10, "cerebral.workflow.transition", 1,
+                    WorkflowContract.EmptyObject, _ => { callbackCalls++; return Task.FromResult(canary); }, token);
+            }
+            catch (EnginePausedException) { pausedRefused = true; }
+            Check(pausedRefused && callbackCalls == 1);
+            var staleRefused = false;
+            try { controller.Resume(epoch - 1); } catch (InvalidOperationException) { staleRefused = true; }
+            Check(staleRefused && controller.IsPaused && controller.Status().Epoch == epoch);
+            Check(!controller.Resume(epoch).Paused && controller.Status().Epoch == epoch);
+            step = "dispose-reopen";
+            await controller.DisposeAsync();
+            Check(controller.Status().Active is null && controller.Status().ActiveEvaluations == 0 && controller.Status().Error is null);
+            controller = null;
+            controller = new EngineController(engines, Path.Combine(scratch, "state"));
+            await controller.InitializeAsync(token);
+            Ready(controller, packagePins, Check);
+            Check(controller.Status().Epoch == epoch && controller.Status().CommittedDecisions == 0);
+            await controller.DisposeAsync();
+            Check(controller.Status().Active is null && controller.Status().Error is null && controller.Status().ActiveEvaluations == 0);
+            controller = null;
+            bodySucceeded = true;
+        }
+        catch (Exception) { failures.Add(step); }
+        finally
+        {
+            // Each cleanup/posthash runs independently. A failure vetoes success, but never
+            // deletes the diagnostic scratch or replaces an earlier failure with a raw message.
+            if (controller is not null)
+                try { await controller.DisposeAsync(); } catch (Exception) { cleanup++; failures.Add("controller-cleanup"); }
+            foreach (var held in holds)
+                try { Verify(held); posts++; } catch (Exception) { failures.Add("input-posthash"); }
+            for (var i = holds.Count - 1; i >= 0; i--)
+                try { holds[i].Stream.Dispose(); } catch (Exception) { cleanup++; failures.Add("stream-cleanup"); }
+            if (reservation is not null)
+                try { reservation.Dispose(); } catch (Exception) { cleanup++; failures.Add("reservation-cleanup"); }
+        }
+        var success = bodySucceeded && failures.Count == 0 && cleanup == 0;
+        // Fixed fields contain no input paths, package bodies, exception text or user data.
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            schema = "cerebral.retained-engine-qualification-result/1", success, checks, posthashes = posts,
+            manifestSha256 = admittedManifestSha,
+            packagePins = reportedPackage.Select(p => new { name = p.Name, bytes = p.Bytes, sha256 = p.Sha256 }).ToArray(),
+            hostPins = reportedHost.Select(p => new { name = p.Name, bytes = p.Bytes, sha256 = p.Sha256 }).ToArray(),
+            cleanupFailures = cleanup, failureSteps = failures.Distinct(StringComparer.Ordinal).ToArray(),
+            callbackCalls, retainedScratch = scratch is not null, packageMetadataRewritten = false,
+            prelaunchHostBundleRequired = true, mappedBytesIndependentlyMeasured = false,
+            spiLifecycleOnly = true, modelOrProviderExecuted = false, installedStateObserved = false,
+            physicalUnloadProven = false, generalAbiCompatibilityProven = false
+        }));
+        return success ? 0 : 1;
+    }
+
+    private static void Ready(EngineController controller, Pin[] pins, Action<bool> check)
+    {
+        var status = controller.Status();
+        check(!controller.IsPaused && !status.Paused && status.Error is null && status.Recovery is null &&
+            !status.CandidatePending && status.ActiveEvaluations == 0 && status.KnownGoodSlot == "A" &&
+            status.Active is { Slot: "A", Id: "pegasus.default-engine", Version: "1.0.0",
+                EntryType: "Cerebral.Engine.Default.DefaultEnginePlugin", AssemblyName: "Cerebral.Engine.Default.dll" });
+        check(status.Active!.AssemblySha256 == pins[0].Sha256 && status.Active.ConfigurationSha256 == pins[2].Sha256);
+        foreach (var contract in new[] { "cerebral.workflow.transition", "cerebral.agents.plan", "cerebral.model.idle" })
+            check(controller.SupportsWork(contract, 1) && !controller.SupportsWork(contract, 2));
+    }
+
+    private static void Envelope(EngineDecision decision, string work, long revision, long epoch,
+        string fingerprint, string output, Action<bool> check) =>
+        check(decision.OperationId.Length == 32 && decision.OperationId.All(Uri.IsHexDigit) &&
+            decision.WorkId == work && decision.ExpectedRevision == revision && decision.ActivationEpoch == epoch &&
+            decision.ConfigurationFingerprint == fingerprint && decision.Contract == output && decision.Version == 1);
+
+    private static bool IsSha(string value) => value.Length == 64 && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+    private static string Text(JsonElement value, string key)
+    {
+        var item = value.GetProperty(key);
+        if (item.ValueKind != JsonValueKind.String || item.GetString() is not { Length: > 0 and <= 512 } text ||
+            text.Any(char.IsControl)) throw new InvalidDataException("Invalid bounded text.");
+        return text;
+    }
+    private static void Closed(JsonElement value, params string[] fields)
+    {
+        if (value.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Expected closed object.");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var field in value.EnumerateObject())
+            if (!seen.Add(field.Name) || !fields.Contains(field.Name, StringComparer.Ordinal))
+                throw new InvalidDataException("Unexpected or duplicate field.");
+        if (seen.Count != fields.Length) throw new InvalidDataException("Missing field.");
+    }
+    private static Pin[] Pins(JsonElement rows, string[] names)
+    {
+        if (rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() != names.Length)
+            throw new InvalidDataException("Invalid fixed input set.");
+        var result = new List<Pin>();
+        foreach (var row in rows.EnumerateArray())
+        {
+            Closed(row, "name", "bytes", "sha256");
+            var name = Text(row, "name"); var sha = Text(row, "sha256");
+            if (!names.Contains(name, StringComparer.Ordinal) || result.Any(x => Paths.Equals(x.Name, name)) ||
+                !IsSha(sha) || row.GetProperty("bytes").ValueKind != JsonValueKind.Number ||
+                !row.GetProperty("bytes").TryGetInt64(out var bytes) || bytes < 1 || bytes > 32 * 1024 * 1024)
+                throw new InvalidDataException("Invalid input pin.");
+            result.Add(new(name, bytes, sha));
+        }
+        return names.Select(name => result.Single(x => x.Name == name)).ToArray();
+    }
+    private static string Absolute(string value)
+    {
+        if (value.Length is < 3 or > 240 || value.Any(char.IsControl) || !Path.IsPathFullyQualified(value) ||
+            value.StartsWith(@"\\", StringComparison.Ordinal) || value.Contains('/') ||
+            value.IndexOf(':', 2) >= 0 || !char.IsAsciiLetter(value[0]) || value[1] != ':')
+            throw new InvalidDataException("Invalid absolute local path.");
+        var canonical = Path.TrimEndingDirectorySeparator(Path.GetFullPath(value));
+        if (!Paths.Equals(canonical, Path.TrimEndingDirectorySeparator(value)))
+            throw new InvalidDataException("Noncanonical path.");
+        foreach (var part in canonical[3..].Split('\\'))
+            if (part.Length == 0 || part.EndsWith('.') || part.EndsWith(' ') || part.IndexOfAny(['*', '?', '"', '<', '>', '|']) >= 0 ||
+                IsDevice(part)) throw new InvalidDataException("Invalid path component.");
+        return canonical;
+    }
+    private static bool IsDevice(string value)
+    {
+        var stem = value.Split('.')[0].ToUpperInvariant();
+        return stem is "CON" or "PRN" or "AUX" or "NUL" || stem.Length == 4 &&
+            (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal)) &&
+            stem[3] is >= '0' and <= '9';
+    }
+    private static void OrdinaryDirectory(string directory)
+    {
+        var current = Absolute(directory);
+        while (true)
+        {
+            var info = new DirectoryInfo(current);
+            if (!info.Exists || (info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory ||
+                info.LinkTarget is not null) throw new InvalidDataException("Directory custody refused.");
+            var parent = Path.GetDirectoryName(current);
+            if (parent is null) break;
+            current = parent;
+        }
+    }
+    private static void RequireAbsent(string target)
+    {
+        OrdinaryDirectory(Path.GetDirectoryName(target)!);
+        try { _ = File.GetAttributes(target); }
+        catch (FileNotFoundException) { return; }
+        catch (DirectoryNotFoundException) { return; }
+        throw new InvalidDataException("Fresh scratch required.");
+    }
+    private static Held Open(string file, Pin pin, long maximum, bool lengthPinned = true)
+    {
+        file = Absolute(file);
+        OrdinaryDirectory(Path.GetDirectoryName(file)!);
+        var attributes = File.GetAttributes(file);
+        if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 ||
+            new FileInfo(file).LinkTarget is not null) throw new InvalidDataException("File custody refused.");
+        var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (stream.Length < 1 || stream.Length > maximum || lengthPinned && stream.Length != pin.Bytes)
+                throw new InvalidDataException("Input length refused.");
+            var actual = pin with { Bytes = stream.Length };
+            var held = new Held(file, actual, stream);
+            Verify(held);
+            return held;
+        }
+        catch (Exception primary)
+        {
+            try { stream.Dispose(); }
+            catch (Exception release) { throw new AggregateException(primary, release); }
+            throw;
+        }
+    }
+    private static void Verify(Held held)
+    {
+        held.Stream.Position = 0;
+        if (held.Stream.Length != held.Pin.Bytes ||
+            Convert.ToHexString(SHA256.HashData(held.Stream)).ToLowerInvariant() != held.Pin.Sha256)
+            throw new InvalidDataException("Input hash refused.");
+        held.Stream.Position = 0;
+    }
+    private static byte[] ReadAll(FileStream stream, int maximum)
+    {
+        if (stream.Length > maximum) throw new InvalidDataException("Input bound refused.");
+        var data = new byte[checked((int)stream.Length)];
+        stream.Position = 0;
+        stream.ReadExactly(data);
+        if (stream.ReadByte() != -1) throw new InvalidDataException("Input changed.");
+        stream.Position = 0;
+        return data;
+    }
+}

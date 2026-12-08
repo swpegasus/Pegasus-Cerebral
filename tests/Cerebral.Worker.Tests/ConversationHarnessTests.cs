@@ -100,6 +100,7 @@ public static partial class ConversationHarnessTests
         RunCatalogRecoveryChecks(Check);
         RunReferenceProjectionChecks(Check);
         RunIncrementalCorrectionChecks(Check);
+        RunStructuredRejectionRepairChecks(Check);
         RunRetainedReadRecoveryChecks(Check);
         RunFailedCanonicalBuildRecoveryChecks(Check);
         RunInventoryIdentityAdmissionChecks(Check);

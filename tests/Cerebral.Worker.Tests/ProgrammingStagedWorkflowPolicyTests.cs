@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Agents;
+using Cerebral.Contracts.Collaboration;
 using Cerebral.Contracts.Context;
 using Cerebral.Contracts.Models;
 using Cerebral.Contracts.Workflows;
@@ -15,6 +16,1140 @@ namespace Cerebral.Worker.Tests;
 /// <summary>Pure policy fixtures. No filesystem, process, provider, model, network or app is executed.</summary>
 public static partial class ProgrammingStagedWorkflowPolicyTests
 {
+    // Fixed neutral oracle transcribed from the immediate preimage public contract;
+    // never computed through production schema builders or a loaded package.
+    private const string RegistrationWorkflowContractOracle = """
+        [
+          {
+            "id": "pegasus.programming:develop",
+            "version": "1.3.21",
+            "description": "Develop one explicit .NET project through real file and command effects, repair reported failures and require current build/test/run receipts before completion.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32768
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "selectedTools": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 10,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                },
+                "requiredChecks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "build",
+                      "test",
+                      "run"
+                    ]
+                  }
+                },
+                "presentManifest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "contractTopic": {
+                  "type": "string",
+                  "enum": [
+                    "desktop-base",
+                    "mount-view",
+                    "new-conversation",
+                    "draft",
+                    "storage",
+                    "conversation",
+                    "response-settings",
+                    "composer-command"
+                  ]
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          },
+          {
+            "id": "pegasus.programming:develop",
+            "version": "1.3.22",
+            "description": "Develop one explicit .NET project with verified receipts and consume an exact engine-owned rejection of a never-dispatched prepared command.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32768
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "selectedTools": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 10,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                },
+                "requiredChecks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "build",
+                      "test",
+                      "run"
+                    ]
+                  }
+                },
+                "presentManifest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "contractTopic": {
+                  "type": "string",
+                  "enum": [
+                    "desktop-base",
+                    "mount-view",
+                    "new-conversation",
+                    "draft",
+                    "storage",
+                    "conversation",
+                    "response-settings",
+                    "composer-command"
+                  ]
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          },
+          {
+            "id": "pegasus.programming:develop",
+            "version": "1.3.23",
+            "description": "Develop one explicit .NET project with verified receipts; require proved source progress before repeating a failed run or test.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32768
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "selectedTools": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 10,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                },
+                "requiredChecks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "build",
+                      "test",
+                      "run"
+                    ]
+                  }
+                },
+                "presentManifest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "contractTopic": {
+                  "type": "string",
+                  "enum": [
+                    "desktop-base",
+                    "mount-view",
+                    "new-conversation",
+                    "draft",
+                    "storage",
+                    "conversation",
+                    "response-settings",
+                    "composer-command"
+                  ]
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          },
+          {
+            "id": "pegasus.programming:develop",
+            "version": "1.3.24",
+            "description": "Develop one explicit .NET project with verified receipts, frozen console application arguments and proved source progress before repeating a failed run or test.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32768
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "selectedTools": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 10,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                },
+                "requiredChecks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "build",
+                      "test",
+                      "run"
+                    ]
+                  }
+                },
+                "presentManifest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "contractTopic": {
+                  "type": "string",
+                  "enum": [
+                    "desktop-base",
+                    "mount-view",
+                    "new-conversation",
+                    "draft",
+                    "storage",
+                    "conversation",
+                    "response-settings",
+                    "composer-command"
+                  ]
+                },
+                "runArguments": {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          },
+          {
+            "id": "pegasus.programming:develop",
+            "version": "1.3.25",
+            "description": "Develop one explicit .NET project with current checks and guarded plugin verification/presentation progress.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32768
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "selectedTools": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 10,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                },
+                "requiredChecks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "build",
+                      "test",
+                      "run"
+                    ]
+                  }
+                },
+                "presentManifest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "contractTopic": {
+                  "type": "string",
+                  "enum": [
+                    "desktop-base",
+                    "mount-view",
+                    "new-conversation",
+                    "draft",
+                    "storage",
+                    "conversation",
+                    "response-settings",
+                    "composer-command"
+                  ]
+                },
+                "runArguments": {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          },
+          {
+            "id": "pegasus.programming:develop",
+            "version": "1.3.26",
+            "description": "Develop one explicit .NET project with guarded plugin verification and exact pending owner-review evidence.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32768
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "selectedTools": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 10,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                },
+                "requiredChecks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "build",
+                      "test",
+                      "run"
+                    ]
+                  }
+                },
+                "presentManifest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "contractTopic": {
+                  "type": "string",
+                  "enum": [
+                    "desktop-base",
+                    "mount-view",
+                    "new-conversation",
+                    "draft",
+                    "storage",
+                    "conversation",
+                    "response-settings",
+                    "composer-command"
+                  ]
+                },
+                "runArguments": {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          },
+          {
+            "id": "pegasus.programming:develop",
+            "version": "1.3.27",
+            "description": "Develop one explicit .NET project with guarded plugin verification, exact pending owner-review evidence, and missing-assets build progress.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32768
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "selectedTools": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 10,
+                  "items": {
+                    "type": "string",
+                    "maxLength": 128
+                  }
+                },
+                "requiredChecks": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 3,
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "build",
+                      "test",
+                      "run"
+                    ]
+                  }
+                },
+                "presentManifest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "contractTopic": {
+                  "type": "string",
+                  "enum": [
+                    "desktop-base",
+                    "mount-view",
+                    "new-conversation",
+                    "draft",
+                    "storage",
+                    "conversation",
+                    "response-settings",
+                    "composer-command"
+                  ]
+                },
+                "runArguments": {
+                  "type": "array",
+                  "maxItems": 256,
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          },
+          {
+            "id": "pegasus.programming:staged-repair",
+            "version": "1.0.0",
+            "description": "Read declared .NET inputs, prove the configured baseline, repair, build and check the current declared source before completing.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "requiredInputs": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                      },
+                      "sha256": {
+                        "type": "string",
+                        "minLength": 64,
+                        "maxLength": 64
+                      },
+                      "mutable": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "sha256",
+                      "mutable"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "build": {
+                  "type": "object",
+                  "properties": {
+                    "arguments": {
+                      "type": "array",
+                      "minItems": 4,
+                      "maxItems": 24,
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                      }
+                    },
+                    "timeoutSeconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 120
+                    }
+                  },
+                  "required": [
+                    "arguments",
+                    "timeoutSeconds"
+                  ],
+                  "additionalProperties": false
+                },
+                "baseline": {
+                  "type": "object",
+                  "properties": {
+                    "build": {
+                      "type": "object",
+                      "properties": {
+                        "exitCode": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 255
+                        },
+                        "stdout": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "stderr": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "compilerDiagnostic": {
+                          "type": "object",
+                          "properties": {
+                            "code": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "identifier": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "path": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "line": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 1000000
+                            }
+                          },
+                          "required": [
+                            "code",
+                            "identifier",
+                            "path",
+                            "line"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "exitCode"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "check": {
+                      "type": "object",
+                      "properties": {
+                        "exitCode": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 255
+                        },
+                        "stdout": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "stderr": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "compilerDiagnostic": {
+                          "type": "object",
+                          "properties": {
+                            "code": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "identifier": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "path": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "line": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 1000000
+                            }
+                          },
+                          "required": [
+                            "code",
+                            "identifier",
+                            "path",
+                            "line"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "exitCode"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "build"
+                  ],
+                  "additionalProperties": false
+                },
+                "check": {
+                  "type": "object",
+                  "properties": {
+                    "assemblyPath": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    "timeoutSeconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 120
+                    },
+                    "stdout": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "stderr": {
+                      "type": "string",
+                      "maxLength": 4096
+                    }
+                  },
+                  "required": [
+                    "assemblyPath",
+                    "timeoutSeconds",
+                    "stdout",
+                    "stderr"
+                  ],
+                  "additionalProperties": false
+                },
+                "requireSourceChange": {
+                  "type": "boolean"
+                },
+                "verifyAfterEdit": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile",
+                "configuration",
+                "requiredInputs",
+                "build",
+                "baseline",
+                "check",
+                "requireSourceChange"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          },
+          {
+            "id": "pegasus.programming:task-repair",
+            "version": "1.0.0",
+            "description": "Execute one host-bound nested programming task and return its actual staged result and binding for coordinator submission after terminal completion.",
+            "inputSchema": {
+              "type": "object",
+              "properties": {
+                "rootPath": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "projectFile": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 4096
+                },
+                "configuration": {
+                  "type": "string",
+                  "enum": [
+                    "Debug",
+                    "Release"
+                  ]
+                },
+                "requiredInputs": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 8,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                      },
+                      "sha256": {
+                        "type": "string",
+                        "minLength": 64,
+                        "maxLength": 64
+                      },
+                      "mutable": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "path",
+                      "sha256",
+                      "mutable"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "build": {
+                  "type": "object",
+                  "properties": {
+                    "arguments": {
+                      "type": "array",
+                      "minItems": 4,
+                      "maxItems": 24,
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096
+                      }
+                    },
+                    "timeoutSeconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 120
+                    }
+                  },
+                  "required": [
+                    "arguments",
+                    "timeoutSeconds"
+                  ],
+                  "additionalProperties": false
+                },
+                "baseline": {
+                  "type": "object",
+                  "properties": {
+                    "build": {
+                      "type": "object",
+                      "properties": {
+                        "exitCode": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 255
+                        },
+                        "stdout": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "stderr": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "compilerDiagnostic": {
+                          "type": "object",
+                          "properties": {
+                            "code": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "identifier": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "path": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "line": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 1000000
+                            }
+                          },
+                          "required": [
+                            "code",
+                            "identifier",
+                            "path",
+                            "line"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "exitCode"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "check": {
+                      "type": "object",
+                      "properties": {
+                        "exitCode": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 255
+                        },
+                        "stdout": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "stderr": {
+                          "type": "string",
+                          "maxLength": 4096
+                        },
+                        "compilerDiagnostic": {
+                          "type": "object",
+                          "properties": {
+                            "code": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "identifier": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "path": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 4096
+                            },
+                            "line": {
+                              "type": "integer",
+                              "minimum": 1,
+                              "maximum": 1000000
+                            }
+                          },
+                          "required": [
+                            "code",
+                            "identifier",
+                            "path",
+                            "line"
+                          ],
+                          "additionalProperties": false
+                        }
+                      },
+                      "required": [
+                        "exitCode"
+                      ],
+                      "additionalProperties": false
+                    }
+                  },
+                  "required": [
+                    "build"
+                  ],
+                  "additionalProperties": false
+                },
+                "check": {
+                  "type": "object",
+                  "properties": {
+                    "assemblyPath": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 4096
+                    },
+                    "timeoutSeconds": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 120
+                    },
+                    "stdout": {
+                      "type": "string",
+                      "maxLength": 4096
+                    },
+                    "stderr": {
+                      "type": "string",
+                      "maxLength": 4096
+                    }
+                  },
+                  "required": [
+                    "assemblyPath",
+                    "timeoutSeconds",
+                    "stdout",
+                    "stderr"
+                  ],
+                  "additionalProperties": false
+                },
+                "requireSourceChange": {
+                  "type": "boolean"
+                },
+                "verifyAfterEdit": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "rootPath",
+                "projectFile",
+                "configuration",
+                "requiredInputs",
+                "build",
+                "baseline",
+                "check",
+                "requireSourceChange"
+              ],
+              "additionalProperties": false
+            },
+            "requiredCapabilities": [
+              "filesystem.read",
+              "filesystem.write",
+              "process.execute"
+            ],
+            "supportsSteering": true,
+            "toolReceiptConsumer": null,
+            "localGenerationConsumer": null
+          }
+        ]
+        """;
+
+    internal static int RunRegistrationDescriptorContracts()
+    {
+        using var expected = JsonDocument.Parse(RegistrationWorkflowContractOracle);
+        using var plugin = new ProgrammingServicePlugin(); // No Initialize: this control is pure metadata.
+        var descriptors = plugin.Harnesses.Select(harness => harness.Descriptor).ToArray();
+        var rows = expected.RootElement.EnumerateArray().ToArray();
+        var checks = 0;
+        void Check(bool value, string field)
+        {
+            if (!value) throw new InvalidOperationException("Programming workflow registration contract: " + field);
+            checks++;
+        }
+        Check(rows.Length == 9 && descriptors.Length == 9, "complete nine-descriptor count");
+        Check(descriptors.Select(value => (value.Id, value.Version)).Distinct().Count() == 9, "unique identities");
+        for (var index = 0; index < rows.Length; index++)
+        {
+            var row = rows[index];
+            var actual = descriptors[index];
+            Check(actual.Id == row.GetProperty("id").GetString(), "ordered id");
+            Check(actual.Version == row.GetProperty("version").GetString(), "version");
+            Check(actual.Description == row.GetProperty("description").GetString(), "description");
+            Check(JsonElement.DeepEquals(actual.InputSchema, row.GetProperty("inputSchema")), "complete input schema");
+            Check(actual.RequiredCapabilities.SequenceEqual(row.GetProperty("requiredCapabilities").EnumerateArray()
+                .Select(value => value.GetString()!)), "ordered capabilities");
+            Check(actual.SupportsSteering == row.GetProperty("supportsSteering").GetBoolean(), "steering");
+            Check(row.GetProperty("toolReceiptConsumer").ValueKind == JsonValueKind.Null && actual.ToolReceiptConsumer is null,
+                "absent receipt consumer");
+            Check(row.GetProperty("localGenerationConsumer").ValueKind == JsonValueKind.Null && actual.LocalGenerationConsumer is null,
+                "absent local generation consumer");
+        }
+        return checks;
+    }
+
     public static int Run()
     {
         var checks = 0;
@@ -27,13 +1162,30 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
         using var plugin = new ProgrammingServicePlugin();
         var ordinary = plugin.Harnesses.Where(x => x.Descriptor.Id == ProgrammingAgentHarness.Id &&
             x.Descriptor.Version == ProgrammingAgentHarness.Version).ToArray();
-        Check(plugin.Harnesses.Count == 8 && ordinary.Length == 1 && ProgrammingAgentHarness.Version == "1.3.21" &&
-            plugin.Harnesses.Select(x => (x.Descriptor.Id, x.Descriptor.Version)).Distinct().Count() == 8,
-            "the eight explicit editions retain one unambiguous legacy descriptor matching the desktop/service identity");
+        Check(plugin.Harnesses.Count == 9 && ordinary.Length == 1 && ProgrammingAgentHarness.Version == "1.3.21" &&
+            plugin.Harnesses.Select(x => (x.Descriptor.Id, x.Descriptor.Version)).Distinct().Count() == 9,
+            "the additive ninth edition retains one unambiguous legacy descriptor matching the desktop/service identity");
+        var expectedLegacy = new[] {
+            ("pegasus.programming:develop", "1.3.21"), ("pegasus.programming:develop", "1.3.22"),
+            ("pegasus.programming:develop", "1.3.23"), ("pegasus.programming:develop", "1.3.24"),
+            ("pegasus.programming:develop", "1.3.25"), ("pegasus.programming:develop", "1.3.26"),
+            ("pegasus.programming:develop", "1.3.27"), ("pegasus.programming:staged-repair", "1.0.0")
+        }.ToHashSet();
+        Check(plugin.Harnesses.Where(x => x.Descriptor.Id != ProgrammingTaskWorkflowAdapter.Id)
+                .Select(x => (x.Descriptor.Id, x.Descriptor.Version)).ToHashSet().SetEquals(expectedLegacy),
+            "all eight legacy identities remain unchanged");
+        var taskDescriptor = plugin.Harnesses.Single(x => x.Descriptor.Id == ProgrammingTaskWorkflowAdapter.Id).Descriptor;
+        var stagedDescriptor = plugin.Harnesses.Single(x => x.Descriptor.Id == ProgrammingAgentHarness.StagedId).Descriptor;
+        Check(taskDescriptor.Id == "pegasus.programming:task-repair" && taskDescriptor.Version == "1.0.0" &&
+            taskDescriptor.SupportsSteering && JsonElement.DeepEquals(taskDescriptor.InputSchema, stagedDescriptor.InputSchema) &&
+            taskDescriptor.RequiredCapabilities.SequenceEqual(stagedDescriptor.RequiredCapabilities),
+            "the exact task-bound descriptor preserves the staged input and capability contract");
         Check(plugin.Harnesses.Single(x => x.Descriptor.Id == ProgrammingAgentHarness.StagedId).Descriptor.Version == "1.0.0",
             "the staged edition is explicit and additive");
         var initial = new StageFixture();
         Check(initial.IsTool("file.read") && initial.StageName == "inputs", "the first action is an actual declared-input read, before inference");
+        RunTaskBoundFirstAdvanceChecks(initial.RuntimeSubmission,
+            plugin.Harnesses.Single(x => x.Descriptor.Id == ProgrammingAgentHarness.StagedId), Check);
         initial.ReadSources();
         Check(initial.IsTool("process.run") && initial.StageName == "baseline-build" && !initial.IsModel,
             "all required reads precede the deterministic baseline build");
@@ -61,6 +1213,8 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
             initial.Final.GetProperty("currentBuild").GetProperty("effectId").GetString(), "the final check names its exact current build effect");
         Check(initial.Final.GetProperty("sourceManifestSha256").GetString() is { Length: 64 } &&
             initial.Final.GetProperty("mutationEffects").GetArrayLength() == 1, "completion exposes bounded manifest and real mutation references");
+
+        RunTaskBoundTerminalHandoffChecks(initial, Check);
 
         var compile = new StageFixture(compilerBaseline: true);
         compile.ReadSources();
@@ -233,6 +1387,102 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
         Check(invalidAssembly.Failed, "the check cannot execute a DLL outside the configured build tree");
 
         return checks + RunGuidanceChecks() + RunSelectorChecks() + RunCompilerEnvelopeChecks() + RunRepairFeedbackChecks() + RunReadReuseChecks() + RunVerificationCadenceChecks();
+    }
+
+    // This is a pure policy boundary fixture using the real adapter/binding DTOs and a
+    // synthetic current catalog. It is not live host admission, execution or ownership proof.
+    private static void RunTaskBoundFirstAdvanceChecks(WorkflowSubmission legacy, IAgentHarness originalPolicy,
+        Action<bool, string> check)
+    {
+        var settings = JsonNode.Parse(legacy.SettingsSnapshot.GetRawText())!.AsObject();
+        settings["resolvedSettingsVersion"] = 8;
+        settings["approvedPluginSettings"] = new JsonArray();
+        settings["toolReceiptConsumer"] = new JsonObject { ["schemaVersion"] = 1, ["supported"] = false };
+        var currentCatalog = CerebralJson.Element(settings);
+        const string runId = "task-bound-programming-fixture";
+        var binding = new CerebralAgentTaskBinding(1, "main-fixture", "coordinator-fixture",
+            "worker-context-fixture", legacy.ConversationId, runId,
+            new("project.fixture", "task", "programming-task", 7), "attempt-fixture", new string('a', 64));
+        var submission = legacy with {
+            RequestId = runId, DefinitionId = ProgrammingTaskWorkflowAdapter.Id,
+            DefinitionVersion = ProgrammingTaskWorkflowAdapter.Version,
+            SettingsSnapshot = currentCatalog, AgentTaskBinding = binding
+        };
+        var run = new WorkflowRun {
+            Id = runId, Submission = submission, Status = WorkflowStatus.Running, Revision = 1
+        };
+        var adapter = new ProgrammingTaskWorkflowAdapter();
+        var first = adapter.Advance(new(run));
+        check(first.Next is InvokeWorkflowCommand { CommandId: "cerebral.host:tool" } command &&
+            command.Arguments.GetProperty("name").GetString() == "file.read" &&
+            first.State.GetProperty("programmingState").GetProperty("stages").GetProperty("step").GetString() == "inputs" &&
+            first.State.GetProperty("binding").GetProperty("fullTask").GetProperty("revision").GetInt64() == 7,
+            "the task-bound current-catalog first Advance reaches its declared input read under the exact task binding");
+
+        var missing = adapter.Advance(new(run with {
+            Submission = submission with { AgentTaskBinding = null }
+        }));
+        check(missing.Next is CompleteWorkflow { Success: false },
+            "a missing host task binding dispatches no programming action");
+        var foreign = adapter.Advance(new(run with {
+            Submission = submission with { AgentTaskBinding = binding with { WorkerRunId = "different-run" } }
+        }));
+        check(foreign.Next is CompleteWorkflow { Success: false },
+            "a different worker-run binding cannot enter the staged policy");
+        var originalStep = originalPolicy.Advance(new(run with {
+            Submission = submission with { SettingsSnapshot = legacy.SettingsSnapshot }
+        }));
+        check(originalStep.Next is CompleteWorkflow { Success: false },
+            "the original staged policy still rejects the new definition identity even with its valid legacy catalog");
+
+        settings["resolvedSettingsVersion"] = 9;
+        var future = adapter.Advance(new(run with {
+            Submission = submission with { SettingsSnapshot = CerebralJson.Element(settings) }
+        }));
+        check(future.Next is CompleteWorkflow { Success: false },
+            "an unknown future catalog edition cannot dispatch through the new adapter");
+    }
+
+    private static void RunTaskBoundTerminalHandoffChecks(StageFixture completed, Action<bool, string> check)
+    {
+        // Reuse this fixture's already modeled final file-read result. Invoking the real
+        // adapter here performs no filesystem/process/model work and is not live admission.
+        var prior = completed.LastAdvanceRun ??
+            throw new InvalidOperationException("Missing modeled final stage transition.");
+        var binding = new CerebralAgentTaskBinding(1, "main-fixture", "coordinator-fixture",
+            "worker-context-fixture", prior.Submission.ConversationId, prior.Id,
+            new("project.fixture", "task", "programming-task", 7), "attempt-fixture", new string('a', 64));
+        var settings = JsonNode.Parse(prior.Submission.SettingsSnapshot.GetRawText())!.AsObject();
+        settings["resolvedSettingsVersion"] = 8;
+        var run = prior with {
+            Submission = prior.Submission with {
+                DefinitionId = ProgrammingTaskWorkflowAdapter.Id,
+                DefinitionVersion = ProgrammingTaskWorkflowAdapter.Version,
+                SettingsSnapshot = CerebralJson.Element(settings), AgentTaskBinding = binding
+            },
+            State = CerebralJson.Element(new {
+                schemaVersion = 1, phase = "programming", binding, programmingState = prior.State
+            })
+        };
+        var adapter = new ProgrammingTaskWorkflowAdapter();
+        var terminal = adapter.Advance(new(run));
+        check(terminal.Next is CompleteWorkflow { Success: true },
+            "a verified local programming transition completes without a worker Cortex/task command");
+        var result = ((CompleteWorkflow)terminal.Next).Result;
+        check(result.GetProperty("state").GetString() == "awaitingCoordinatorSubmission" &&
+            !result.GetProperty("accepted").GetBoolean() &&
+            terminal.State.GetProperty("phase").GetString() == "readyForSubmission" &&
+            JsonElement.DeepEquals(result.GetProperty("binding"), CerebralJson.Element(binding)) &&
+            JsonElement.DeepEquals(result.GetProperty("programmingResult"), completed.Final) &&
+            JsonElement.DeepEquals(terminal.State.GetProperty("programmingResult"), completed.Final),
+            "the local handoff preserves its exact binding and staged proof without claiming backend submission or acceptance");
+        var restored = adapter.Advance(new(run with {
+            State = terminal.State, Signal = new(WorkflowSignalKind.Start, WorkflowContract.EmptyObject),
+            Effect = null
+        }));
+        check(restored.Next is CompleteWorkflow { Success: true } ready &&
+            JsonElement.DeepEquals(ready.Result, result),
+            "restoring completed local work returns the same handoff without replay or task submission");
     }
 
     public static int RunCatalogChecks()
@@ -1070,15 +2320,86 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
         return checks;
     }
 
+    internal sealed record ProgrammingTaskInterfaceProof(WorkflowStep Terminal,
+        IReadOnlyList<(InvokeWorkflowCommand Command, WorkflowEffect Effect)> ProofEffects);
+
+    internal static TaskInterfaceProducer CreateTaskInterfaceProducer(string absoluteModeledRoot) =>
+        new(absoluteModeledRoot);
+
+    /// <summary>One controlled producer trace, not a process/model run or production authority.</summary>
+    internal sealed class TaskInterfaceProducer
+    {
+        private readonly string root;
+        private bool used;
+        public JsonElement Input { get; }
+
+        internal TaskInterfaceProducer(string absoluteModeledRoot)
+        {
+            if (string.IsNullOrWhiteSpace(absoluteModeledRoot) || !Path.IsPathFullyQualified(absoluteModeledRoot))
+                throw new ArgumentException("The modeled producer root must be absolute.", nameof(absoluteModeledRoot));
+            root = Path.GetFullPath(absoluteModeledRoot);
+            // Preview evaluates only the initial pure proposal and consumes no effects.
+            Input = new StageFixture(requireChange: false, rootOverride: root).RuntimeSubmission.Input.Clone();
+        }
+
+        public ProgrammingTaskInterfaceProof Produce(CerebralAgentTaskBinding binding,
+            WorkflowSubmission actualAcceptedSubmission)
+        {
+            if (used) throw new InvalidOperationException("The producer is single-use; reuse its original proof for controls.");
+            used = true;
+            ArgumentNullException.ThrowIfNull(binding);
+            ArgumentNullException.ThrowIfNull(actualAcceptedSubmission);
+            if (actualAcceptedSubmission.DefinitionId != ProgrammingTaskWorkflowAdapter.Id ||
+                actualAcceptedSubmission.DefinitionVersion != ProgrammingTaskWorkflowAdapter.Version ||
+                actualAcceptedSubmission.AgentTaskBinding != binding ||
+                actualAcceptedSubmission.ConversationId != binding.WorkerConversationId ||
+                !JsonElement.DeepEquals(actualAcceptedSubmission.Input, Input))
+                throw new ArgumentException("The producer requires its exact accepted plan and actual immutable worker binding.");
+
+            var fixture = new StageFixture(requireChange: false, rootOverride: root,
+                acceptedSubmission: actualAcceptedSubmission, compactResults: true);
+            if (!fixture.IsTool("file.read"))
+                throw new InvalidOperationException("The actual task adapter did not admit the modeled producer.");
+            // One existing no-change positive trace. These replies are controlled data:
+            // no model, command, provider or filesystem is executed.
+            fixture.ToRepair();
+            fixture.Model(new { action = "done", summary = "No change is required by this controlled fixture." });
+            fixture.CompleteVerification();
+            if (fixture.Step.Next is not CompleteWorkflow { Success: true } completed ||
+                completed.Result.GetProperty("state").GetString() != "awaitingCoordinatorSubmission" ||
+                completed.Result.GetProperty("accepted").GetBoolean() ||
+                !JsonElement.DeepEquals(completed.Result.GetProperty("binding"), CerebralJson.Element(binding)))
+                throw new InvalidOperationException("The producer did not return the exact local task-bound handoff.");
+
+            var result = completed.Result.GetProperty("programmingResult");
+            var ids = new[] {
+                result.GetProperty("currentBuild").GetProperty("effectId").GetString()!,
+                result.GetProperty("currentCheck").GetProperty("effectId").GetString()!
+            };
+            if (ids.Distinct(StringComparer.Ordinal).Count() != 2)
+                throw new InvalidOperationException("Final build/check require distinct original effect identities.");
+            var proof = ids.Select(id => fixture.ProcessProofs.Single(pair => pair.Effect.Id == id)).ToArray();
+            // Unchanged original objects; the consumer owns controlled journal/result
+            // insertion and must not describe them as real process execution evidence.
+            return new(fixture.Step, Array.AsReadOnly(proof));
+        }
+    }
+
     private sealed class StageFixture
     {
-        public readonly string Root = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "cerebral-stage-policy-fixture"));
+        public readonly string Root;
         public readonly Dictionary<string, string> Files = new(StringComparer.Ordinal) {
             ["Program.cs"] = "class Implementation { }\n", ["Checks.cs"] = "class Checks { }\n",
             ["App.csproj"] = "<Project Sdk=\"Microsoft.NET.Sdk\" />\n"
         };
         private readonly WorkflowSubmission submission;
+        private readonly bool compactResults;
+        private static readonly JsonSerializerOptions CompactResultJson = new(CerebralJson.Options) { WriteIndented = false };
+        private readonly List<(InvokeWorkflowCommand Command, WorkflowEffect Effect)> processProofs = [];
+        public IReadOnlyList<(InvokeWorkflowCommand Command, WorkflowEffect Effect)> ProcessProofs => processProofs;
+        private string RuntimeRunId => submission.AgentTaskBinding?.WorkerRunId ?? submission.RequestId;
         public WorkflowSubmission RuntimeSubmission => submission;
+        public WorkflowRun? LastAdvanceRun { get; private set; }
         private int sequence;
         public int EffectsCompleted => sequence;
         public int ProofReadCount { get; private set; }
@@ -1086,7 +2407,9 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
         public IReadOnlyList<WorkflowSteeringEntry> Steering { get; set; } = [];
         public int LaunchFailures { get; private set; }
         public WorkflowEffectState? LastProcessState { get; private set; }
-        public JsonElement Stages => Step.State.GetProperty("stages");
+        private JsonElement PolicyState => submission.DefinitionId == ProgrammingTaskWorkflowAdapter.Id
+            ? Step.State.GetProperty("programmingState") : Step.State;
+        public JsonElement Stages => PolicyState.GetProperty("stages");
         public string StageName => Stages.GetProperty("step").GetString()!;
         public bool Passed => Step.Next is CompleteWorkflow { Success: true };
         public bool Failed => Step.Next is CompleteWorkflow { Success: false };
@@ -1099,8 +2422,13 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
 
         public StageFixture(bool compilerBaseline = false, bool runtimeBaseline = false, bool requireChange = true,
             string? extraBuildArgument = null, string assembly = "bin/Release/net10.0/App.dll",
-            string[]? acceptedTools = null, JsonElement? executionSettings = null, string sourceSelector = "Program.cs", bool fourFiles = false, int stepLimit = 512, bool? verifyAfterEdit = null)
+            string[]? acceptedTools = null, JsonElement? executionSettings = null, string sourceSelector = "Program.cs", bool fourFiles = false, int stepLimit = 512, bool? verifyAfterEdit = null,
+            string? rootOverride = null, WorkflowSubmission? acceptedSubmission = null, bool compactResults = false)
         {
+            if (rootOverride is not null && !Path.IsPathFullyQualified(rootOverride))
+                throw new ArgumentException("The modeled fixture root must be absolute.", nameof(rootOverride));
+            Root = Path.GetFullPath(rootOverride ?? Path.Combine(Path.GetTempPath(), "cerebral-stage-policy-fixture"));
+            this.compactResults = compactResults;
             if (fourFiles) Files["Helper.cs"] = "class Helper\n{\n}\n";
             if (sourceSelector != "Program.cs") { Files[sourceSelector] = Files["Program.cs"]; Files.Remove("Program.cs"); }
             object expectedBuild = compilerBaseline
@@ -1125,15 +2453,19 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
             var settings = executionSettings ?? CerebralJson.Element(new { resolvedSettingsVersion = 5,
                 tools = (acceptedTools ?? new[] { "file.read", "file.edit", "file.write", "file.edit-range", "program.source.structure", "process.run" })
                     .Select(name => new { name }).ToArray() });
-            submission = new("staged-fixture", "conversation", "coding", ProgrammingAgentHarness.StagedId,
+            var defaultSubmission = new WorkflowSubmission("staged-fixture", "conversation", "coding", ProgrammingAgentHarness.StagedId,
                 ProgrammingAgentHarness.StagedVersion, "Inspect and repair the declared source.", null, input, settings, StepLimit: stepLimit)
                 { FailureLimits = new Dictionary<string, int> { ["cerebral.host:launch"] = 2 } };
-            Step = Harness().Advance(new(new WorkflowRun { Id = submission.RequestId, Submission = submission, Status = WorkflowStatus.Running }));
+            if (acceptedSubmission is not null && !JsonElement.DeepEquals(acceptedSubmission.Input, input))
+                throw new ArgumentException("The modeled input does not match the actual accepted producer plan.");
+            submission = acceptedSubmission ?? defaultSubmission;
+            Step = Harness().Advance(new(new WorkflowRun { Id = RuntimeRunId, Submission = submission, Status = WorkflowStatus.Running }));
         }
-        private static IAgentHarness Harness()
+        private IAgentHarness Harness()
         {
             using var plugin = new ProgrammingServicePlugin();
-            return plugin.Harnesses.Single(item => item.Descriptor.Id == ProgrammingAgentHarness.StagedId);
+            return plugin.Harnesses.Single(item => item.Descriptor.Id == submission.DefinitionId &&
+                item.Descriptor.Version == submission.DefinitionVersion);
         }
         public static StageFixture InRepair() { var fixture = new StageFixture(); fixture.ToRepair(); return fixture; }
         public void ToRepair() { ReadSources(); Process(0, "", ""); if (StageName == "baseline-check") Process(1, "", "EXPECTED FAILURE\n"); ReadSources(); }
@@ -1268,7 +2600,7 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
         public void Unknown() => Reply(WorkflowEffectState.Unknown, WorkflowContract.EmptyObject);
         public void WrongEffect() => Reply(WorkflowEffectState.Succeeded, WorkflowContract.EmptyObject, commandId: "cerebral.host:generate");
         public void Cancel() => Step = Harness().Advance(new(new WorkflowRun {
-            Id = submission.RequestId, Submission = submission, Status = WorkflowStatus.Cancelling, CancelRequested = true,
+            Id = RuntimeRunId, Submission = submission, Status = WorkflowStatus.Cancelling, CancelRequested = true,
             State = Step.State, Steering = Steering
         }));
         public void ChangeState(Action<JsonObject> change)
@@ -1308,14 +2640,27 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
         {
             if (sequence + 1 >= submission.StepLimit) throw new InvalidOperationException("Fixture exhausted its accepted effect budget before the next transition.");
             var command = Command;
+            // Match Engine persistence BEFORE policy consumption; defaults keep their
+            // original formatting. A produced result hash is never rewritten.
+            if (compactResults) data = JsonSerializer.SerializeToElement(data, CompactResultJson);
             var effect = new WorkflowEffect("stage-effect-" + ++sequence, commandId ?? command.CommandId, command.CommandVersion,
                 command.Arguments, WorkflowReplayPolicy.Never, state, data, error ?? (state == WorkflowEffectState.Failed ? "Fixture failure" : null), providerReceiptId);
-            // A new instance on every step exercises JSON continuation rather than retained plugin fields.
-            Step = Harness().Advance(new(new WorkflowRun {
-                Id = submission.RequestId, Submission = submission, Status = WorkflowStatus.Running, State = Step.State,
+            if (compactResults && command.CommandId == "cerebral.host:tool" &&
+                command.Arguments.GetProperty("name").GetString() == "process.run")
+            {
+                if (processProofs.Count >= 16) throw new InvalidOperationException("Modeled process-proof bound exceeded.");
+                processProofs.Add((command, effect));
+            }
+            // Retain only the last modeled input so the task adapter can reuse this exact
+            // completion transition; it is not another execution or a history/receipt store.
+            var advanceRun = new WorkflowRun {
+                Id = RuntimeRunId, Submission = submission, Status = WorkflowStatus.Running, State = Step.State,
                 Signal = new(WorkflowSignalKind.EffectResult, data), Effect = effect, Steering = Steering,
                 FailedEffects = new Dictionary<string, int> { ["cerebral.host:launch"] = LaunchFailures }
-            }));
+            };
+            // A new instance on every step exercises JSON continuation rather than retained plugin fields.
+            LastAdvanceRun = advanceRun;
+            Step = Harness().Advance(new(advanceRun));
         }
     }
 }

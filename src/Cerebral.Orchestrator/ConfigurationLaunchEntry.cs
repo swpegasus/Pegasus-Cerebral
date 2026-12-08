@@ -32,8 +32,7 @@ internal sealed record ConfigurationLaunchEntry(string Path, string Sha256)
         Func<Func<ConfigurationLaunchSubmission>, ConfigurationLaunchSubmission>? dispatchStart,
         ConfigurationManagedPluginOwnerBinding? ownerBinding = null)
     {
-        target = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", target.Endpoint.PipeName, target.Endpoint.InstanceId,
-            target.WorkerDataDirectory, target.DesktopDataDirectory, target.InstallationId])!;
+        target = ExistingWorkerDesktopOptions.FromArguments(target.ToArguments())!;
         ownerBinding?.RequireForChild(target);
         // Revalidate the mapping at use, including link checks. A stale/missing entry is an error;
         // it never falls back to installed configuration, discovery, HTTP or a different Worker.
@@ -88,8 +87,8 @@ internal sealed record ConfigurationLaunchEntry(string Path, string Sha256)
         {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = System.IO.Path.GetDirectoryName(entry)!
         };
-        foreach (var value in new[] { entry, "--attach-existing", target.Endpoint.PipeName, target.Endpoint.InstanceId,
-                     target.WorkerDataDirectory, target.DesktopDataDirectory, target.InstallationId }) start.ArgumentList.Add(value);
+        start.ArgumentList.Add(entry);
+        foreach (var value in target.ToArguments()) start.ArgumentList.Add(value);
         ownerBinding?.AppendArguments(start.ArgumentList);
         return start;
     }

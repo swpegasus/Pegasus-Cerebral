@@ -6,11 +6,13 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Cerebral.Client;
+using Cerebral.Core;
 
 namespace Cerebral.Tools;
 
 /// <summary>
-/// Owns the private service-to-service PAO session. Credential material is issued and
+/// Owns the separate resident-user v2 and headless service v1 PAO sessions. Credential material is issued and
 /// consumed only on this boundary; models, agent tool arguments, HTTP commands, and
 /// activity records never receive it.
 /// </summary>
@@ -31,6 +33,7 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
     private readonly Func<CancellationToken, Task<Stream>> _connect;
     private readonly bool _productionTransport;
     private readonly string? _credentialPath;
+    private readonly Lazy<CortexResidentAuthorizationClient?> _resident;
     private Stream? _session;
     private string? _credentialId;
     private long? _generation;
@@ -43,16 +46,18 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
             : Path.Combine(Path.GetFullPath(stateDirectory), "cerebral-application-authorization.dat");
         _connect = connect ?? ConnectPipeAsync;
         _productionTransport = connect is null;
+        _resident = new(() => CreateResident(stateDirectory));
     }
 
     /// <summary>Local eligibility only; Cortex still verifies the live SCM binding and signed publisher.</summary>
-    public string? UnavailableReason => _productionTransport ? ProductionUnavailableReason() : null;
+    public string? UnavailableReason => _resident.Value is not null ? null : _productionTransport ? ProductionUnavailableReason() : null;
 
-    public bool Configured => UnavailableReason is null &&
+    public bool Configured => _resident.Value is { } resident ? resident.Snapshot().Active : UnavailableReason is null &&
         (_session is not null || _credentialPath is not null && File.Exists(_credentialPath));
 
     public FullAccessSnapshot Snapshot()
     {
+        if (_resident.Value is { } resident) return resident.Snapshot();
         var remembered = _credentialPath is not null && File.Exists(_credentialPath);
         var unavailable = UnavailableReason;
         if (unavailable is not null) return new(false, remembered, null, null, null, unavailable);
@@ -67,6 +72,7 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
 
     public async Task<FullAccessSnapshot> EnableAsync(CancellationToken cancellationToken)
     {
+        if (_resident.Value is { } resident) return await resident.EnableAsync(cancellationToken).ConfigureAwait(false);
         EnsureWindowsAndState();
         await _gate.WaitAsync(cancellationToken);
         try
@@ -98,6 +104,7 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
 
     public async Task<FullAccessSnapshot> RotateAsync(CancellationToken cancellationToken)
     {
+        if (_resident.Value is not null) throw new InvalidOperationException("Resident credential rotation requires explicit revoke-all and a reviewed new scope. Existing custody was preserved.");
         EnsureWindowsAndState();
         await _gate.WaitAsync(cancellationToken);
         try
@@ -115,6 +122,7 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
 
     public async Task<FullAccessSnapshot> DisableAsync(CancellationToken cancellationToken)
     {
+        if (_resident.Value is { } resident) return await resident.DisableAsync(cancellationToken).ConfigureAwait(false);
         EnsureWindowsAndState();
         await _gate.WaitAsync(cancellationToken);
         try
@@ -138,6 +146,7 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
     public async Task<JsonElement> ExecuteUnifiedAsync(JsonElement arguments, string? defaultWorkingDirectory,
         CancellationToken cancellationToken, Action? beforeDispatch)
     {
+        if (_resident.Value is { } resident) return await resident.ExecuteUnifiedAsync(arguments, defaultWorkingDirectory, cancellationToken, beforeDispatch).ConfigureAwait(false);
         EnsureWindowsAndState();
         await _gate.WaitAsync(cancellationToken);
         try
@@ -165,6 +174,7 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
 
     public async Task EnsureReadyAsync(CancellationToken cancellationToken)
     {
+        if (_resident.Value is { } resident) { await resident.EnsureReadyAsync(cancellationToken).ConfigureAwait(false); return; }
         EnsureWindowsAndState();
         await _gate.WaitAsync(cancellationToken);
         try { await EnsureConnectedAsync(cancellationToken); }
@@ -242,6 +252,25 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Cortex application authorization requires the Windows system service.");
         if (_credentialPath is null) throw new InvalidOperationException("Cerebral application authorization requires the Worker service data directory.");
         if (UnavailableReason is { } unavailable) throw new UnauthorizedAccessException(unavailable);
+    }
+
+    private CortexResidentAuthorizationClient? CreateResident(string? stateDirectory)
+    {
+        if (!_productionTransport || !OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(stateDirectory)) return null;
+        using var identity = WindowsIdentity.GetCurrent();
+        using var process = Process.GetCurrentProcess();
+        if (process.SessionId <= 0 || identity.User?.Value is null or "S-1-5-18" or "S-1-5-19" or "S-1-5-20") return null;
+        var binding = InstalledWorkerBindingStore.ReadRegisteredUser();
+        if (binding is null || binding.OwnerSid != identity.User.Value ||
+            !InstalledWorkerBinding.PathEquals(binding.DataDirectory, Path.GetFullPath(stateDirectory), true) ||
+            !InstalledWorkerBinding.PathEquals(binding.WorkerExecutable, Environment.ProcessPath ?? "", false)) return null;
+        var session = process.SessionId;
+        return new(binding, new CortexResidentCredentialStore(binding),
+            async token =>
+            {
+                if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Resident Cortex identity requires Windows.");
+                return await CortexResidentServerIdentity.ConnectAsync(binding, session, token).ConfigureAwait(false);
+            });
     }
 
     private static string? ProductionUnavailableReason()
@@ -324,6 +353,7 @@ public sealed class CortexApplicationAuthorization : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (_resident.IsValueCreated && _resident.Value is { } resident) await resident.DisposeAsync().ConfigureAwait(false);
         await _gate.WaitAsync();
         try { await DisposeSessionAsync(); }
         finally { _gate.Release(); _gate.Dispose(); }
@@ -373,6 +403,9 @@ internal static class UnifiedPaoRequest
 
     public static object From(JsonElement arguments, string? defaultWorkingDirectory)
     {
+        if (arguments.ValueKind == JsonValueKind.Object && arguments.EnumerateObject()
+            .GroupBy(property => property.Name, StringComparer.Ordinal).Any(group => group.Count() != 1))
+            throw new ArgumentException("PAO argument fields must be unique.");
         if (arguments.ValueKind != JsonValueKind.Object || !arguments.TryGetProperty("op", out var selector) || selector.ValueKind != JsonValueKind.String ||
             selector.GetString() is not { } publicOperation || !Routes.TryGetValue(publicOperation, out var route))
             throw new ArgumentException("PAO requires a recognized operation.");
@@ -383,11 +416,22 @@ internal static class UnifiedPaoRequest
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         string? body = null, rid = null, ws = null, cwd = null;
         var detail = false;
+        var system = false;
         foreach (var property in arguments.EnumerateObject())
         {
             if (property.Name is "op" or "output") continue;
-            if (property.Name is "root" or "root_code" or "credential" or "pathRoots")
+            if (property.Name is "root" or "root_code" or "credential" or "credentialSha256" or "pathRoots" or
+                "connectionAuthority" or "applicationAuthority" or "residentApplicationAuthority")
                 throw new UnauthorizedAccessException("Authorization fields are owned by the Cerebral service boundary.");
+            if (property.Name == "system")
+            {
+                if (property.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    throw new ArgumentException("PAO system intent must be a JSON boolean.");
+                // System intent is a routing request, never a credential or grant. Cortex
+                // independently checks the authenticated application authority at admission.
+                system = property.Value.GetBoolean();
+                continue;
+            }
             if (property.Name is "text" or "vars")
             {
                 if (property.Value.ValueKind != JsonValueKind.String) throw new ArgumentException($"PAO field '{property.Name}' must be text.");
@@ -432,6 +476,6 @@ internal static class UnifiedPaoRequest
         if (route.Mode is not null) values["mode"] = route.Mode;
         if (body is not null && Encoding.UTF8.GetByteCount(body) > 1024 * 1024) throw new ArgumentException("PAO body exceeds 1 MiB.");
         cwd ??= defaultWorkingDirectory;
-        return new { op = route.Operation, arg = values, rid, ws, cwd, root = (string?)null, quiet = false, detail, pathRoots = (object?)null, body };
+        return new { op = route.Operation, arg = values, rid, ws, cwd, root = (string?)null, quiet = false, detail, pathRoots = (object?)null, body, system };
     }
 }

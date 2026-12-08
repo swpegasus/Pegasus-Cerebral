@@ -62,7 +62,7 @@ public static class InterfacePathPolicy
             {
                 if (!Path.GetFileName(exact).Equals(NativeDesktopPluginPackage.ManifestFileName, StringComparison.OrdinalIgnoreCase))
                     throw new ArgumentException("A native plugin presentation requires the package's exact desktop-plugin.json beneath a selected project root, explicit folder grant, or active Full Access.");
-                NativeDesktopPluginPackage.Inspect(exact);
+                NativeDesktopPluginPackage.InspectWithHostFacetRequirements(exact);
                 generatedSourceRoot = PluginScaffoldToolExtension.ValidateDesktopPresentationSource(context, exact);
             }
         }

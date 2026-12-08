@@ -24,6 +24,7 @@ internal static class RegisteredReasoningIntegrationChecks
         await CleanupFaultAsync(Check);
         await RetirementAndStaleAsync(Check);
         await PreparedProtocolAsync(Check);
+        await KnownOutputRejectionAsync(Check);
         return passed.ToArray();
     }
     private static ModelGenerationRequest Request(string model, bool reasoning) => new(model,
@@ -254,6 +255,123 @@ internal static class RegisteredReasoningIntegrationChecks
         }
     }
 
+    private static async Task KnownOutputRejectionAsync(Action<bool, string> check)
+    {
+        using var schema = JsonDocument.Parse("{\"type\":\"object\"}");
+        ModelGenerationRequest RequestFor(ProtocolComposition fixture) => new(fixture.ModelId,
+            [new("user", [new TextContentPart("fixed fixture")])], 8192, 256, ResponseSchema: schema.RootElement)
+            { ReasoningTokens = 128 };
+        await using (var fixture = new ProtocolComposition())
+        {
+            var prepared = await fixture.Adapter.PrepareAsync(RequestFor(fixture), default);
+            var callbacks = new List<string>();
+            var result = await prepared.GenerateAsync(callbacks.Add, default);
+            check(View(prepared).Observe().OutputRejection is null,
+                "registered_known_rejection_remains_unavailable_before_outer_disposal");
+            await prepared.DisposeAsync();
+            var observed = View(prepared).Observe();
+            check(result is { Finish: ModelGenerationFinish.Unknown, Text.Length: 0 } &&
+                callbacks.Count == 0 && observed.OutputRejection?.Matches(result, prepared.Metadata) == true &&
+                !observed.OutputRejection.Matches(result with { }, prepared.Metadata) &&
+                observed.RegistryCleanup is { LogicalRetirement: true, DelegatedDisposeReturned: true } &&
+                fixture.Protocol.Pool.AvailableCount == 1 && fixture.Service.Observe().ActiveCallbacks == 0,
+                "actual_http_reasoning_accounting_registry_configured_chain_preserves_only_exact_settled_rejection");
+        }
+        await using (var fixture = new ProtocolComposition())
+        {
+            using var cancellation = new CancellationTokenSource();
+            var prepared = await fixture.Adapter.PrepareAsync(RequestFor(fixture), default);
+            var result = await prepared.GenerateAsync(null, cancellation.Token);
+            cancellation.Cancel(); // Inner linked CTS was already disposed; the OUTER caller still vetoes.
+            await prepared.DisposeAsync();
+            check(result.Finish == ModelGenerationFinish.Unknown && View(prepared).Observe().OutputRejection is null &&
+                fixture.Protocol.Pool.AvailableCount == 1,
+                "configured_outer_late_cancellation_vetoes_a_settled_native_rejection");
+        }
+        await using (var fixture = new ProtocolComposition())
+        {
+            fixture.Protocol.CleanupGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var prepared = await fixture.Adapter.PrepareAsync(RequestFor(fixture), default);
+            var running = prepared.GenerateAsync(null, default);
+            Task disposal;
+            try
+            {
+                await fixture.Protocol.CleanupEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                disposal = prepared.DisposeAsync().AsTask();
+            }
+            finally { fixture.Protocol.CleanupGate.TrySetResult(); }
+            await running; await disposal;
+            check(View(prepared).Observe().OutputRejection is null && fixture.Protocol.Pool.AvailableCount == 1,
+                "premature_outer_disposal_never_certifies_known_output_rejection");
+        }
+    }
+
+    // Actual prepared reasoning HTTP parser + real accounting/registry/configured wrappers.
+    // The only fixture boundary is HttpMessageHandler; no model process or private proof is synthesized.
+    internal sealed class ProtocolComposition : IAsyncDisposable
+    {
+        internal readonly ProtocolFixture Protocol = new() { ContextTokens = 8192, InputTokens = 3,
+            InstanceId = Guid.NewGuid().ToString("N"), Scenario = "malformed", ReportCache = true };
+        internal readonly ModelExecutionAccounting Accounting = new(coverageComplete: true);
+        internal readonly RegisteredNativeGenerationService Service;
+        private readonly NativeRegistrationLifetime lifetime;
+        private readonly ConfiguredWorkflowModelCoordinator coordinator;
+        internal string ModelId { get; }
+        internal IModelRuntimeAdapter Adapter { get; }
+        internal ProtocolComposition(ModelRuntime? usageOwner = null, string modelId = "fixture.protocol")
+        {
+            ModelId = modelId;
+            var binding = new AdapterBinding("worker.local.llama.cpp", modelId, Protocol.InstanceId,
+                LlamaPreparedGeneration.Adapter.AdapterId, LlamaPreparedGeneration.Adapter.Version);
+            IModelRuntimeAdapter provider = new ProtocolProvider(Protocol, Accounting);
+            if (usageOwner is not null) provider = usageOwner.TrackExternalUsage(provider);
+            var registry = new AdapterRegistry(); var fence = new NativeRegistrationFence();
+            registry.Register(binding.BackendId, binding.ModelId, binding.InstanceId, provider, fence,
+                [LlamaPreparedGeneration.Adapter with { SupportsReasoning = false }, LlamaPreparedReasoningGeneration.Adapter]);
+            Service = new(registry, binding, fence, 8192, "fixture.runtime", Accounting.ProcessGenerationId);
+            var ownership = Accounting.Begin(ModelOwnershipKind.CapabilityLease, modelId, requiresAdmission: false);
+            ownership.Bind(instanceId: binding.InstanceId); ownership.Phase(ModelOwnershipPhase.Ready, effectStarted: true);
+            lifetime = new(Service, fence, ownership);
+            coordinator = new(modelId, (_, _) => Task.FromResult<IWorkflowReadinessLease>(new ProtocolReadiness(Service)),
+                (_, actual, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (actual.InstanceId != binding.InstanceId) throw new InvalidOperationException("Fixture instance changed.");
+                    return Task.CompletedTask;
+                });
+            Adapter = coordinator.ForAccepted(new(modelId, "fixture.gguf", null, [], 8192, 1, 0), reasoning: true);
+        }
+        public async ValueTask DisposeAsync()
+        {
+            try { await coordinator.DisposeAsync(); }
+            finally
+            {
+                try
+                {
+                    var error = await lifetime.BeginRetirement().WaitAsync(TimeSpan.FromSeconds(3));
+                    if (error is not null) throw error;
+                }
+                finally { Protocol.Dispose(); }
+            }
+        }
+    }
+    private sealed class ProtocolReadiness(IRegisteredNativeGenerationService service) : IWorkflowReadinessLease
+    {
+        public IRegisteredNativeGenerationService Registration => service;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+    private sealed class ProtocolProvider(ProtocolFixture fixture, ModelExecutionAccounting accounting) : IModelRuntimeAdapter
+    {
+        public ModelAdapterDescriptor Descriptor => LlamaPreparedGeneration.Adapter with { SupportsReasoning = true };
+        public async Task<IPreparedModelGeneration> PrepareAsync(ModelGenerationRequest request, CancellationToken token)
+        {
+            var ownership = accounting.Begin(ModelOwnershipKind.LocalPreparation, request.ModelId);
+            ownership.Bind(instanceId: fixture.InstanceId);
+            var prepared = await fixture.PrepareAsync(request, ownership, token);
+            return new AccountingPreparedGeneration(prepared, ownership, cancellationToken: token);
+        }
+    }
+
     private sealed class Composition : IAsyncDisposable
     {
         internal readonly ModelExecutionAccounting Accounting = new(coverageComplete: true);
@@ -348,19 +466,25 @@ internal static class RegisteredReasoningIntegrationChecks
         internal readonly List<JsonElement> Counted = [];
         internal readonly TaskCompletionSource CountEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource AllowCount = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal bool HoldFirstCount, RejectCount, SplitDraft, IdleUnconfirmed;
+        internal bool HoldFirstCount, RejectCount, SplitDraft, IdleUnconfirmed, ReportCache;
         internal string? DraftVisible;
         internal string Scenario = "";
         internal int SlotReads;
+        internal int ContextTokens = 2048, InputTokens = 1700;
+        internal string InstanceId = "fixture.protocol.instance";
+        internal TaskCompletionSource? CleanupGate;
+        internal readonly TaskCompletionSource CleanupEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal JsonElement? Generated;
         private readonly HttpClient http;
         internal ProtocolFixture()
         { http = new(this, disposeHandler: false) { BaseAddress = new Uri("http://fixture.invalid/") }; }
-        internal async Task<IPreparedModelGeneration> PrepareAsync(ModelGenerationRequest request)
+        internal async Task<IPreparedModelGeneration> PrepareAsync(ModelGenerationRequest request,
+            ModelExecutionAccounting.ModelOwnership? ownership = null, CancellationToken token = default)
         {
-            var slot = await Pool.AcquireAsync(() => { }, default);
-            return await LlamaPreparedReasoningGeneration.PrepareAsync(http, slot, "fixture.protocol.instance", request,
-                ["stop", "", "stop"], () => false, default,
+            var slot = await Pool.AcquireAsync(() => ownership?.Complete(), token,
+                reason => ownership?.Unknown(reason));
+            return await LlamaPreparedReasoningGeneration.PrepareAsync(http, slot, InstanceId, request,
+                ["stop", "", "stop"], () => false, token,
                 new(TimeSpan.FromMilliseconds(30), TimeSpan.FromMilliseconds(60), TimeSpan.FromMilliseconds(5)));
         }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
@@ -369,7 +493,9 @@ internal static class RegisteredReasoningIntegrationChecks
             if (path == "/slots")
             {
                 SlotReads++;
-                return JsonResponse(new[] { new { id = 0, n_ctx = 2048, is_processing = IdleUnconfirmed && SlotReads > 1 } });
+                if (SlotReads > 1 && CleanupGate is not null)
+                { CleanupEntered.TrySetResult(); await CleanupGate.Task.WaitAsync(token); }
+                return JsonResponse(new[] { new { id = 0, n_ctx = ContextTokens, is_processing = IdleUnconfirmed && SlotReads > 1 } });
             }
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             var frozen = body.RootElement.Clone();
@@ -378,11 +504,11 @@ internal static class RegisteredReasoningIntegrationChecks
                 Counted.Add(frozen); CountEntered.TrySetResult();
                 if (HoldFirstCount && Counted.Count == 1) await AllowCount.Task.WaitAsync(token);
                 if (RejectCount) return new(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":{}}") };
-                return JsonResponse(new { @object = "response.input_tokens", input_tokens = 1700 });
+                return JsonResponse(new { @object = "response.input_tokens", input_tokens = InputTokens });
             }
             if (path != "/v1/chat/completions") throw new InvalidOperationException("Unexpected in-memory fixture endpoint.");
             Generated = frozen;
-            var input = Scenario == "input-mismatch" ? 1701 : 1700;
+            var input = Scenario == "input-mismatch" ? InputTokens + 1 : InputTokens;
             var output = Scenario == "length" ? frozen.GetProperty("max_tokens").GetInt32() :
                 Scenario == "usage-overflow" ? frozen.GetProperty("max_tokens").GetInt32() + 1 : 7;
             var visible = Scenario switch
@@ -401,10 +527,13 @@ internal static class RegisteredReasoningIntegrationChecks
                 : Frame(new { content = visible }, null);
             var invalidFrame = Scenario == "protocol"
                 ? "data: {\"id\":\"changed-completion\",\"choices\":[{\"index\":0,\"delta\":{}}]}\n\n" : "";
+            var counts = new Dictionary<string, object>
+                { ["prompt_tokens"] = input, ["completion_tokens"] = output, ["total_tokens"] = input + output };
+            if (ReportCache) counts["prompt_tokens_details"] = new { cached_tokens = 1 };
             var stream = Frame(new { reasoning_content = Hidden }, null) +
                 publicFrames + invalidFrame + Frame(new { }, finish) +
                 "data: " + JsonSerializer.Serialize(new { id = "fixture-completion", choices = Array.Empty<object>(),
-                    usage = new { prompt_tokens = input, completion_tokens = output, total_tokens = input + output } }) +
+                    usage = counts }) +
                 "\n\ndata: [DONE]\n\n";
             var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(stream, Encoding.UTF8) };
             response.Content.Headers.ContentType = new MediaTypeHeaderValue("text/event-stream");
@@ -414,7 +543,7 @@ internal static class RegisteredReasoningIntegrationChecks
             { Content = new StringContent(JsonSerializer.Serialize(value), Encoding.UTF8, "application/json") };
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { AllowCount.TrySetResult(); http.Dispose(); }
+            if (disposing) { AllowCount.TrySetResult(); CleanupGate?.TrySetResult(); http.Dispose(); }
             base.Dispose(disposing);
         }
     }

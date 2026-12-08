@@ -29,7 +29,7 @@ internal sealed record EngineCapabilityCheckReceipt(string CheckId, string Reque
 /// <summary>One A/B-parameterized owner check; independent historical helper roles remain unchanged.</summary>
 internal static class EngineCapabilityCheck
 {
-    private const string RootTask = "10000000-0000-4000-8000-000000000003";
+    private const string RootTask = "01a12d3c-3e5c-74c0-ac4e-90757108c5a8";
     internal static string PlanSha256(EngineCapabilityCheckPlan plan)
     {
         Validate(plan);

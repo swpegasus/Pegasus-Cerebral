@@ -11,6 +11,60 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 
+if (args.FirstOrDefault() == "--owned-child")
+{
+    if (args.Length != 5) { Console.Error.WriteLine("Invalid owned process fixture arguments."); return 2; }
+    return await ExpectedProcessOutcomeTests.ChildAsync(args);
+}
+if (args.FirstOrDefault() == "--owned-provider")
+{
+    if (args.Length != 3) { Console.Error.WriteLine("Invalid owned provider fixture arguments."); return 2; }
+    return await ExpectedProcessOutcomeTests.ProviderAsync(args);
+}
+if (args.FirstOrDefault() is "--expected-process-outcomes-only" or "--native-process-outcomes-only")
+{
+    var historical = args[0] == "--expected-process-outcomes-only";
+    if (historical ? args.Length != 2 || !Path.IsPathFullyQualified(args[1]) : args.Length != 1)
+    {
+        Console.Error.WriteLine(historical
+            ? "Usage: --expected-process-outcomes-only <absolute accepted Cerebral.Tools.dll>"
+            : "Usage: --native-process-outcomes-only");
+        return 2;
+    }
+    // The fixture starts this same DLL through Environment.ProcessPath; require the dotnet host
+    // so its fixed child arguments cannot be interpreted as a default full-suite apphost launch.
+    if (Environment.ProcessPath is not { } host ||
+        !string.Equals(Path.GetFileNameWithoutExtension(host), "dotnet", StringComparison.OrdinalIgnoreCase))
+    { Console.Error.WriteLine("Run this focused selector with dotnet and the Tools.Tests DLL."); return 2; }
+    var tempParent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+    var ownedPrefix = historical ? "cerebral-expected-process-outcomes-" : "cerebral-native-process-outcomes-";
+    var ownedName = ownedPrefix + Guid.NewGuid().ToString("N");
+    var fixtureRoot = Path.GetFullPath(Path.Combine(tempParent, ownedName));
+    try
+    {
+        var result = historical
+            ? await ExpectedProcessOutcomeTests.RunAsync(fixtureRoot, args[1])
+            : await ExpectedProcessOutcomeTests.RunCurrentAsync(fixtureRoot);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (Path.GetFileName(fixtureRoot) != ownedName ||
+            !Guid.TryParseExact(ownedName[ownedPrefix.Length..], "N", out _) ||
+            !string.Equals(Path.GetDirectoryName(fixtureRoot), tempParent, comparison) ||
+            !Directory.Exists(fixtureRoot) ||
+            new DirectoryInfo(tempParent).Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+            new DirectoryInfo(fixtureRoot).Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new IOException("The owned process-outcome scratch changed before cleanup.");
+        Directory.Delete(fixtureRoot, recursive: true);
+        object summary = historical ? result : new { result, historicalBaselineComparison = "NOT EXECUTED in current-outcomes mode" };
+        Console.WriteLine(JsonSerializer.Serialize(summary));
+        return 0;
+    }
+    catch
+    {
+        Console.Error.WriteLine($"Process-outcome fixture failed; inspect owned scratch if present: {fixtureRoot}");
+        throw;
+    }
+}
+
 if (args.Length == 2 && args[0] == "--plugin-projects-projection-probe")
     return await PluginProjectsProjectionProbe.RunAsync(args[1]);
 
@@ -44,13 +98,18 @@ if (args.Length == 1 && args[0] == "--application-authorization-only")
     var authorizationChecks = 0;
     try
     {
-        await ApplicationAuthorizationTests.RunAsync(authorizationRoot, (passed, message) =>
+        void CheckAuthorization(bool passed, string message)
         {
             if (!passed) throw new InvalidOperationException(message);
             authorizationChecks++;
             Console.WriteLine("PASS: " + message);
-        });
-        Console.WriteLine($"Application authorization checks passed ({authorizationChecks}; production eligibility preflight and injected local-pipe fixture; no installed provider dispatch).");
+        }
+        await ResidentApplicationProtocolTests.RunAsync(CheckAuthorization);
+        ResidentPaoMappingTests.Run(CheckAuthorization);
+        await CortexResidentServerIdentityTests.RunAsync(CheckAuthorization);
+        await CortexResidentAuthorizationTests.RunAsync(CheckAuthorization);
+        await ApplicationAuthorizationTests.RunAsync(authorizationRoot, CheckAuthorization);
+        Console.WriteLine($"Application authorization checks passed ({authorizationChecks}; resident-wire memory streams, strict PAO mapping, production eligibility preflight and injected local-pipe fixture; no installed provider dispatch).");
         return 0;
     }
     finally { Directory.Delete(authorizationRoot, recursive: true); }

@@ -44,6 +44,8 @@ public sealed class AgentHarnessSnapshot
         {
             Submission = run.Submission with
             {
+                AgentTaskBinding = run.Submission.AgentTaskBinding is { } binding
+                    ? binding with { FullTask = binding.FullTask with { } } : null,
                 Input = run.Submission.Input.Clone(),
                 SettingsSnapshot = run.Submission.SettingsSnapshot.Clone(),
                 FailureLimits = new ReadOnlyDictionary<string, int>(new Dictionary<string, int>(run.Submission.FailureLimits, StringComparer.Ordinal))

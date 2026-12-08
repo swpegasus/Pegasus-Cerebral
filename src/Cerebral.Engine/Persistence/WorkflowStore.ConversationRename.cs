@@ -1,3 +1,4 @@
+using Cerebral.Engine.Workflows;
 using System.Text;
 using Cerebral.Contracts.Workflows;
 using Microsoft.Data.Sqlite;
@@ -23,16 +24,17 @@ public sealed partial class WorkflowStore
 
     /// <summary>Updates only the human title. The caller owns installation-owner authorization.
     /// A retry returns its original receipt even after later renames, without reverting the latest title.</summary>
-    public ConversationRenameResult RenameConversation(ConversationRenameRequest request)
+    public ConversationRenameResult RenameConversation(ConversationRenameRequest request) => RenameConversationCore(request, null);
+    public ConversationRenameResult RenameConversation(ConversationRenameRequest request, WorkflowResourceSelection selection) =>
+        RenameConversationCore(request, selection ?? throw new ArgumentNullException(nameof(selection)));
+    private ConversationRenameResult RenameConversationCore(ConversationRenameRequest request, WorkflowResourceSelection? selection)
     {
-        ArgumentNullException.ThrowIfNull(request);
-        Identifier(request.RequestId, nameof(request.RequestId));
-        Identifier(request.DefinitionId, nameof(request.DefinitionId), maximum: 256);
-        Identifier(request.ConversationId, nameof(request.ConversationId));
-        if (request.ExpectedTitleRevision < 0) throw new ArgumentOutOfRangeException(nameof(request.ExpectedTitleRevision));
-        ValidateConversationTitle(request.Title);
-        return journal.Transact((connection, transaction) =>
+        ValidateRenameRequest(request);
+        if (UsesSlots && selection is null) throw EpochDenied(Admission.Snapshot!.Binding);
+        if (!UsesSlots && selection is not null) throw new InvalidOperationException("Addressed selection requires slot mode.");
+        return AdmissionTransact((connection, transaction) =>
         {
+            if (UsesSlotsIn(transaction)) return RenameSlot(connection, transaction, request, selection!, null);
             using (var receipt = EventJournal.Command(connection, transaction,
                 "SELECT request,response FROM workflow_conversation_renames WHERE request_id=$id;"))
             {
@@ -79,9 +81,53 @@ public sealed partial class WorkflowStore
         });
     }
 
+    /// <summary>Exact passive legacy receipt read, including after a head transition. No title recheck,
+    /// selection minting or mutation; the caller still owns normal installation-owner authorization.</summary>
+    public ConversationRenameResult? ReadConversationRenameReceipt(ConversationRenameRequest request)
+    {
+        ValidateRenameRequest(request);
+        using var connection = journal.Open(); using var transaction = connection.BeginTransaction(deferred: true);
+        using var receipt = AdmissionReadCommand(connection, transaction, """
+            SELECT CASE WHEN length(CAST(request AS BLOB))<=$maximum THEN request END,
+                CASE WHEN length(CAST(response AS BLOB))<=$maximum THEN response END
+            FROM workflow_conversation_renames WHERE request_id=$id;
+            """);
+        receipt.Parameters.AddWithValue("$id", request.RequestId); receipt.Parameters.AddWithValue("$maximum", MaximumRunBytes);
+        using var reader = receipt.ExecuteReader(); if (!reader.Read()) return null;
+        if (reader.IsDBNull(0) || reader.IsDBNull(1)) throw new InvalidDataException("Stored rename receipt exceeds its bound.");
+        var stored = reader.GetString(0);
+        if (ReadConversationRenameOrigin(stored).Tagged || !Equivalent(Deserialize<ConversationRenameRequest>(stored), request)) return null;
+        return Deserialize<ConversationRenameResult>(reader.GetString(1));
+    }
+    /// <summary>Passive exact addressed receipt only. A previous namespace is readable, never retargeted.</summary>
+    public ConversationRenameResult? ReadConversationRenameReceipt(ConversationRenameRequest request, WorkflowResourceSelection selection)
+    {
+        ValidateRenameRequest(request); ArgumentNullException.ThrowIfNull(selection);
+        using var connection = journal.Open(); using var transaction = connection.BeginTransaction(deferred: true);
+        return ReadSlotRenameReceipt<ConversationRenameResult>(connection, transaction,
+            new(SlotRenameOrigin, selection, request, null), out _);
+    }
+    private static void ValidateRenameRequest(ConversationRenameRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        Identifier(request.RequestId, nameof(request.RequestId));
+        Identifier(request.DefinitionId, nameof(request.DefinitionId), maximum: 256);
+        Identifier(request.ConversationId, nameof(request.ConversationId));
+        if (request.ExpectedTitleRevision < 0) throw new ArgumentOutOfRangeException(nameof(request.ExpectedTitleRevision));
+        ValidateConversationTitle(request.Title);
+    }
+
     private static ConversationRenameResult WriteConversationTitle(SqliteConnection connection, SqliteTransaction transaction,
         ConversationRenameRequest request, long revision)
     {
+        if (UsesSlotsIn(transaction))
+        {
+            SaveSlotBody(connection, transaction, new(request.ConversationId, WorkflowRetainedResourceKind.ConversationTitle, request.ConversationId),
+                [request.ConversationId, request.Title, checked(revision + 1)]);
+            return new(request.ConversationId, request.Title, checked(revision + 1));
+        }
+        GuardResource(connection, transaction, request.ConversationId,
+            WorkflowRetainedResourceKind.ConversationTitle, request.ConversationId);
         var result = new ConversationRenameResult(request.ConversationId, request.Title, checked(revision + 1));
         using (var update = EventJournal.Command(connection, transaction, """
             INSERT INTO workflow_conversation_titles(conversation_id,title,revision)

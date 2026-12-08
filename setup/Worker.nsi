@@ -4,13 +4,21 @@ Unicode true
 !include "FileFunc.nsh"
 !include "x64.nsh"
 !include "nsDialogs.nsh"
+!include "WinMessages.nsh"
 !include "StrFunc.nsh"
 ${Using:StrFunc} StrStr
+!ifndef CEREBRAL_BOOTSTRAP_GUARD_PLUGIN_DIR
+  !error "The standalone Worker installer requires one explicit PegasusBootstrap.dll directory."
+!endif
+!if ! /FileExists "${CEREBRAL_BOOTSTRAP_GUARD_PLUGIN_DIR}\PegasusBootstrap.dll"
+  !error "The declared standalone Worker bootstrap guard is missing."
+!endif
+!addplugindir /x86-unicode "${CEREBRAL_BOOTSTRAP_GUARD_PLUGIN_DIR}"
 !searchparse /file "..\Directory.Build.props" "<Version>" CEREBRAL_VERSION "</Version>"
 
 Name "Pegasus Cerebral Worker"
 !ifndef PAO_OUT
-  !define PAO_OUT "..\deploy\Cerebral-Worker-Setup.exe"
+  !error "The guarded standalone Worker inner installer requires one explicit private output path."
 !endif
 OutFile "${PAO_OUT}"
 RequestExecutionLevel admin
@@ -44,6 +52,7 @@ Page custom WorkerProvisioningPageCreate WorkerProvisioningPageLeave
 
 Var WorkerRid
 Var WorkerSource
+Var KitSourceRoot
 Var NativePowerShell
 Var StateDir
 Var UserDataDir
@@ -64,9 +73,32 @@ Var WorkerPortInput
 Var AutoPortCheckbox
 Var AdvertisedHostInput
 Var InvitationPathInput
+Var InvitationDestinationLabel
+Var InvitationPreviewInput
+Var InvitationPreviewPath
+Var InvitationPreviewReady
+Var InvitationPreviewDirty
+Var InvitationPreviousPreviewPath
+Var InvitationWasDirty
 Var RemoteFieldLabel
 
+Function AdmitBootstrapSource
+  StrCpy $KitSourceRoot ""
+  ClearErrors
+  PegasusBootstrap::Admit
+  IfErrors bootstrap_source_refused
+  Pop $KitSourceRoot
+  IfErrors bootstrap_source_refused
+  StrCmp $KitSourceRoot "" bootstrap_source_refused bootstrap_source_admitted
+  bootstrap_source_refused:
+    MessageBox MB_ICONSTOP "The signed standalone Worker source could not be admitted." /SD IDOK
+    SetErrorLevel 1603
+    Quit
+  bootstrap_source_admitted:
+FunctionEnd
+
 Function .onInit
+  Call AdmitBootstrapSource
   SetShellVarContext all
   # With the all-users shell context, $APPDATA resolves to ProgramData.
   StrCpy $StateDir "$APPDATA\Pegasus\Cerebral Worker"
@@ -76,7 +108,9 @@ Function .onInit
   StrCpy $WorkerPort "2667"
   StrCpy $RemoteSelected 1
   StrCpy $AutoPort 1
-  StrCpy $InvitationPath "$EXEDIR\Pegasus-$WorkerName.CerebralWorker"
+  # A fresh remote invitation contains a bearer credential. Never default its
+  # output to the immutable public kit or the private bootstrap stage.
+  StrCpy $InvitationPath ""
   ReadRegStr $0 HKLM "Software\Pegasus\Cerebral" "InstallDir"
   ${If} $0 != ""
     MessageBox MB_ICONSTOP "The full Pegasus Cerebral x64 product already owns this computer's Worker. Use Cerebral Setup to update it." /SD IDOK
@@ -133,25 +167,129 @@ Function .onInit
     ${EndIf}
     StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   ${ElseIf} ${IsNativeIA32}
-    StrCpy $WorkerRid "win-x86"
-    ${If} $ExistingWorkerDir == ""
-      StrCpy $INSTDIR "$PROGRAMFILES32\Pegasus\Cerebral Worker"
-    ${EndIf}
-    StrCpy $NativePowerShell "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+    MessageBox MB_ICONSTOP "The standalone Worker requires Windows x64 or Windows ARM64. Windows x86 is unsupported." /SD IDOK
+    SetErrorLevel 1603
+    Abort
   ${Else}
-    MessageBox MB_ICONSTOP "This Worker installer supports Windows x64, Windows ARM64, and Windows x86." /SD IDOK
+    MessageBox MB_ICONSTOP "This Worker installer supports Windows x64 and Windows ARM64." /SD IDOK
+    SetErrorLevel 1603
     Abort
   ${EndIf}
-  StrCpy $WorkerSource "$EXEDIR\Workers\$WorkerRid"
+  StrCpy $WorkerSource "$KitSourceRoot\Workers\$WorkerRid"
   IfFileExists "$WorkerSource\Cerebral.Worker.exe" +3 0
-    MessageBox MB_ICONSTOP "The adjacent $WorkerRid Worker payload is missing. Keep the Workers folder beside this installer." /SD IDOK
+    MessageBox MB_ICONSTOP "The admitted $WorkerRid Worker payload is missing from this kit." /SD IDOK
     Abort
-  IfFileExists "$EXEDIR\Support\Install-CerebralWorker.ps1" +3 0
-    MessageBox MB_ICONSTOP "The standalone Worker installation helper is missing. Keep the Support folder beside this installer." /SD IDOK
+  IfFileExists "$KitSourceRoot\Support\Install-CerebralWorker.ps1" +3 0
+    MessageBox MB_ICONSTOP "The standalone Worker installation helper is missing from this kit." /SD IDOK
     Abort
-  IfFileExists "$EXEDIR\Support\Register-CerebralOwnerPipe.ps1" +3 0
-    MessageBox MB_ICONSTOP "The protected owner-pipe helper is missing. Keep the Support folder beside this installer." /SD IDOK
+  IfFileExists "$KitSourceRoot\Support\Register-CerebralOwnerPipe.ps1" +3 0
+    MessageBox MB_ICONSTOP "The protected owner-pipe helper is missing from this kit." /SD IDOK
     Abort
+FunctionEnd
+
+Function InspectInvitationOutput
+  StrCpy $InvitationPreviewReady 0
+  StrCpy $InvitationPreviewPath ""
+  ${If} $RemoteSelected != 1
+    Return
+  ${EndIf}
+  ${If} $StateDir == ""
+    Return
+  ${EndIf}
+  ${If} $WorkerName == ""
+    Return
+  ${EndIf}
+  # These values become quoted argv; never let a quote split one selected path
+  # into another management option. The Worker checks the full path policy.
+  ${StrStr} $0 $StateDir '$\"'
+  ${If} $0 != ""
+    Return
+  ${EndIf}
+  ${StrStr} $0 $WorkerName '$\"'
+  ${If} $0 != ""
+    Return
+  ${EndIf}
+  ${StrStr} $0 $InvitationPath '$\"'
+  ${If} $0 != ""
+    Return
+  ${EndIf}
+  StrCpy $0 $StateDir 1 -1
+  ${If} $0 == "\"
+    Return
+  ${EndIf}
+  StrCpy $0 $WorkerName 1 -1
+  ${If} $0 == "\"
+    Return
+  ${EndIf}
+  ${If} $InvitationPath != ""
+    StrCpy $0 $InvitationPath 1 -1
+    ${If} $0 == "\"
+      Return
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+  ${If} $InvitationPath == ""
+    nsExec::ExecToStack /TIMEOUT=30000 '"$WorkerSource\Cerebral.Worker.exe" manage inspect-invitation-output --data "$StateDir" --name "$WorkerName" --format nsis-path'
+  ${Else}
+    nsExec::ExecToStack /TIMEOUT=30000 '"$WorkerSource\Cerebral.Worker.exe" manage inspect-invitation-output --data "$StateDir" --name "$WorkerName" --output "$InvitationPath" --format nsis-path'
+  ${EndIf}
+  IfErrors invitation_preview_done
+  Pop $0
+  IfErrors invitation_preview_done
+  Pop $InvitationPreviewPath
+  IfErrors invitation_preview_done
+  ${If} $0 == 0
+    # nsExec may retain Console.WriteLine's terminator. The path used as the
+    # later equality pin must be the exact path, without CR or LF suffix.
+    StrCpy $1 $InvitationPreviewPath 1 -1
+    ${If} $1 == "$\n"
+      StrLen $1 $InvitationPreviewPath
+      IntOp $1 $1 - 1
+      StrCpy $InvitationPreviewPath $InvitationPreviewPath $1
+    ${EndIf}
+    StrCpy $1 $InvitationPreviewPath 1 -1
+    ${If} $1 == "$\r"
+      StrLen $1 $InvitationPreviewPath
+      IntOp $1 $1 - 1
+      StrCpy $InvitationPreviewPath $InvitationPreviewPath $1
+    ${EndIf}
+    ${StrStr} $1 $InvitationPreviewPath '$\r'
+    ${If} $1 != ""
+      Return
+    ${EndIf}
+    ${StrStr} $1 $InvitationPreviewPath '$\n'
+    ${If} $1 != ""
+      Return
+    ${EndIf}
+    ${If} $InvitationPreviewPath != ""
+      StrCpy $InvitationPreviewReady 1
+    ${EndIf}
+  ${EndIf}
+  invitation_preview_done:
+FunctionEnd
+
+Function InvitationPreviewChanged
+  StrCpy $InvitationPreviewDirty 1
+  ${NSD_SetText} $InvitationPreviewInput "Review destination with Next"
+FunctionEnd
+
+Function RefreshInvitationPreview
+  Call InspectInvitationOutput
+  ${If} $RemoteSelected != 1
+    ${NSD_SetText} $InvitationDestinationLabel "Invitation destination (remote mode)"
+    ${NSD_SetText} $InvitationPreviewInput "No invitation for local owner mode"
+  ${ElseIf} $InvitationPreviewReady == 1
+    ${If} $InvitationPath == ""
+      ${NSD_SetText} $InvitationDestinationLabel "Automatic invitation destination"
+    ${Else}
+      ${NSD_SetText} $InvitationDestinationLabel "Selected invitation destination"
+    ${EndIf}
+    ${NSD_SetText} $InvitationPreviewInput "$InvitationPreviewPath"
+  ${Else}
+    ${NSD_SetText} $InvitationDestinationLabel "Invitation destination unavailable"
+    ${NSD_SetText} $InvitationPreviewInput "Private destination unavailable; choose another location"
+  ${EndIf}
+  StrCpy $InvitationPreviewDirty 0
 FunctionEnd
 
 Function WorkerProvisioningPageCreate
@@ -178,10 +316,12 @@ Function WorkerProvisioningPageCreate
   Pop $0
   ${NSD_CreateDirRequest} 26% 53u 74% 14u "$StateDir"
   Pop $StateInput
+  ${NSD_OnChange} $StateInput InvitationPreviewChanged
   ${NSD_CreateLabel} 0 76u 25% 12u "Worker name:"
   Pop $RemoteFieldLabel
   ${NSD_CreateText} 26% 73u 74% 14u "$WorkerName"
   Pop $WorkerNameInput
+  ${NSD_OnChange} $WorkerNameInput InvitationPreviewChanged
   ${NSD_CreateLabel} 0 96u 25% 12u "Starting port:"
   Pop $0
   ${NSD_CreateNumber} 26% 93u 20% 14u "$WorkerPort"
@@ -193,11 +333,17 @@ Function WorkerProvisioningPageCreate
   Pop $0
   ${NSD_CreateText} 26% 113u 74% 14u "$AdvertisedHost"
   Pop $AdvertisedHostInput
-  ${NSD_CreateLabel} 0 136u 25% 12u "Invitation output:"
+  ${NSD_CreateLabel} 0 136u 25% 12u "Custom output:"
   Pop $0
   ${NSD_CreateText} 26% 133u 74% 14u "$InvitationPath"
   Pop $InvitationPathInput
-  ${NSD_CreateLabel} 0 156u 100% 36u "The invitation contains a short-lived bootstrap credential. Import it into Configuration on the controlling Cerebral computer; Configuration replaces that credential during claim. No peer-execution grant is created."
+  ${NSD_OnChange} $InvitationPathInput InvitationPreviewChanged
+  ${NSD_CreateLabel} 0 149u 100% 12u "Automatic invitation destination"
+  Pop $InvitationDestinationLabel
+  ${NSD_CreateText} 0 163u 100% 14u ""
+  Pop $InvitationPreviewInput
+  SendMessage $InvitationPreviewInput ${EM_SETREADONLY} 1 0
+  ${NSD_CreateLabel} 0 179u 100% 14u "The invitation contains a short-lived credential. Import it in Configuration after setup."
   Pop $0
   ${If} $ExistingWorkerDir != ""
     EnableWindow $RemoteRadio 0
@@ -206,6 +352,15 @@ Function WorkerProvisioningPageCreate
     ${NSD_SetText} $SetupSummary "Upgrade detected. The installed Worker role, durable data location, controller assignment and management credential are preserved. Use Pegasus Cerebral Configuration for later Worker changes."
   ${EndIf}
   Call WorkerProvisioningRefresh
+  Call RefreshInvitationPreview
+  ${If} $ExistingWorkerDir != ""
+    ${If} $RemoteSelected == 1
+      ${If} $InvitationPreviewReady != 1
+        EnableWindow $InvitationPathInput 1
+        ${NSD_SetText} $SetupSummary "The registered invitation output is unavailable or unsafe. Choose a private custom location; existing Worker data and controller remain unchanged."
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   nsDialogs::Show
 FunctionEnd
 
@@ -233,6 +388,7 @@ Function WorkerProvisioningRefresh
     EnableWindow $AdvertisedHostInput 0
     EnableWindow $InvitationPathInput 0
   ${EndIf}
+  Call InvitationPreviewChanged
 FunctionEnd
 
 Function WorkerProvisioningPageLeave
@@ -275,14 +431,27 @@ Function WorkerProvisioningPageLeave
       MessageBox MB_ICONEXCLAMATION "Enter this computer's LAN DNS name or IPv4 address."
       Abort
     ${EndIf}
-    ${If} $InvitationPath == ""
-      MessageBox MB_ICONEXCLAMATION "Choose where setup should write the one-time Worker invitation."
+    ${If} $InvitationPath != ""
+      ${GetFileExt} "$InvitationPath" $0
+      ${If} $0 != "CerebralWorker"
+        StrCpy $InvitationPath "$InvitationPath.CerebralWorker"
+        ${NSD_SetText} $InvitationPathInput "$InvitationPath"
+      ${EndIf}
+    ${EndIf}
+    StrCpy $InvitationPreviousPreviewPath $InvitationPreviewPath
+    StrCpy $InvitationWasDirty $InvitationPreviewDirty
+    Call RefreshInvitationPreview
+    ${If} $InvitationPreviewReady != 1
+      MessageBox MB_ICONEXCLAMATION "The Worker could not qualify a private invitation destination. Choose a safe custom location or data folder, then review the destination."
       Abort
     ${EndIf}
-    ${GetFileExt} "$InvitationPath" $0
-    ${If} $0 != "CerebralWorker"
-      StrCpy $InvitationPath "$InvitationPath.CerebralWorker"
-      ${NSD_SetText} $InvitationPathInput "$InvitationPath"
+    ${If} $InvitationWasDirty == 1
+      MessageBox MB_ICONINFORMATION "The invitation destination was updated. Review it, then select Next again."
+      Abort
+    ${EndIf}
+    ${If} $InvitationPreviousPreviewPath != $InvitationPreviewPath
+      MessageBox MB_ICONINFORMATION "The invitation destination changed. Review it, then select Next again."
+      Abort
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -290,6 +459,26 @@ FunctionEnd
 Section "Worker" SecWorker
   SectionIn RO
   SetShellVarContext all
+  ${If} $RemoteSelected == 1
+    ${StrStr} $0 $AdvertisedHost '$\"'
+    ${If} $0 != ""
+      Abort "The Worker LAN name cannot contain quotation marks. No Worker files were changed."
+    ${EndIf}
+    StrCpy $0 $AdvertisedHost 1 -1
+    ${If} $0 == "\"
+      Abort "The Worker LAN name cannot end with a path separator. No Worker files were changed."
+    ${EndIf}
+    StrCpy $InvitationPreviousPreviewPath $InvitationPreviewPath
+    Call InspectInvitationOutput
+    ${If} $InvitationPreviewReady != 1
+      Abort "The one-time Worker invitation output could not be admitted. No Worker files were changed."
+    ${EndIf}
+    IfSilent invitation_source_checked
+    ${If} $InvitationPreviousPreviewPath != $InvitationPreviewPath
+      Abort "The invitation destination changed after review. Restart setup and review the selected location."
+    ${EndIf}
+    invitation_source_checked:
+  ${EndIf}
   ${If} $INSTDIR == ""
     Abort "Select a Worker installation directory."
   ${EndIf}
@@ -307,7 +496,8 @@ Section "Worker" SecWorker
   worker_stopped:
 
   CreateDirectory "$StateDir"
-  nsExec::ExecToLog /TIMEOUT=1800000 '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$EXEDIR\Support\Install-CerebralWorker.ps1" -SourceRoot "$WorkerSource" -DestinationRoot "$INSTDIR" -ReceiptPath "$StateDir\worker-installation.json"'
+  # nsExec /TIMEOUT kills an output-idle child; mutating helpers must exit naturally.
+  nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Install-CerebralWorker.ps1" -SourceRoot "$WorkerSource" -DestinationRoot "$INSTDIR" -ReceiptPath "$StateDir\worker-installation.json"'
   Pop $0
   ${If} $0 != 0
     Abort "Worker file replacement failed. The prior generation was restored when possible."
@@ -323,7 +513,7 @@ Section "Worker" SecWorker
     ${If} $0 != 0
       Abort "Remote Worker provisioning failed before service registration. The service remains stopped; review setup details and retry."
     ${EndIf}
-    nsExec::ExecToLog /TIMEOUT=180000 '"$INSTDIR\Cerebral.Worker.exe" manage register-http-service --data "$StateDir"'
+    nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage register-http-service --data "$StateDir"'
     Pop $0
     ${If} $0 != 0
       Abort "Remote Worker service registration failed. The service remains stopped; review setup details and retry."
@@ -331,7 +521,7 @@ Section "Worker" SecWorker
   ${Else}
     CreateDirectory "$UserDataDir"
     # Keep the registration helper alive until its original child finishes.
-    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$EXEDIR\Support\Register-CerebralOwnerPipe.ps1" -WorkerPath "$INSTDIR\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\worker-owner-pipe.json"'
+    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralOwnerPipe.ps1" -WorkerPath "$INSTDIR\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\worker-owner-pipe.json"'
     Pop $0
     ${If} $0 != 0
       Abort "Protected Worker registration failed. The service remains stopped; review setup details and retry."
@@ -360,16 +550,28 @@ Section "Worker" SecWorker
     ${If} $0 != 0
       nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage stop'
       Pop $1
-      Abort "The Worker is healthy, but setup could not create its private-network firewall rule. The service was stopped."
+      ${If} $1 == 0
+        Abort "The Worker is healthy, but setup could not create its private-network firewall rule. Worker stop was confirmed; setup may be partially applied."
+      ${EndIf}
+      Abort "The Worker is healthy, but setup could not create its private-network firewall rule. Worker stop was not confirmed; setup is partial or uncertain."
     ${EndIf}
-    nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage finalize-standalone --data "$StateDir" --advertised-host "$AdvertisedHost" --output "$InvitationPath"'
+    ${If} $InvitationPath == ""
+      nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage finalize-standalone --data "$StateDir" --advertised-host "$AdvertisedHost" --expected-output "$InvitationPreviewPath"'
+    ${Else}
+      nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage finalize-standalone --data "$StateDir" --advertised-host "$AdvertisedHost" --output "$InvitationPath" --expected-output "$InvitationPreviewPath"'
+    ${EndIf}
     Pop $0
     ${If} $0 != 0
       nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage remove-firewall'
       Pop $1
       nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage stop'
-      Pop $1
-      Abort "The Worker is running, but setup could not write its one-time invitation. Review setup details and retry."
+      Pop $2
+      ${If} $1 == 0
+        ${If} $2 == 0
+          Abort "The one-time invitation could not be finalized. The firewall rule was removed and the Worker stopped; setup may be partially applied."
+        ${EndIf}
+      ${EndIf}
+      Abort "The one-time invitation could not be finalized. Firewall removal or Worker stop was not confirmed; setup is partial or uncertain."
     ${EndIf}
   ${EndIf}
 
@@ -387,7 +589,7 @@ Section "Worker" SecWorker
     WriteRegStr HKLM "Software\Pegasus\CerebralWorker" "StartingPort" "$WorkerPort"
     WriteRegDWORD HKLM "Software\Pegasus\CerebralWorker" "AutoPort" $AutoPort
     WriteRegStr HKLM "Software\Pegasus\CerebralWorker" "AdvertisedHost" "$AdvertisedHost"
-    WriteRegStr HKLM "Software\Pegasus\CerebralWorker" "InvitationPath" "$InvitationPath"
+    WriteRegStr HKLM "Software\Pegasus\CerebralWorker" "InvitationPath" "$InvitationPreviewPath"
   ${Else}
     WriteRegStr HKLM "Software\Pegasus\CerebralWorker" "Mode" "LocalOwner"
   ${EndIf}

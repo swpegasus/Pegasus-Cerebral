@@ -48,4 +48,53 @@
           Condition="'$(PublishDir)' != '' And !Exists('$(PublishDir)Engines')">
     <Copy SourceFiles="@(_DefaultEnginePackageFile)" DestinationFolder="$(PublishDir)Engines/A" />
   </Target>
+  <!-- Compatibility data from this normal output, not native execution/ABI proof. -->
+  <UsingTask TaskName="WriteHostSqliteProviderProfileV1" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Root ParameterType="System.String" Required="true" />
+      <Rid ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" /><Using Namespace="System.IO" />
+      <Using Namespace="System.Text" /><Using Namespace="System.Security.Cryptography" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        if (Rid != "win-x64") { Log.LogError("Unsupported optional SQLite provider profile RID."); return false; }
+        var root = Path.GetFullPath(Root);
+        Func<string, string, string> row = (name, relative) => {
+            var path = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+            long size;
+            string hash;
+            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+                size = input.Length;
+                if (size < 1 || size > 64L * 1024 * 1024) throw new InvalidOperationException("Provider input bound.");
+                using (var algorithm = SHA256.Create()) hash = BitConverter.ToString(algorithm.ComputeHash(input)).Replace("-", "").ToLowerInvariant();
+            }
+            return "{\"name\":\"" + name + "\",\"path\":\"" + relative + "\",\"length\":" + size.ToString(System.Globalization.CultureInfo.InvariantCulture) + ",\"sha256\":\"" + hash + "\"}";
+        };
+        // Publish normally flattens native assets. Record one exact location;
+        // the runtime never searches or falls back from the declared location.
+        var native = File.Exists(Path.Combine(root, "e_sqlite3.dll")) ? "e_sqlite3.dll" : "runtimes/win-x64/native/e_sqlite3.dll";
+        var names = new[] { "Microsoft.Data.Sqlite", "SQLitePCLRaw.batteries_v2", "SQLitePCLRaw.core", "SQLitePCLRaw.provider.e_sqlite3" };
+        var rows = new string[4];
+        for (var i = 0; i < names.Length; i++) rows[i] = row(names[i], names[i] + ".dll");
+        var json = "{\"schemaVersion\":1,\"profileId\":\"cerebral.sqlite\",\"profileVersion\":\"1.0.0\",\"rid\":\"win-x64\",\"managed\":[" + string.Join(",", rows) + "],\"native\":" + row("e_sqlite3", native) + "}\n";
+        File.WriteAllText(Path.Combine(root, "sqlite-provider.v1.json"), json, new UTF8Encoding(false, true));
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <PropertyGroup>
+    <_HostSqliteProviderRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</_HostSqliteProviderRid>
+    <_HostSqliteProviderRid Condition="'$(_HostSqliteProviderRid)' == ''">$(NETCoreSdkRuntimeIdentifier)</_HostSqliteProviderRid>
+  </PropertyGroup>
+  <!-- The physical-custody V1 authority is Windows-only; other existing builds
+       keep their legacy behavior without emitting an unsupported profile. -->
+  <Target Name="WriteHostSqliteProfileAfterBuild" AfterTargets="Build"
+          Condition="'$(DesignTimeBuild)' != 'true' And '$(_HostSqliteProviderRid)' == 'win-x64'">
+    <WriteHostSqliteProviderProfileV1 Root="$(TargetDir)" Rid="$(_HostSqliteProviderRid)" />
+  </Target>
+  <Target Name="WriteHostSqliteProfileAfterPublish" AfterTargets="Publish"
+          Condition="'$(PublishDir)' != '' And '$(_HostSqliteProviderRid)' == 'win-x64'">
+    <WriteHostSqliteProviderProfileV1 Root="$(PublishDir)" Rid="$(_HostSqliteProviderRid)" />
+  </Target>
 </Project>

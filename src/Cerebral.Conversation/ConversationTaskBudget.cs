@@ -135,7 +135,7 @@ public sealed partial class ConversationAgentHarness
         if (ReadTaskBudget(raw, snapshot.Run.Id, snapshot.Submission.ProfileId) != policy)
             throw new ArgumentException("The saved task budget policy marker changed.");
         if (state.PendingTaskBudgetGeneration is { } receipt &&
-            (receipt.SchemaVersion != 1 || receipt.RunId != snapshot.Run.Id || receipt.CommandVersion != 4 ||
+            (receipt.SchemaVersion != 1 || receipt.RunId != snapshot.Run.Id || receipt.CommandVersion != TaskBudgetCommandVersion(state) ||
              state.Phase != "model" || state.PendingArguments is not null ||
              receipt.ArgumentsSha256 is not { Length: 64 } hash ||
              hash.Any(c => !(c is >= '0' and <= '9' or >= 'a' and <= 'f'))))

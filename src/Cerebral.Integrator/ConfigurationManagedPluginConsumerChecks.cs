@@ -22,7 +22,9 @@ internal static class ConfigurationManagedPluginConsumerChecks
         Directory.CreateDirectory(worker);
         var options = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing",
             "Pegasus.Cerebral.Fixture." + Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"),
-            worker, childUi, "fixture-installation"])!;
+            worker, childUi, "fixture-installation", "--worker-pid", "4242", "--worker-start-utc-ticks",
+            DateTime.UnixEpoch.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "--worker-executable", Path.Combine(root, "Cerebral.Worker.exe")])!;
         Application? app = null;
         IntegratorWindow? window = null;
         var checks = 0;
@@ -84,8 +86,10 @@ internal static class ConfigurationManagedPluginConsumerChecks
         var endpoint = new LocalWorkerEndpoint("Pegasus.Cerebral.Fixture." + Guid.NewGuid().ToString("N"),
             Guid.NewGuid().ToString("N"));
         var main = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", endpoint.PipeName, endpoint.InstanceId,
-            worker, mainUi, "fixture-installation"])!;
-        string[] legacy = ["--attach-existing", endpoint.PipeName, endpoint.InstanceId, worker, childUi, "fixture-installation"];
+            worker, mainUi, "fixture-installation", "--worker-pid", "4242", "--worker-start-utc-ticks",
+            DateTime.UnixEpoch.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "--worker-executable", Path.Combine(root, "Cerebral.Worker.exe")])!;
+        string[] legacy = main.WithDesktopState(childUi).ToArguments();
         var child = ExistingWorkerDesktopOptions.FromArguments(legacy)!;
         var selectedPaths = DesktopInstancePaths.ForManagedPluginOwnerSnapshot(mainUi,
             Path.Combine(root, "main-install"), Path.Combine(root, "main-base"), true);
@@ -110,12 +114,16 @@ internal static class ConfigurationManagedPluginConsumerChecks
 
         try
         {
-            Check(managed.Length == 14, "producer binding yields the agreed closed managed14 form");
+            Check(managed.Length == 20, "producer binding yields the closed generation-bound managed20 form");
             var parsed = ConfigurationManagedPluginOwnerBinding.ParseAttachedArguments(managed);
             Check(parsed.Options == child && parsed.OwnerBinding?.OwnerBindingId == owner.OwnerBindingId,
                 "consumer accepts the shared producer binding without a second parser");
             Check(ConfigurationManagedPluginOwnerBinding.ParseAttachedArguments(legacy).OwnerBinding is null,
-                "legacy six-argument startup remains self-owned");
+                "self-owned twelve-argument startup retains its original generation");
+            var oldFormRefused = false;
+            try { _ = ConfigurationManagedPluginOwnerBinding.ParseAttachedArguments(legacy[..6]); }
+            catch (ArgumentException) { oldFormRefused = true; }
+            Check(oldFormRefused, "old endpoint-only attachment refuses before Configuration startup");
             Check(!ScopedFilePolicy.IsWithin(catalog, mainUi) && !ScopedFilePolicy.IsWithin(data, mainUi),
                 "fixture uses actual independent external owner roots");
             NoChildEffects("valid parsing");
@@ -135,7 +143,7 @@ internal static class ConfigurationManagedPluginConsumerChecks
                 new[] { "--managed-plugin-owner-unknown", "orphan" },
                 new[] { "--MANAGED-PLUGIN-OWNER-V1" },
                 new[] { "--MaNaGeD-PlUgIn-OwNeR-v999" },
-                managed[6..]
+                managed[12..]
             })
             {
                 var attachedCalls = 0;
@@ -164,23 +172,25 @@ internal static class ConfigurationManagedPluginConsumerChecks
             }
             Refuse("partial suffix", managed[..^1]);
             Refuse("duplicate suffix", [.. managed, ConfigurationManagedPluginOwnerBinding.ArgumentName]);
-            var wrongFlag = (string[])managed.Clone(); wrongFlag[6] = "--managed-plugin-owner-unknown";
+            var wrongFlag = (string[])managed.Clone(); wrongFlag[12] = "--managed-plugin-owner-unknown";
             Refuse("unknown suffix", wrongFlag);
-            var missingCatalog = (string[])managed.Clone(); missingCatalog[8] = "";
+            var missingCatalog = (string[])managed.Clone(); missingCatalog[14] = "";
             Refuse("missing catalog member", missingCatalog);
-            var missingData = (string[])managed.Clone(); missingData[9] = "";
+            var missingData = (string[])managed.Clone(); missingData[15] = "";
             Refuse("missing data member", missingData);
             var wrongWorker = (string[])managed.Clone(); wrongWorker[2] = Guid.NewGuid().ToString("N");
             Refuse("wrong Worker generation", wrongWorker);
-            var sharedUi = (string[])managed.Clone(); sharedUi[7] = childUi;
+            var wrongPid = (string[])managed.Clone(); wrongPid[7] = "4243";
+            Refuse("wrong original Worker PID", wrongPid);
+            var sharedUi = (string[])managed.Clone(); sharedUi[13] = childUi;
             Refuse("overlapping Main and Configuration UI state", sharedUi);
-            var workerCatalog = (string[])managed.Clone(); workerCatalog[8] = worker;
+            var workerCatalog = (string[])managed.Clone(); workerCatalog[14] = worker;
             Refuse("catalog overlaps Worker data", workerCatalog);
-            var unc = (string[])managed.Clone(); unc[8] = @"\\fixture-invalid\share\catalog";
+            var unc = (string[])managed.Clone(); unc[14] = @"\\fixture-invalid\share\catalog";
             Refuse("UNC owner catalog", unc);
-            var ads = (string[])managed.Clone(); ads[9] = data + ":stream";
+            var ads = (string[])managed.Clone(); ads[15] = data + ":stream";
             Refuse("alternate-stream plugin data", ads);
-            var invalidPortable = (string[])managed.Clone(); invalidPortable[12] = "TRUE";
+            var invalidPortable = (string[])managed.Clone(); invalidPortable[18] = "TRUE";
             Refuse("noncanonical portable flag", invalidPortable);
 
             try
@@ -197,7 +207,7 @@ internal static class ConfigurationManagedPluginConsumerChecks
             }
             if (link is not null)
             {
-                var linked = (string[])managed.Clone(); linked[8] = link;
+                var linked = (string[])managed.Clone(); linked[14] = link;
                 Refuse("reparse owner catalog", linked);
                 Directory.Delete(link); link = null;
             }

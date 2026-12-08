@@ -57,15 +57,15 @@ public sealed class JournalRevisionException(long expected, long actual)
 /// </summary>
 public sealed class EventJournal
 {
-    // Version 9 marks conversation communication policy. Older hosts must refuse this state
-    // instead of admitting communication without the persisted policy. Mark only on mutation.
-    public const int SchemaVersion = 9;
+    // Versions 10–13 mark the derived host-intent index, first prepared operation,
+    // serial preparation, and opted-in durable continuation. Each commits with use.
+    public const int SchemaVersion = 13;
     public const int MaximumPageEvents = 200;
     public const int MaximumPruneEvents = 10_000;
     // Leave envelope/metadata space within the local pipe's 4 MiB frame bound.
     public const int MaximumPageBytes = 3 * 1024 * 1024;
     public const int MaximumEventBytes = CerebralEventContract.MaximumSerializedUtf8Bytes;
-    private const int ApplicationId = 0x50434556; // PCEV: reject a different database instead of adopting it.
+    internal const int ApplicationId = 0x50434556; // PCEV: reject a different database instead of adopting it.
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
@@ -247,9 +247,9 @@ public sealed class EventJournal
     internal static void RequireCheckpointSourceMapFormat(SqliteConnection connection, SqliteTransaction transaction)
     {
         var version = Scalar(connection, transaction, "PRAGMA user_version;");
-        if (version is not (6 or 7 or 8 or 9))
+        if (version is not (6 or 7 or 8 or 9 or 10 or 11 or 12 or 13))
             throw new InvalidOperationException("The journal format changed before checkpoint adoption.");
-        if (version is 7 or 8 or 9) return;
+        if (version is 7 or 8 or 9 or 10 or 11 or 12 or 13) return;
         // The format marker shares the adoption transaction: rejected/cancelled adoption
         // rolls it back with the checkpoint, effect receipt and exact-read event. Old hosts
         // reject this version on reopen instead of losing locators or failing mid-workflow.
@@ -261,7 +261,7 @@ public sealed class EventJournal
     internal static void RequirePreparedInterventionFormat(SqliteConnection connection, SqliteTransaction transaction)
     {
         var version = Scalar(connection, transaction, "PRAGMA user_version;");
-        if (version is 8 or 9) return;
+        if (version is 8 or 9 or 10 or 11 or 12 or 13) return;
         if (version is not (6 or 7))
             throw new InvalidOperationException("The event journal cannot record prepared intervention at this format.");
         using var mark = Command(connection, transaction, """
@@ -278,7 +278,7 @@ public sealed class EventJournal
     internal static void RequireConversationCommunicationFormat(SqliteConnection connection, SqliteTransaction transaction)
     {
         var version = Scalar(connection, transaction, "PRAGMA user_version;");
-        if (version == 9) return;
+        if (version is 9 or 10 or 11 or 12 or 13) return;
         if (version is not (6 or 7 or 8))
             throw new InvalidOperationException("The event journal cannot record conversation communication policy at this format.");
         // Version 9 includes the preceding lazy format's table, even if this is the first feature mutation.

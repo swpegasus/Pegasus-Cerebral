@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Contracts.Models;
 using Cerebral.Core;
 
@@ -111,7 +112,7 @@ public static class ScalarGenerationHostFacetTests
         var constructor = hostType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance).Single();
         var host = (IServiceScalarGenerationHostV1)constructor.Invoke(
             ["fixture.package", "fixture-package", "fixture-data",
-                Array.Empty<ServicePluginDependencyBinding>(), events, null, null]);
+                Array.Empty<ServicePluginDependencyBinding>(), events, null, null, null, null]);
         var first = host.OpenScalarGenerationObservations();
         var second = host.OpenScalarGenerationObservations();
         Check(events.ScalarGenerationSubscriberCount == 2, "per-package host opens bounded readers");
@@ -145,6 +146,8 @@ public static class ScalarGenerationHostFacetTests
         File.WriteAllText(Path.Combine(package, ServicePluginRuntime.ManifestFileName),
             JsonSerializer.Serialize(new ServicePluginManifest
             {
+                SchemaVersion = 2,
+                RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
                 Id = "fixture.scalar-metrics", Name = "Scalar lease fixture", Version = "1.0.0",
                 Assembly = Path.GetFileName(fixtureAssembly), EntryType = typeof(ScalarGenerationLeakyFixture).FullName!
             }, CerebralJson.Options));

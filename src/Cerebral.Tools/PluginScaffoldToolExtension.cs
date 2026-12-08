@@ -987,7 +987,7 @@ public sealed class PluginScaffoldToolExtension : IToolExtension
                 ", and separate arguments: build, " + project +
                 ", --configuration, Release, --disable-build-servers, --verbosity, minimal. " +
                 "Repair actual compiler errors, then call plugin.verify again on " + root + ".");
-        var manifest = NativeDesktopPluginPackage.Inspect(manifestPath);
+        var manifest = NativeDesktopPluginPackage.InspectWithHostFacetRequirements(manifestPath);
         var assembly = Path.Combine(Path.GetDirectoryName(manifestPath)!, manifest.Assembly);
         if (context is not null) _ = ToolPolicy.PathInScope(assembly, context, ScopedPathAccess.Read, mustExist: true);
         VerifyFreshOutput(directory, manifestPath, assembly, "desktop", context);

@@ -49,7 +49,8 @@ public sealed class LocalWorkerExpectedOwner
         for (var i = flagStart; i < nativeArgv.Length; i++)
         {
             var flag = nativeArgv[i];
-            if (flag is "--local-run" or "--installed-user-pipe" or "--model-admission-closed")
+            if (flag is "--local-run" or "--installed-user-pipe" or "--model-admission-closed" or
+                "--dev-mode" or "--no-dev-mode")
             {
                 if (!fields.TryAdd(flag, "")) throw new ArgumentException("The expected Worker flags repeat.");
                 continue;
@@ -60,6 +61,7 @@ public sealed class LocalWorkerExpectedOwner
         }
         var installedUser = fields.ContainsKey("--installed-user-pipe");
         if (fields.ContainsKey("--local-run") == installedUser || fields.ContainsKey("--installed-pipe") ||
+            (fields.ContainsKey("--dev-mode") && fields.ContainsKey("--no-dev-mode")) ||
             !fields.TryGetValue("--data", out var data) || data != DataDirectory ||
             !fields.TryGetValue("--pipe-name", out var pipe) || pipe != Endpoint.PipeName ||
             !fields.TryGetValue("--pipe-instance", out var instance) || instance != Endpoint.InstanceId ||
@@ -67,6 +69,7 @@ public sealed class LocalWorkerExpectedOwner
             (installedUser && fields.Keys.Any(key => key is "--engines" or "--service-plugins" or
                 "--desktop-sdk" or "--model-admission-closed")) ||
             fields.Keys.Any(key => key is not ("--local-run" or "--installed-user-pipe" or "--model-admission-closed" or
+                "--dev-mode" or "--no-dev-mode" or
                 "--data" or "--pipe-name" or "--pipe-instance" or "--engines" or
                 "--service-plugins" or "--desktop-sdk")))
             throw new ArgumentException("The expected Worker arguments do not bind its data root and pipe.");

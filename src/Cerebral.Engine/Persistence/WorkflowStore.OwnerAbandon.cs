@@ -1,3 +1,4 @@
+using Cerebral.Engine.Workflows;
 using System.Security.Cryptography;
 using System.Text;
 using Cerebral.Contracts;
@@ -45,9 +46,10 @@ public sealed partial class WorkflowStore
         ArgumentNullException.ThrowIfNull(admit);
         var digest = WorkflowPreparedEffectIdentity.RequestSha256(new
             { requestId, runId = id, expectedRevision, effectId, effectSha256, reason });
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
             var run = Required(connection, transaction, id);
+            GuardMutation(connection, transaction, run);
             admit(run);
             var decision = ReadOwnerAbandonDecision(connection, transaction, run);
             var prior = ReadOwnerAbandonRecord(connection, transaction,

@@ -11,6 +11,19 @@ Unicode true
 !ifndef CEREBRAL_SKIP_CODEX_PREFLIGHT
   ${Using:StrFunc} StrStr
 !endif
+!ifdef CEREBRAL_UI_TEST
+  !ifdef CEREBRAL_BOOTSTRAP_GUARD_PLUGIN_DIR
+    !error "The UI-only fixture cannot include the production bootstrap guard."
+  !endif
+!else
+  !ifndef CEREBRAL_BOOTSTRAP_GUARD_PLUGIN_DIR
+    !error "The production installer requires one explicit PegasusBootstrap.dll directory."
+  !endif
+  !if ! /FileExists "${CEREBRAL_BOOTSTRAP_GUARD_PLUGIN_DIR}\PegasusBootstrap.dll"
+    !error "The declared production bootstrap guard is missing."
+  !endif
+  !addplugindir /x86-unicode "${CEREBRAL_BOOTSTRAP_GUARD_PLUGIN_DIR}"
+!endif
 !searchparse /file "..\Directory.Build.props" "<Version>" CEREBRAL_VERSION "</Version>"
 
 Name "Pegasus Cerebral"
@@ -74,6 +87,7 @@ VIAddVersionKey "LegalCopyright" "Pegasus"
 !macroend
 
 Var Portable
+Var KitSourceRoot
 Var Args
 Var BaseDir
 Var InstallInput
@@ -88,6 +102,7 @@ Var ModelsDir
 Var ToolsDir
 Var SharedDir
 Var UserDataDir
+Var SetupOwnerSid
 Var ProjectsDir
 Var ProjectsInput
 Var ProjectsBrowseButton
@@ -110,6 +125,7 @@ Var CortexBehaviorPacksRequested
 Var BundledPluginsRequested
 Var SkipPythonInstallRequested
 Var SkipCortexInstallRequested
+Var TrustRequested
 Var PreserveWorkerModels
 Var EarlyGateDiagnosticsStarted
 Var ModelSummaryLabel
@@ -541,34 +557,14 @@ Function OpenConfigurationAfterInstall
   ${If} $Portable == 1
     Goto done_open_configuration
   ${EndIf}
-  nsExec::ExecToStack /TIMEOUT=30000 '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage launch-configuration --directory "$INSTDIR"'
+  # nsExec /TIMEOUT kills an output-idle child; mutating helpers must exit naturally.
+  nsExec::ExecToStack '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage launch-configuration --directory "$INSTDIR"'
   Pop $0
   Pop $1
   ${If} $0 != 0
     MessageBox MB_ICONEXCLAMATION "Cerebral was installed, but Configuration could not open in your ordinary user session. Open Pegasus Cerebral Configuration from the Start menu.$\r$\n$\r$\n$1" /SD IDOK
   ${EndIf}
   done_open_configuration:
-FunctionEnd
-
-# Import one external model package through the same Worker command used by
-# Configuration. $4 is the package path. The package remains in the release
-# folder; only the bounded staging copy is removed after the service consumes it.
-Function ImportModelPackage
-  CreateDirectory "$StateDir\Incoming"
-  ${GetFileName} "$4" $3
-  ClearErrors
-  CopyFiles /SILENT "$4" "$StateDir\Incoming"
-  ${If} ${Errors}
-    MessageBox MB_ICONEXCLAMATION "Pegasus Cerebral is installed and running, but model package '$3' could not be staged. It remains in the release source and can be imported from Configuration." /SD IDOK
-    Return
-  ${EndIf}
-  nsExec::ExecToStack /TIMEOUT=1800000 '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage install-model-package --data "$StateDir" --package "$StateDir\Incoming\$3"'
-  Pop $0
-  Pop $1
-  Delete "$StateDir\Incoming\$3"
-  ${If} $0 != 0
-    MessageBox MB_ICONEXCLAMATION "Pegasus Cerebral is installed and running, but model package '$3' could not be loaded and configured. It remains in the release source and can be imported from Configuration.$\r$\n$\r$\n$1" /SD IDOK
-  ${EndIf}
 FunctionEnd
 
 Function ResolveProjectPath
@@ -748,10 +744,10 @@ FunctionEnd
 
 Function LoadInstallerState
   StrCpy $InstallerStateFile ""
-  IfFileExists "$EXEDIR\kit.ini" 0 installer_state_done
-  IfFileExists "$EXEDIR\Support\Get-CerebralInstallerState.ps1" 0 installer_state_done
+  IfFileExists "$KitSourceRoot\kit.ini" 0 installer_state_done
+  IfFileExists "$KitSourceRoot\Support\Get-CerebralInstallerState.ps1" 0 installer_state_done
   GetTempFileName $InstallerStateFile
-  nsExec::ExecToStack /TIMEOUT=60000 '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$EXEDIR\Support\Get-CerebralInstallerState.ps1" -KitPath "$EXEDIR\kit.ini" -InstallDirectory "$INSTDIR" -OutputPath "$InstallerStateFile"'
+  nsExec::ExecToStack /TIMEOUT=60000 '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Get-CerebralInstallerState.ps1" -KitPath "$KitSourceRoot\kit.ini" -InstallDirectory "$INSTDIR" -OutputPath "$InstallerStateFile"'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -767,7 +763,28 @@ Function .onGUIEnd
   ${EndIf}
 FunctionEnd
 
+Function AdmitBootstrapSource
+  StrCpy $KitSourceRoot ""
+  !ifdef CEREBRAL_UI_TEST
+    # The UI-only fixture is compiled without the production guard and runs as a user.
+    StrCpy $KitSourceRoot "$EXEDIR"
+  !else
+    ClearErrors
+    PegasusBootstrap::Admit
+    IfErrors bootstrap_source_refused
+    Pop $KitSourceRoot
+    IfErrors bootstrap_source_refused
+    StrCmp $KitSourceRoot "" bootstrap_source_refused bootstrap_source_admitted
+    bootstrap_source_refused:
+      MessageBox MB_ICONSTOP "The signed installer source could not be admitted." /SD IDOK
+      SetErrorLevel 1603
+      Quit
+    bootstrap_source_admitted:
+  !endif
+FunctionEnd
+
 Function .onInit
+  Call AdmitBootstrapSource
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "This installer requires Windows x64." /SD IDOK
     SetErrorLevel 1633
@@ -776,12 +793,12 @@ Function .onInit
   SetRegView 64
   # Keep the signed bootstrap small. Core application files remain in one adjacent,
   # uncompressed payload so setup can validate paths before replacing installed files.
-  StrCpy $CorePayloadDirectory "$EXEDIR\Core\win-x64"
+  StrCpy $CorePayloadDirectory "$KitSourceRoot\Core\win-x64"
   StrCpy $CoreWorkerPath "$CorePayloadDirectory\Applications\Worker\Cerebral.Worker.exe"
   IfFileExists "$CoreWorkerPath" core_payload_ready 0
     # Developer build output keeps the same payload at deploy\win-x64. Released kits
     # always use Core\win-x64.
-    StrCpy $CorePayloadDirectory "$EXEDIR\win-x64"
+    StrCpy $CorePayloadDirectory "$KitSourceRoot\win-x64"
     StrCpy $CoreWorkerPath "$CorePayloadDirectory\Applications\Worker\Cerebral.Worker.exe"
   core_payload_ready:
   IfFileExists "$CoreWorkerPath" +4 0
@@ -810,6 +827,71 @@ Function .onInit
     StrCpy $NativePowerShell "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
   native_powershell_ready:
   ${GetParameters} $Args
+  StrCpy $TrustRequested ""
+  ClearErrors
+  ${GetOptions} $Args "/TRUST=" $TrustRequested
+  ${IfNot} ${Errors}
+    ${If} $TrustRequested != "0"
+    ${AndIf} $TrustRequested != "1"
+      MessageBox MB_ICONSTOP "/TRUST accepts only 1 (select Windows trust) or 0 (do not import Windows trust)." /SD IDOK
+      SetErrorLevel 87
+      Quit
+    ${EndIf}
+  ${EndIf}
+  ${If} $TrustRequested == "1"
+    ClearErrors
+    ${GetOptions} $Args "/PORTABLE" $0
+    ${IfNot} ${Errors}
+      MessageBox MB_ICONSTOP "/TRUST=1 requires a non-portable installation." /SD IDOK
+      SetErrorLevel 87
+      Quit
+    ${EndIf}
+  ${EndIf}
+  StrCpy $SetupOwnerSid ""
+  ClearErrors
+  ${GetOptions} $Args "/OWNER_SID=" $SetupOwnerSid
+  ${IfNot} ${Errors}
+    StrLen $0 $SetupOwnerSid
+    ${If} $0 < 8
+    ${OrIf} $0 > 184
+      MessageBox MB_ICONSTOP "The original desktop owner SID is invalid." /SD IDOK
+      SetErrorLevel 1603
+      Quit
+    ${EndIf}
+    StrCpy $1 0
+    owner_sid_character:
+      StrCpy $2 $SetupOwnerSid 1 $1
+      ${If} $2 != "S"
+      ${AndIf} $2 != "-"
+      ${AndIf} $2 != "0"
+      ${AndIf} $2 != "1"
+      ${AndIf} $2 != "2"
+      ${AndIf} $2 != "3"
+      ${AndIf} $2 != "4"
+      ${AndIf} $2 != "5"
+      ${AndIf} $2 != "6"
+      ${AndIf} $2 != "7"
+      ${AndIf} $2 != "8"
+      ${AndIf} $2 != "9"
+        MessageBox MB_ICONSTOP "The original desktop owner SID contains an invalid character." /SD IDOK
+        SetErrorLevel 1603
+        Quit
+      ${EndIf}
+      IntOp $1 $1 + 1
+      IntCmp $1 $0 owner_sid_valid owner_sid_character owner_sid_valid
+    owner_sid_valid:
+    IfFileExists "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" +3 0
+      SetErrorLevel 1603
+      Quit
+    nsExec::ExecToStack /TIMEOUT=30000 '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -VerifyOwnerOnly -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$CorePayloadDirectory" -WorkerPath "$CoreWorkerPath" -DataDirectory "$KitSourceRoot" -UserDataRoot "$KitSourceRoot" -ReceiptPath "$TEMP\Cerebral-owner-check.json"'
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      MessageBox MB_ICONSTOP "Setup must run elevated as the original signed-in desktop owner. No prerequisite or enrollment was started." /SD IDOK
+      SetErrorLevel 1603
+      Quit
+    ${EndIf}
+  ${EndIf}
   ClearErrors
   ${GetOptions} $Args "/PORTABLE" $0
   ${IfNot} ${Errors}
@@ -832,7 +914,7 @@ Function .onInit
       UserInfo::GetAccountType
       Pop $0
       ${If} $0 != "admin"
-        MessageBox MB_ICONSTOP "Service installation requires administrator rights. Run this installer as administrator, or use Integrator's Install/Update action. /PORTABLE installs files only without administrator rights." /SD IDOK
+        MessageBox MB_ICONSTOP "Desktop installation requires administrator rights to publish protected program paths and resident enrollment. /PORTABLE installs files only without administrator rights." /SD IDOK
         SetErrorLevel 740
         Quit
       ${EndIf}
@@ -955,27 +1037,6 @@ Section "Windows trust certificate" SecCortexTrust
 SectionEnd
 SectionGroupEnd
 
-SectionGroup /e "Cerebral capabilities" PluginGroup
-Section "AI Dictation (Parakeet, CPU)" SecPluginAiDictation
-  AddSize 720000
-SectionEnd
-Section "Books" SecPluginBooks
-  AddSize 700
-SectionEnd
-Section "Browser" SecPluginBrowser
-  AddSize 150000
-SectionEnd
-Section "Programming" SecPluginProgramming
-  AddSize 200
-SectionEnd
-Section "Prompt Review" SecPluginPromptReview
-  AddSize 90
-SectionEnd
-Section "Windows Dictation" SecPluginDictation
-  AddSize 2200
-SectionEnd
-SectionGroupEnd
-
 SectionGroup /e "Cortex knowledge" CortexBehaviorPackGroup
 Section "Cerebral agent guides" SecCortexBehaviorPackCerebralGuides
   AddSize 50
@@ -1031,7 +1092,7 @@ SectionEnd
 SectionGroupEnd
 
 !macro ApplyComponentMetadata SectionId ComponentId DisplayName
-  ReadINIStr $0 "$EXEDIR\kit.ini" "component.${ComponentId}" "sizeKib"
+  ReadINIStr $0 "$KitSourceRoot\kit.ini" "component.${ComponentId}" "sizeKib"
   ${If} $0 != ""
     SectionSetSize ${SectionId} $0
   ${EndIf}
@@ -1061,12 +1122,12 @@ SectionGroupEnd
 
 !macro EnhanceComponentDescription SectionId ComponentId Fallback
   ${If} $0 == ${SectionId}
-    ReadINIStr $1 "$EXEDIR\kit.ini" "component.${ComponentId}" "description"
+    ReadINIStr $1 "$KitSourceRoot\kit.ini" "component.${ComponentId}" "description"
     ${If} $1 == ""
       StrCpy $1 "${Fallback}"
     ${EndIf}
-    ReadINIStr $2 "$EXEDIR\kit.ini" "component.${ComponentId}" "version"
-    ReadINIStr $3 "$EXEDIR\kit.ini" "component.${ComponentId}" "sizeKib"
+    ReadINIStr $2 "$KitSourceRoot\kit.ini" "component.${ComponentId}" "version"
+    ReadINIStr $3 "$KitSourceRoot\kit.ini" "component.${ComponentId}" "sizeKib"
     StrCpy $4 "Not installed"
     ${If} $InstallerStateFile != ""
       ReadINIStr $5 "$InstallerStateFile" "componentStates" "${ComponentId}.state"
@@ -1100,12 +1161,6 @@ SectionGroupEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPrereqCortex} "Required local continuity and AgentOps service used for retained project knowledge and bounded system operations."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPrereqVcRedist} "Required Microsoft Visual C++ x64 runtime used by local model-inference components."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCortexTrust} "Recommended Windows trust certificate for Pegasus-signed binaries and the secure Cerebral-to-Cortex service pipe."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginAiDictation} "Installs the local NVIDIA Parakeet dictation plugin, its CPU runtime and packaged speech model. It does not consume the LLM's GPU allocation."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginBooks} "Installs the Book Bible and durable long-form authoring workflow."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginBrowser} "Installs isolated, bounded local browser control. A compatible Chromium-based browser runtime must be configured separately."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginProgramming} "Installs structured application-planning, editing, build and review workflow support."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginPromptReview} "Installs read-back and prompt-clarification support before a request is submitted."
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecPluginDictation} "Installs the Windows speech-input integration as an alternate dictation provider."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCortexBehaviorPackCerebralGuides} "Adds the current Cerebral contracts and operating guidance to Cortex for bounded agent retrieval."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCortexBehaviorPackWindowsKnowledge} "Adds curated Windows operations knowledge to Cortex for bounded agent retrieval."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecPrereqDotnet} "Required shared .NET desktop runtime plus the SDK used to build and test .NET projects and Cerebral extensions."
@@ -1127,12 +1182,6 @@ Function EnhanceComponentDescription
   !insertmacro EnhanceComponentDescription ${SecPrereqCortex} "cortex-core" "Required local continuity and AgentOps service used for retained project knowledge and bounded system operations."
   !insertmacro EnhanceComponentDescription ${SecPrereqVcRedist} "vc-redist" "Required Microsoft Visual C++ x64 runtime used by local model-inference components."
   !insertmacro EnhanceComponentDescription ${SecCortexTrust} "cortex-trust" "Recommended Windows trust certificate for Pegasus-signed binaries."
-  !insertmacro EnhanceComponentDescription ${SecPluginAiDictation} "pegasus.ai-dictation" "Local NVIDIA Parakeet dictation, CPU runtime and speech model."
-  !insertmacro EnhanceComponentDescription ${SecPluginBooks} "pegasus.books" "Book Bible and durable long-form authoring workflow."
-  !insertmacro EnhanceComponentDescription ${SecPluginBrowser} "pegasus.browser" "Isolated local Chromium browser control."
-  !insertmacro EnhanceComponentDescription ${SecPluginProgramming} "pegasus.programming" "Structured application planning, editing, build and review workflows."
-  !insertmacro EnhanceComponentDescription ${SecPluginPromptReview} "pegasus.prompt-review" "Optional prompt refinement before submission."
-  !insertmacro EnhanceComponentDescription ${SecPluginDictation} "pegasus.dictation" "Windows speech-input integration as an alternate provider."
   !insertmacro EnhanceComponentDescription ${SecCortexBehaviorPackCerebralGuides} "pegasus-cerebral-guides-v1" "Current Cerebral contracts and operating guidance."
   !insertmacro EnhanceComponentDescription ${SecCortexBehaviorPackWindowsKnowledge} "windows-operational-knowledge-v1" "Curated Windows operations knowledge."
   !insertmacro EnhanceComponentDescription ${SecPrereqDotnet} "dotnet-sdk" "Required shared .NET desktop runtime and SDK for Cerebral applications and extension builds."
@@ -1151,6 +1200,20 @@ FunctionEnd
 
 # This function follows the section declarations because NSIS creates the section
 # identifiers while parsing those declarations.
+Function ApplyRequestedTrustSelection
+  ${If} $TrustRequested == ""
+    Return
+  ${EndIf}
+  SectionGetFlags ${SecCortexTrust} $0
+  ${If} $TrustRequested == "1"
+    IntOp $0 $0 | ${SF_SELECTED}
+  ${Else}
+    IntOp $1 ${SF_SELECTED} ~
+    IntOp $0 $0 & $1
+  ${EndIf}
+  SectionSetFlags ${SecCortexTrust} $0
+FunctionEnd
+
 Function InstallCortexPrerequisite
   # Portable extraction is files-only. It may require and inspect an existing
   # Cortex installation below, but it must never install Cortex, refresh trust,
@@ -1199,14 +1262,14 @@ Function InstallCortexPrerequisite
     DetailPrint "Pegasus Cortex already satisfies Cerebral's minimum release; keeping the current installation."
     Return
   ${EndIf}
-  IfFileExists "$EXEDIR\Pegasus-Cortex-Setup\PegasusCortexInstaller.exe" +4 0
+  IfFileExists "$KitSourceRoot\Pegasus-Cortex-Setup\PegasusCortexInstaller.exe" +4 0
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "cortex-companion-missing"
     SetErrorLevel 1603
     Abort "The required Pegasus Cortex installer is missing. Keep the complete Pegasus-Cortex-Setup folder beside Cerebral-Setup.exe."
   StrCpy $CortexInstallAttempted 1
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "cortex-companion-started"
   DetailPrint "Installing or updating required Pegasus Cortex core..."
-  ExecWait '"$EXEDIR\Pegasus-Cortex-Setup\PegasusCortexInstaller.exe" $CortexInstallerArguments' $2
+  ExecWait '"$KitSourceRoot\Pegasus-Cortex-Setup\PegasusCortexInstaller.exe" $CortexInstallerArguments' $2
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "CortexCompanionExit" "$2"
   ${If} $2 != 0
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "cortex-companion-failed"
@@ -1220,7 +1283,7 @@ FunctionEnd
   SectionGetFlags ${SectionId} $0
   IntOp $0 $0 & ${SF_SELECTED}
   ${If} $0 == ${SF_SELECTED}
-    ${IfNot} ${FileExists} "$EXEDIR\BehaviorPacks\${PackDirectory}\behavior-pack.json"
+    ${IfNot} ${FileExists} "$KitSourceRoot\BehaviorPacks\${PackDirectory}\behavior-pack.json"
       WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "cortex-behavior-missing"
       SetErrorLevel 1603
       Abort "The selected ${DisplayName} module is missing. Keep the complete BehaviorPacks folder beside Cerebral-Setup.exe. Cerebral files have not been replaced."
@@ -1236,7 +1299,7 @@ FunctionEnd
       SetErrorLevel 1603
       Abort "The registered Pegasus Cortex executable is missing. Repair Cortex, then rerun Cerebral setup. Cerebral files have not been replaced."
     DetailPrint "Applying ${DisplayName} to Cortex knowledge.shared..."
-    nsExec::ExecToStack /TIMEOUT=120000 '"$1\PegasusCortex.exe" import-behavior-pack --pack-root "$EXEDIR\BehaviorPacks\${PackDirectory}" --namespace knowledge.shared'
+    nsExec::ExecToStack '"$1\PegasusCortex.exe" import-behavior-pack --pack-root "$KitSourceRoot\BehaviorPacks\${PackDirectory}" --namespace knowledge.shared'
     Pop $0
     Pop $2
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "CortexBehaviorExit" "$0"
@@ -1258,25 +1321,6 @@ Function InstallSelectedCortexBehaviorPacks
   !insertmacro ImportCortexBehaviorPack ${SecCortexBehaviorPackCerebralGuides} "cerebral-guides" "Cerebral operating guides"
   !insertmacro ImportCortexBehaviorPack ${SecCortexBehaviorPackWindowsKnowledge} "windows-operational-knowledge" "Windows operational knowledge"
 FunctionEnd
-
-!macro SetPluginInitial SectionId PluginId
-  ReadINIStr $0 "$INSTDIR\installation.ini" "Components" "Plugin.${PluginId}"
-  SectionGetFlags ${SectionId} $1
-  ${If} $0 == "0"
-    IntOp $1 $1 & 0xFFFFFFFE
-  ${ElseIf} $0 == "1"
-    IntOp $1 $1 | ${SF_SELECTED}
-  ${ElseIf} $ExistingLayout == 1
-    ${If} ${FileExists} "$INSTDIR\Plugins\Desktop\${PluginId}\desktop-plugin.json"
-      IntOp $1 $1 | ${SF_SELECTED}
-    ${ElseIf} ${FileExists} "$INSTDIR\Plugins\Service\${PluginId}\service-plugin.json"
-      IntOp $1 $1 | ${SF_SELECTED}
-    ${Else}
-      IntOp $1 $1 & 0xFFFFFFFE
-    ${EndIf}
-  ${EndIf}
-  SectionSetFlags ${SectionId} $1
-!macroend
 
 !macro SetPrerequisiteInitial SectionId PrerequisiteId
   ReadINIStr $0 "$INSTDIR\installation.ini" "Components" "Prerequisite.${PrerequisiteId}"
@@ -1382,7 +1426,7 @@ FunctionEnd
   SectionGetFlags ${SectionId} $0
   IntOp $0 $0 & ${SF_SELECTED}
   ${If} $0 == ${SF_SELECTED}
-    ReadINIStr $1 "$EXEDIR\kit.ini" "component.${ComponentId}" "version"
+    ReadINIStr $1 "$KitSourceRoot\kit.ini" "component.${ComponentId}" "version"
     ${If} $1 != ""
       WriteINIStr "$INSTDIR\installation.ini" "ComponentVersions" "${ComponentId}" "$1"
     ${EndIf}
@@ -1400,12 +1444,6 @@ Function SaveComponentVersions
   !insertmacro SaveComponentVersion ${SecCortexCodexGuidance} "cortex-codex-guidance"
   ${EndIf}
   !insertmacro SaveComponentVersion ${SecPrereqVcRedist} "vc-redist"
-  !insertmacro SaveComponentVersion ${SecPluginAiDictation} "pegasus.ai-dictation"
-  !insertmacro SaveComponentVersion ${SecPluginBooks} "pegasus.books"
-  !insertmacro SaveComponentVersion ${SecPluginBrowser} "pegasus.browser"
-  !insertmacro SaveComponentVersion ${SecPluginProgramming} "pegasus.programming"
-  !insertmacro SaveComponentVersion ${SecPluginPromptReview} "pegasus.prompt-review"
-  !insertmacro SaveComponentVersion ${SecPluginDictation} "pegasus.dictation"
   !insertmacro SaveComponentVersion ${SecPrereqDotnet} "dotnet-sdk"
   !insertmacro SaveComponentVersion ${SecPrereqPowerShell} "powershell"
   !insertmacro SaveComponentVersion ${SecPrereqGit} "git"
@@ -1437,46 +1475,17 @@ Function InstallOfflinePrerequisites
   ${If} $PrerequisiteComponents == ""
     Return
   ${EndIf}
-  IfFileExists "$EXEDIR\Prerequisites\Install-CerebralPrerequisites.ps1" +4 0
+  IfFileExists "$KitSourceRoot\Prerequisites\Install-CerebralPrerequisites.ps1" +4 0
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "offline-prerequisites-missing"
     SetErrorLevel 1603
     Abort "A required or selected prerequisite is missing from the installation kit. Keep the Prerequisites folder beside Cerebral-Setup.exe."
-  nsExec::ExecToLog /TIMEOUT=7200000 '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$EXEDIR\Prerequisites\Install-CerebralPrerequisites.ps1" -PackageRoot "$EXEDIR\Prerequisites" -Components "$PrerequisiteComponents" -ForceComponents "$PrerequisiteForceComponents" -ReceiptPath "$StateDir\installation-prerequisites.json"'
+  nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$KitSourceRoot\Prerequisites\Install-CerebralPrerequisites.ps1" -PackageRoot "$KitSourceRoot\Prerequisites" -Components "$PrerequisiteComponents" -ForceComponents "$PrerequisiteForceComponents" -ReceiptPath "$StateDir\installation-prerequisites.json"'
   Pop $0
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "OfflinePrerequisitesExit" "$0"
   ${If} $0 != 0
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "offline-prerequisites-failed"
     SetErrorLevel 1603
     Abort "A required or selected prerequisite failed to install or pass its post-install probe. Review the setup log; Cerebral program files have not been replaced."
-  ${EndIf}
-FunctionEnd
-
-Function InstallAiDictationAssets
-  SectionGetFlags ${SecPluginAiDictation} $0
-  IntOp $0 $0 & ${SF_SELECTED}
-  ${If} $0 != ${SF_SELECTED}
-    Return
-  ${EndIf}
-  IfFileExists "$EXEDIR\Support\Install-CerebralPluginResources.ps1" +3 0
-    SetErrorLevel 1603
-    Abort "AI Dictation is selected, but the generic plugin-resource installer is missing. Keep the Support folder beside Cerebral-Setup.exe or deselect AI Dictation."
-  ClearErrors
-  FindFirst $0 $1 "$EXEDIR\Plugins\pegasus.ai-dictation-*.CerebralPlugin"
-  ${If} ${Errors}
-    SetErrorLevel 1603
-    Abort "AI Dictation is selected, but its self-contained .CerebralPlugin package is missing. Keep the Plugins folder beside Cerebral-Setup.exe or deselect AI Dictation."
-  ${EndIf}
-  FindNext $0 $2
-  ${IfNot} ${Errors}
-    FindClose $0
-    SetErrorLevel 1603
-    Abort "More than one AI Dictation package is present. Keep only the current pegasus.ai-dictation package in the Plugins folder."
-  ${EndIf}
-  FindClose $0
-  ExecWait '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$EXEDIR\Support\Install-CerebralPluginResources.ps1" -PackagePath "$EXEDIR\Plugins\$1" -ToolsDirectory "$ToolsDir" -ModelsDirectory "$ModelsDir" -DataDirectory "$StateDir" -SharedDirectory "$SharedDir" -ReceiptPath "$StateDir\installation-ai-dictation-resources.json"' $0
-  ${If} $0 != 0
-    SetErrorLevel 1603
-    Abort "AI Dictation assets could not be installed or verified. Cerebral program files are present, but the feature was not reported ready."
   ${EndIf}
 FunctionEnd
 
@@ -1490,39 +1499,16 @@ Function CacheInstallationSource
   ${If} $0 != ${SF_SELECTED}
     Return
   ${EndIf}
-  IfFileExists "$EXEDIR\Support\Cache-CerebralInstallationSource.ps1" +3 0
+  IfFileExists "$KitSourceRoot\Support\Cache-CerebralInstallationSource.ps1" +3 0
     SetErrorLevel 1603
     Abort "Offline repair source was selected, but its cache helper is missing. Keep the Support folder beside Cerebral-Setup.exe or deselect the option."
   StrCpy $InstallationSourceCache "$SharedDir\InstallationSource\Current"
-  ExecWait '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$EXEDIR\Support\Cache-CerebralInstallationSource.ps1" -SourceRoot "$EXEDIR" -DestinationRoot "$InstallationSourceCache" -ReceiptPath "$StateDir\installation-source-cache.json"' $0
+  ExecWait '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Cache-CerebralInstallationSource.ps1" -SourceRoot "$KitSourceRoot" -DestinationRoot "$InstallationSourceCache" -ReceiptPath "$StateDir\installation-source-cache.json"' $0
   ${If} $0 != 0
     SetErrorLevel 1603
     Abort "The offline installation source could not be cached. The installed application and data remain available; correct the destination space or permissions and rerun setup."
   ${EndIf}
 FunctionEnd
-
-!macro ApplyPluginSelection SectionId PluginId
-  SectionGetFlags ${SectionId} $0
-  IntOp $0 $0 & ${SF_SELECTED}
-  ${If} $0 == ${SF_SELECTED}
-    IfFileExists "$EXEDIR\Support\Install-CerebralFeature.ps1" +3 0
-      SetErrorLevel 1603
-      Abort "A plugin feature is selected, but the feature installer helper is missing. Keep the Support folder beside Cerebral-Setup.exe."
-    IfFileExists "$EXEDIR\Features\${PluginId}.CerebralFeature" +3 0
-      SetErrorLevel 1603
-      Abort "Selected plugin feature ${PluginId} is missing. Keep the Features folder beside Cerebral-Setup.exe or deselect that feature."
-    ExecWait '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$EXEDIR\Support\Install-CerebralFeature.ps1" -PackagePath "$EXEDIR\Features\${PluginId}.CerebralFeature" -DestinationRoot "$INSTDIR" -ExpectedId "${PluginId}" -ReceiptPath "$StateDir\installation-feature-${PluginId}.json"' $0
-    ${If} $0 != 0
-      SetErrorLevel 1603
-      Abort "Selected plugin feature ${PluginId} could not be published. Its prior generation was preserved when available."
-    ${EndIf}
-    WriteINIStr "$INSTDIR\installation.ini" "Components" "Plugin.${PluginId}" "1"
-  ${Else}
-    WriteINIStr "$INSTDIR\installation.ini" "Components" "Plugin.${PluginId}" "0"
-    RMDir /r "$INSTDIR\Plugins\Service\${PluginId}"
-    RMDir /r "$INSTDIR\Plugins\Desktop\${PluginId}"
-  ${EndIf}
-!macroend
 
 !macro CreateModelOption Package Size Selected Installed Control Y
   ${If} ${Package} != ""
@@ -1570,16 +1556,6 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-!macro ImportSelectedModel Package Selected Installed
-  ${If} ${Package} != ""
-  ${AndIf} ${Selected} == 1
-  ${AndIf} ${Installed} != 1
-    StrCpy $4 "$EXEDIR\Models\${Package}"
-    IfFileExists "$4" 0 +2
-    Call ImportModelPackage
-  ${EndIf}
-!macroend
-
 Function DiscoverModelPackages
   StrCpy $ModelPackageCount 0
   StrCpy $ModelPackage0 ""
@@ -1607,7 +1583,7 @@ Function DiscoverModelPackages
   StrCpy $ModelInstalled6 0
   StrCpy $ModelInstalled7 0
   ClearErrors
-  FindFirst $ModelFindHandle $ModelFindName "$EXEDIR\Models\*.CerebralLLM"
+  FindFirst $ModelFindHandle $ModelFindName "$KitSourceRoot\Models\*.CerebralLLM"
   ${If} ${Errors}
     Return
   ${EndIf}
@@ -1615,12 +1591,15 @@ Function DiscoverModelPackages
   ${If} $ModelFindName == ""
     Goto discover_models_done
   ${EndIf}
-  ${GetSize} "$EXEDIR\Models" "/M=$ModelFindName /S=0K /G=0" $0 $1 $2
+  ${GetSize} "$KitSourceRoot\Models" "/M=$ModelFindName /S=0K /G=0" $0 $1 $2
   ReadINIStr $3 "$INSTDIR\installation.ini" "Components" "Model.$ModelFindName"
   StrCpy $4 0
   ${If} $ExistingLayout == 1
   ${AndIf} $3 == "1"
-    StrCpy $4 1
+    ReadINIStr $5 "$INSTDIR\installation.ini" "Setup" "ModelsPendingOwnerConfiguration"
+    ${If} $5 != "1"
+      StrCpy $4 1
+    ${EndIf}
   ${EndIf}
   ${If} $3 != "0"
     StrCpy $3 1
@@ -1806,38 +1785,6 @@ Function ConfirmCodexUnavailable
 FunctionEnd
 !endif
 
-Function ApplyBundledPluginSelection
-  # Component-page state can be normalized by NSIS after .onInit, especially in
-  # silent mode. Reapply an explicit unattended Add request at the mutation
-  # boundary so it cannot be lost before feature publication.
-  ${If} $BundledPluginsRequested == "all"
-    SectionGetFlags ${SecPluginAiDictation} $0
-    IntOp $0 $0 | ${SF_SELECTED}
-    SectionSetFlags ${SecPluginAiDictation} $0
-    SectionGetFlags ${SecPluginBooks} $0
-    IntOp $0 $0 | ${SF_SELECTED}
-    SectionSetFlags ${SecPluginBooks} $0
-    SectionGetFlags ${SecPluginBrowser} $0
-    IntOp $0 $0 | ${SF_SELECTED}
-    SectionSetFlags ${SecPluginBrowser} $0
-    SectionGetFlags ${SecPluginProgramming} $0
-    IntOp $0 $0 | ${SF_SELECTED}
-    SectionSetFlags ${SecPluginProgramming} $0
-    SectionGetFlags ${SecPluginPromptReview} $0
-    IntOp $0 $0 | ${SF_SELECTED}
-    SectionSetFlags ${SecPluginPromptReview} $0
-    SectionGetFlags ${SecPluginDictation} $0
-    IntOp $0 $0 | ${SF_SELECTED}
-    SectionSetFlags ${SecPluginDictation} $0
-  ${EndIf}
-  !insertmacro ApplyPluginSelection ${SecPluginAiDictation} "pegasus.ai-dictation"
-  !insertmacro ApplyPluginSelection ${SecPluginBooks} "pegasus.books"
-  !insertmacro ApplyPluginSelection ${SecPluginDictation} "pegasus.dictation"
-  !insertmacro ApplyPluginSelection ${SecPluginProgramming} "pegasus.programming"
-  !insertmacro ApplyPluginSelection ${SecPluginPromptReview} "pegasus.prompt-review"
-  !insertmacro ApplyPluginSelection ${SecPluginBrowser} "pegasus.browser"
-FunctionEnd
-
 Section "-Pegasus Cerebral core" Main
   SectionIn RO
   StrCpy $EarlyGateDiagnosticsStarted 1
@@ -1860,6 +1807,12 @@ Section "-Pegasus Cerebral core" Main
     Abort "Select a product installation directory, not a drive root."
   ${EndIf}
   # Required prerequisites are installed silently from paths relative to this installer.
+  # NSIS may normalize component flags after .onInit in silent mode. Preserve the
+  # explicit owner choice there; visible component-page changes remain effective.
+  IfSilent trust_apply_silent trust_apply_done
+  trust_apply_silent:
+    Call ApplyRequestedTrustSelection
+  trust_apply_done:
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "cortex-preparation-started"
   Call InstallCortexPrerequisite
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "cortex-preparation-complete"
@@ -1910,27 +1863,17 @@ Section "-Pegasus Cerebral core" Main
   Call InstallOfflinePrerequisites
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "offline-prerequisites-complete"
   ${If} $Portable == 0
-    IfFileExists "$INSTDIR\Applications\Worker\Cerebral.Worker.exe" grouped_worker_present flat_worker_check
-    flat_worker_check:
-    IfFileExists "$INSTDIR\Cerebral.Worker.exe" current_worker_present legacy_worker_check
-    legacy_worker_check:
-    IfFileExists "$INSTDIR\Worker\Cerebral.Worker.exe" 0 stopped
-    nsExec::ExecToLog '"$INSTDIR\Worker\Cerebral.Worker.exe" manage stop'
-    Goto worker_stopped_result
-    current_worker_present:
-    nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage stop'
-    Goto worker_stopped_result
-    grouped_worker_present:
-    nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage stop'
-    worker_stopped_result:
+    IfFileExists "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" +3 0
+      SetErrorLevel 1
+      Abort "The resident desktop setup helper is missing. Keep the complete signed Support folder beside Setup."
+    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -PreflightOnly -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$INSTDIR" -WorkerPath "$INSTDIR\Applications\Worker\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-resident-preflight.json"'
     Pop $0
     ${If} $0 != 0
-      MessageBox MB_ICONSTOP "The existing worker could not stop. Close active applications and retry. No files have been replaced." /SD IDOK
+      MessageBox MB_ICONSTOP "Close Cerebral and Configuration normally, and explicitly stop any legacy Cerebral service before Setup. No process or service was stopped; no core files were replaced." /SD IDOK
       SetErrorLevel 1
       Abort
     ${EndIf}
   ${EndIf}
-  stopped:
   CreateDirectory "$INSTDIR"
   WriteINIStr "$INSTDIR\installation.ini" "Cerebral" "Portable" "$Portable"
   WriteINIStr "$INSTDIR\installation.ini" "Cerebral" "Product" "PegasusCerebral"
@@ -1977,10 +1920,10 @@ Section "-Pegasus Cerebral core" Main
   ${EndIf}
   # Publish only the adjacent uncompressed core payload. The helper stages all three
   # applications and restores their prior generations if any publish step fails.
-  IfFileExists "$EXEDIR\Support\Install-CerebralCore.ps1" +3 0
+  IfFileExists "$KitSourceRoot\Support\Install-CerebralCore.ps1" +3 0
     SetErrorLevel 1603
     Abort "The Cerebral core installer helper is missing. Keep the Support folder beside Cerebral-Setup.exe."
-  nsExec::ExecToLog /TIMEOUT=1800000 '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$EXEDIR\Support\Install-CerebralCore.ps1" -SourceRoot "$CorePayloadDirectory" -DestinationRoot "$INSTDIR" -ReceiptPath "$StateDir\installation-core.json"'
+  nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Install-CerebralCore.ps1" -SourceRoot "$CorePayloadDirectory" -DestinationRoot "$INSTDIR" -ReceiptPath "$StateDir\installation-core.json"'
   Pop $0
   ${If} $0 == 2
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "core-published-finalization-incomplete"
@@ -1991,10 +1934,17 @@ Section "-Pegasus Cerebral core" Main
     Abort "Core file replacement could not be confirmed. Keep the installer log and any recovery files. Verify the installed generation before running Setup again."
   ${EndIf}
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "core-published"
-  Call ApplyBundledPluginSelection
-  WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "features-published"
-  Call InstallAiDictationAssets
-  WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "plugin-resources-published"
+  # This elevated installer only records a locator. Ordinary Configuration must
+  # inspect the chosen archive, show its review and perform the owner operation.
+  ClearErrors
+  GetFullPathName $0 "$KitSourceRoot\..\Plugins"
+  ${If} ${Errors}
+    SetErrorLevel 1603
+    Abort "Core files are present, but the optional component inbox could not be resolved. Existing components and data were preserved."
+  ${EndIf}
+  WriteINIStr "$INSTDIR\installation.ini" "Setup" "ComponentPackageSource" "$0"
+  WriteINIStr "$INSTDIR\installation.ini" "Setup" "ComponentsPendingOwnerConfiguration" "1"
+  WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "components-pending-owner-configuration"
   SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteINIStr "$INSTDIR\installation.ini" "Cerebral" "Portable" "$Portable"
@@ -2015,50 +1965,49 @@ Section "-Pegasus Cerebral core" Main
         Abort "The per-user profile and plugin location could not be prepared. Program files are present and service data is unchanged; correct the folder permissions and rerun setup."
       ${EndIf}
     ${EndIf}
-    # Publish the fully resolved installation roots on both install and update.
-    # This repairs legacy records that used display labels or relative paths
-    # while preserving custom locations already recovered from registration.
-    nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage set-project-path --data "$StateDir" --directory "$INSTDIR" --projects "$ProjectsDir" --models "$ModelsDir" --tools "$ToolsDir" --shared "$SharedDir"'
-    Pop $0
-    ${If} $0 != 0
+    # Resident enrollment authenticates these exact machine paths. Publishing
+    # paths does not itself grant enrollment or start a Worker.
+    WriteRegStr HKLM "Software\Pegasus\Cerebral" "BaseDir" "$BaseDir"
+    WriteRegStr HKLM "Software\Pegasus\Cerebral" "InstallDir" "$INSTDIR"
+    WriteRegStr HKLM "Software\Pegasus\Cerebral" "DataDir" "$StateDir"
+    WriteRegStr HKLM "Software\Pegasus\Cerebral" "UserDataDir" "$UserDataDir"
+    IfFileExists "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" +3 0
       SetErrorLevel 1
-      Abort "The project location could not be saved. The service remains stopped. Inspect the error above, then rerun setup; project files are preserved."
-    ${EndIf}
-    WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "paths-configured"
-    # Read the value actually preserved or saved before publishing its installation metadata.
-    StrCpy $ProjectsDir ""
-    Call ResolveProjectPath
-    IfFileExists "$EXEDIR\Support\Register-CerebralOwnerPipe.ps1" +3 0
-      SetErrorLevel 1
-      Abort "The protected owner-pipe installer helper is missing. Keep the complete Support folder beside Cerebral-Setup.exe."
+      Abort "The resident desktop installer helper is missing. Keep the complete Support folder beside Cerebral-Setup.exe."
     # The helper retains the original registration child through terminal outcome.
     # Do not let an outer inactivity timeout release it while ACL/SCM/binding work is live.
-    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$EXEDIR\Support\Register-CerebralOwnerPipe.ps1" -WorkerPath "$INSTDIR\Applications\Worker\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-owner-pipe.json"'
+    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$INSTDIR" -WorkerPath "$INSTDIR\Applications\Worker\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-user-worker.json"'
     Pop $0
     ${If} $0 != 0
       SetErrorLevel 1
-      Abort "Protected owner-pipe registration failed. The service remains stopped; review the setup details and retry. Program files and data remain available."
+      Abort "Protected resident enrollment was not confirmed. Review its original child outcome before another attempt. No service was configured or started; program files and data remain available."
     ${EndIf}
-    WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "owner-pipe-registered"
-    nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage start'
+    WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "resident-enrolled-not-started"
+    nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage set-project-path --resident-owner confirmed --data "$StateDir" --directory "$INSTDIR" --projects "$ProjectsDir" --models "$ModelsDir" --tools "$ToolsDir" --shared "$SharedDir"'
     Pop $0
     ${If} $0 != 0
       SetErrorLevel 1
-      Abort "The worker did not start. Inspect Worker manage status and the Windows service event log, then retry."
+      Abort "The resident project/model/tool/shared paths were not confirmed. Inspect the original setup outcome; files are preserved and no service was started."
     ${EndIf}
-    WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "service-started"
-    nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage verify --data "$StateDir" --expected-version "${CEREBRAL_VERSION}"'
-    Pop $0
-    ${If} $0 != 0
-      SetErrorLevel 1
-      Abort "The worker started but its health/version check failed. Inspect the configured address and worker diagnostics, then retry."
-    ${EndIf}
-    WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "service-verified"
+    WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "resident-paths-configured"
+    StrCpy $ProjectsDir ""
+    Call ResolveProjectPath
+    # Runtime connection/model admission belongs to ordinary owner Configuration,
+    # never an elevated installer or a silently created Windows service.
+    !insertmacro SaveModelChoice $ModelPackage0 $ModelSelected0
+    !insertmacro SaveModelChoice $ModelPackage1 $ModelSelected1
+    !insertmacro SaveModelChoice $ModelPackage2 $ModelSelected2
+    !insertmacro SaveModelChoice $ModelPackage3 $ModelSelected3
+    !insertmacro SaveModelChoice $ModelPackage4 $ModelSelected4
+    !insertmacro SaveModelChoice $ModelPackage5 $ModelSelected5
+    !insertmacro SaveModelChoice $ModelPackage6 $ModelSelected6
+    !insertmacro SaveModelChoice $ModelPackage7 $ModelSelected7
+    WriteINIStr "$INSTDIR\installation.ini" "Setup" "ModelsPendingOwnerConfiguration" "1"
+    WriteINIStr "$INSTDIR\installation.ini" "Setup" "ModelPackageSource" "$KitSourceRoot\Models"
     ${If} $PreserveWorkerModels == "1"
       WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "worker-models-preserved"
-    ${Else}
-      Call ProvisionWorkerModels
     ${EndIf}
+    WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "models-pending-owner-configuration"
     Call CacheInstallationSource
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "source-cached"
     WriteRegStr HKLM "Software\Pegasus\Cerebral" "BaseDir" "$BaseDir"
@@ -2110,6 +2059,10 @@ Section "-Pegasus Cerebral core" Main
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage" "" "Pegasus Cerebral plugin package"
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage\DefaultIcon" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe",0'
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage\shell\open\command" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" --import-plugin "%1"'
+    WriteRegStr HKLM "Software\Classes\.CerebralFeature" "" "Pegasus.Cerebral.FeaturePackage"
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage" "" "Pegasus Cerebral component package"
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage\DefaultIcon" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe",0'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage\shell\open\command" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" --import-feature "%1"'
     WriteRegStr HKLM "Software\Classes\.CerebralLLM" "" "Pegasus.Cerebral.ModelPackage"
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.ModelPackage" "" "Pegasus Cerebral model package"
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.ModelPackage\DefaultIcon" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe",0'
@@ -2133,63 +2086,13 @@ Section "-Pegasus Cerebral core" Main
   SetErrorLevel 0
 SectionEnd
 
-Function ProvisionWorkerModels
-  # External model packages remain independently replaceable and selectable.
-  !insertmacro SaveModelChoice $ModelPackage0 $ModelSelected0
-  !insertmacro SaveModelChoice $ModelPackage1 $ModelSelected1
-  !insertmacro SaveModelChoice $ModelPackage2 $ModelSelected2
-  !insertmacro SaveModelChoice $ModelPackage3 $ModelSelected3
-  !insertmacro SaveModelChoice $ModelPackage4 $ModelSelected4
-  !insertmacro SaveModelChoice $ModelPackage5 $ModelSelected5
-  !insertmacro SaveModelChoice $ModelPackage6 $ModelSelected6
-  !insertmacro SaveModelChoice $ModelPackage7 $ModelSelected7
-  !insertmacro ImportSelectedModel $ModelPackage0 $ModelSelected0 $ModelInstalled0
-  !insertmacro ImportSelectedModel $ModelPackage1 $ModelSelected1 $ModelInstalled1
-  !insertmacro ImportSelectedModel $ModelPackage2 $ModelSelected2 $ModelInstalled2
-  !insertmacro ImportSelectedModel $ModelPackage3 $ModelSelected3 $ModelInstalled3
-  !insertmacro ImportSelectedModel $ModelPackage4 $ModelSelected4 $ModelInstalled4
-  !insertmacro ImportSelectedModel $ModelPackage5 $ModelSelected5 $ModelInstalled5
-  !insertmacro ImportSelectedModel $ModelPackage6 $ModelSelected6 $ModelInstalled6
-  !insertmacro ImportSelectedModel $ModelPackage7 $ModelSelected7 $ModelInstalled7
-  RMDir "$StateDir\Incoming"
-  nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage require-model --data "$StateDir"'
-  Pop $0
-  ${If} $0 != 0
-    # A prior installation choice is not proof that the durable model record
-    # still exists. Recover once through the same idempotent Worker import;
-    # ordinary healthy upgrades never take this large-package path.
-    StrCpy $9 0
-    !insertmacro ImportSelectedModel $ModelPackage0 $ModelSelected0 $9
-    !insertmacro ImportSelectedModel $ModelPackage1 $ModelSelected1 $9
-    !insertmacro ImportSelectedModel $ModelPackage2 $ModelSelected2 $9
-    !insertmacro ImportSelectedModel $ModelPackage3 $ModelSelected3 $9
-    !insertmacro ImportSelectedModel $ModelPackage4 $ModelSelected4 $9
-    !insertmacro ImportSelectedModel $ModelPackage5 $ModelSelected5 $9
-    !insertmacro ImportSelectedModel $ModelPackage6 $ModelSelected6 $9
-    !insertmacro ImportSelectedModel $ModelPackage7 $ModelSelected7 $9
-    RMDir "$StateDir\Incoming"
-    nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage require-model --data "$StateDir"'
-    Pop $0
-  ${EndIf}
-  ${If} $0 != 0
-    SetErrorLevel 1
-    Abort "Pegasus Cerebral has no usable registered model. Select a valid package from the Models folder or repair the existing model path, then rerun setup. Program files and preserved data remain available."
-  ${EndIf}
-  WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "models-verified"
-FunctionEnd
-
 Function PrepareComponentsPage
   ${If} $ComponentsInitialized == 1
     Return
   ${EndIf}
   StrCpy $ComponentsInitialized 1
-  !insertmacro SetPluginInitial ${SecPluginAiDictation} "pegasus.ai-dictation"
-  !insertmacro SetPluginInitial ${SecPluginBooks} "pegasus.books"
-  !insertmacro SetPluginInitial ${SecPluginDictation} "pegasus.dictation"
-  !insertmacro SetPluginInitial ${SecPluginProgramming} "pegasus.programming"
-  !insertmacro SetPluginInitial ${SecPluginPromptReview} "pegasus.prompt-review"
-  !insertmacro SetPluginInitial ${SecPluginBrowser} "pegasus.browser"
   !insertmacro SetPrerequisiteInitial ${SecCortexTrust} "cortex-trust"
+  Call ApplyRequestedTrustSelection
   !insertmacro SetPrerequisiteInitial ${SecCortexCodexRegistration} "cortex-codex-registration"
   !insertmacro SetPrerequisiteInitial ${SecCortexCodexGuidance} "cortex-codex-guidance"
   !insertmacro SetBehaviorPackInitial ${SecCortexBehaviorPackCerebralGuides} "pegasus-cerebral-guides-v1"
@@ -2208,12 +2111,6 @@ Function PrepareComponentsPage
   !insertmacro ApplyComponentMetadata ${SecPrereqCortex} "cortex-core" "Pegasus Cortex continuity service"
   !insertmacro ApplyComponentMetadata ${SecPrereqVcRedist} "vc-redist" "Microsoft Visual C++ x64 runtime"
   !insertmacro ApplyComponentMetadata ${SecCortexTrust} "cortex-trust" "Windows trust certificate"
-  !insertmacro ApplyComponentMetadata ${SecPluginAiDictation} "pegasus.ai-dictation" "AI Dictation (Parakeet, CPU)"
-  !insertmacro ApplyComponentMetadata ${SecPluginBooks} "pegasus.books" "Books"
-  !insertmacro ApplyComponentMetadata ${SecPluginBrowser} "pegasus.browser" "Browser"
-  !insertmacro ApplyComponentMetadata ${SecPluginProgramming} "pegasus.programming" "Programming"
-  !insertmacro ApplyComponentMetadata ${SecPluginPromptReview} "pegasus.prompt-review" "Prompt Review"
-  !insertmacro ApplyComponentMetadata ${SecPluginDictation} "pegasus.dictation" "Windows Dictation"
   !insertmacro ApplyComponentMetadata ${SecCortexBehaviorPackCerebralGuides} "pegasus-cerebral-guides-v1" "Cerebral agent guides"
   !insertmacro ApplyComponentMetadata ${SecCortexBehaviorPackWindowsKnowledge} "windows-operational-knowledge-v1" "Windows operations guide"
   !insertmacro ApplyComponentMetadata ${SecPrereqDotnet} "dotnet-sdk" ".NET 10 SDK and desktop runtime"
@@ -2237,6 +2134,12 @@ Function PrepareComponentsPage
       SetErrorLevel 87
       Quit
     ${EndIf}
+  ${EndIf}
+  ${If} $SkipCortexInstallRequested == "1"
+  ${AndIf} $TrustRequested == "1"
+    MessageBox MB_ICONSTOP "/TRUST=1 conflicts with /SKIPCORTEXINSTALL=1." /SD IDOK
+    SetErrorLevel 87
+    Quit
   ${EndIf}
   ${If} $SkipCortexInstallRequested == "1"
     ${If} $Portable != 0
@@ -2372,30 +2275,9 @@ Function PrepareComponentsPage
   ClearErrors
   ${GetOptions} $Args "/BUNDLEDPLUGINS=" $BundledPluginsRequested
   ${IfNot} ${Errors}
-    ${If} $BundledPluginsRequested == "all"
-      SectionGetFlags ${SecPluginAiDictation} $0
-      IntOp $0 $0 | ${SF_SELECTED}
-      SectionSetFlags ${SecPluginAiDictation} $0
-      SectionGetFlags ${SecPluginBooks} $0
-      IntOp $0 $0 | ${SF_SELECTED}
-      SectionSetFlags ${SecPluginBooks} $0
-      SectionGetFlags ${SecPluginBrowser} $0
-      IntOp $0 $0 | ${SF_SELECTED}
-      SectionSetFlags ${SecPluginBrowser} $0
-      SectionGetFlags ${SecPluginProgramming} $0
-      IntOp $0 $0 | ${SF_SELECTED}
-      SectionSetFlags ${SecPluginProgramming} $0
-      SectionGetFlags ${SecPluginPromptReview} $0
-      IntOp $0 $0 | ${SF_SELECTED}
-      SectionSetFlags ${SecPluginPromptReview} $0
-      SectionGetFlags ${SecPluginDictation} $0
-      IntOp $0 $0 | ${SF_SELECTED}
-      SectionSetFlags ${SecPluginDictation} $0
-    ${ElseIf} $BundledPluginsRequested != "preserve"
-      MessageBox MB_ICONSTOP "/BUNDLEDPLUGINS accepts all (select every bundled plugin) or preserve (keep the installed selection)." /SD IDOK
-      SetErrorLevel 87
-      Quit
-    ${EndIf}
+    MessageBox MB_ICONSTOP "/BUNDLEDPLUGINS is no longer an install action. Review prepackaged components in ordinary Cerebral Configuration after setup. Existing components are preserved." /SD IDOK
+    SetErrorLevel 87
+    Quit
   ${EndIf}
   # A portable extraction may read the installed Cortex prerequisite, but it
   # must not publish machine-wide knowledge modules. Keep its component marker
@@ -2446,12 +2328,6 @@ Function RefreshModelSpace
   !insertmacro AddSelectedSectionSize ${SecPrereqCortex} $2
   !insertmacro AddSelectedSectionSize ${SecPrereqVcRedist} $2
   !insertmacro AddSelectedSectionSize ${SecCortexTrust} $2
-  !insertmacro AddSelectedSectionSize ${SecPluginAiDictation} $2
-  !insertmacro AddSelectedSectionSize ${SecPluginBooks} $2
-  !insertmacro AddSelectedSectionSize ${SecPluginBrowser} $2
-  !insertmacro AddSelectedSectionSize ${SecPluginProgramming} $2
-  !insertmacro AddSelectedSectionSize ${SecPluginPromptReview} $2
-  !insertmacro AddSelectedSectionSize ${SecPluginDictation} $2
   !insertmacro AddSelectedSectionSize ${SecCortexBehaviorPackCerebralGuides} $2
   !insertmacro AddSelectedSectionSize ${SecCortexBehaviorPackWindowsKnowledge} $2
   !insertmacro AddSelectedSectionSize ${SecPrereqDotnet} $2
@@ -2509,6 +2385,14 @@ Section "Uninstall"
       DeleteRegKey HKLM "Software\Classes\.CerebralPlugin"
     ${EndIf}
     DeleteRegKey HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage"
+    ReadRegStr $0 HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage\shell\open\command" ""
+    ${If} $0 == '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" --import-feature "%1"'
+      ReadRegStr $0 HKLM "Software\Classes\.CerebralFeature" ""
+      ${If} $0 == "Pegasus.Cerebral.FeaturePackage"
+        DeleteRegKey HKLM "Software\Classes\.CerebralFeature"
+      ${EndIf}
+      DeleteRegKey HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage"
+    ${EndIf}
     ReadRegStr $0 HKLM "Software\Classes\.CerebralLLM" ""
     ${If} $0 == "Pegasus.Cerebral.ModelPackage"
       DeleteRegKey HKLM "Software\Classes\.CerebralLLM"

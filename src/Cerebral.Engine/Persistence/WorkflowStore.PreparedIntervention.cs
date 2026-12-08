@@ -1,3 +1,4 @@
+using Cerebral.Engine.Workflows;
 using System.Text;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Workflows;
@@ -20,9 +21,10 @@ public sealed partial class WorkflowStore
         ValidateSteeringText(request.SteeringText, true);
         var accepted = Freeze(request);
         var digest = WorkflowPreparedEffectIdentity.RequestSha256(accepted);
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
             var run = Required(connection, transaction, accepted.RunId);
+            GuardMutation(connection, transaction, run);
             EventJournal.RequirePreparedInterventionFormat(connection, transaction);
             if (PriorPreparedRequest(connection, transaction, run, accepted.RequestId,
                     WorkflowPreparedInterventionKind.Reject, digest))
@@ -75,9 +77,10 @@ public sealed partial class WorkflowStore
         ValidatePreparedReason(request.Reason);
         var accepted = Freeze(request);
         var digest = WorkflowPreparedEffectIdentity.RequestSha256(accepted);
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
             var run = Required(connection, transaction, accepted.RunId);
+            GuardMutation(connection, transaction, run);
             EventJournal.RequirePreparedInterventionFormat(connection, transaction);
             if (PriorPreparedRequest(connection, transaction, run, accepted.RequestId,
                     WorkflowPreparedInterventionKind.PermitOnce, digest))

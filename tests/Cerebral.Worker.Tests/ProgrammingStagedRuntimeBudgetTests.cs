@@ -24,7 +24,7 @@ public static partial class ProgrammingStagedWorkflowPolicyTests
             checks++;
             if (!value) throw new InvalidOperationException("Read-reuse runtime fixture: " + message);
         }
-        var parent = Path.GetFullPath(@"C:\Development\Pegasus-Cerebral\build\Programming\TaskStages\artifacts\ReadReuseRuntimeFixtures");
+        var parent = Path.GetFullPath(@"C:\CodexProjects\Pegasus Cerebral\build\Programming\TaskStages\artifacts\ReadReuseRuntimeFixtures");
         var scratch = Path.GetFullPath(Path.Combine(parent, Guid.NewGuid().ToString("N")));
         if (!scratch.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || Directory.Exists(scratch))
             throw new InvalidOperationException("Unexpected runtime fixture directory.");

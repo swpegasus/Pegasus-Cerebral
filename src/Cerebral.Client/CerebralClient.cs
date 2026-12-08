@@ -64,6 +64,21 @@ public sealed class CerebralClient : IDisposable
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<CommandResult>(CerebralJson.Options, cancellationToken) ?? throw new IOException("Service returned an empty result.");
     }
+    public Task<LocalWorkerFeatureReplyV1> PluginFeatureAsync(LocalWorkerFeatureRequestV1 request,
+        Action<LocalWorkerFeatureDispatchAcknowledgment>? providerBoundary = null, CancellationToken cancellationToken = default) =>
+        local is not null ? local.FeatureAsync(request, providerBoundary, cancellationToken) :
+            throw new NotSupportedException("Plugin features require the exact local authenticated owner route. HTTP and peer fallback are unsupported.");
+    public Task<LocalWorkerFeatureReplyV1> CaptureFeatureAsync(LocalWorkerFeatureRequestV1 request,
+        CancellationToken cancellationToken = default) => RequireRecoveryLocal().CaptureFeatureAsync(request, cancellationToken);
+    public Task<LocalWorkerFeatureReplyV1> RecommitFeatureAsync(LocalWorkerFeatureRequestV1 request,
+        Action<LocalWorkerFeatureDispatchAcknowledgment>? providerBoundary = null, CancellationToken cancellationToken = default) =>
+        RequireRecoveryLocal().RecommitFeatureAsync(request, providerBoundary, cancellationToken);
+    public Task<LocalWorkerFeatureReplyV1> ListCapturedFeaturesAsync(LocalWorkerFeatureRequestV1 request,
+        CancellationToken cancellationToken = default) => RequireRecoveryLocal().ListCapturedFeaturesAsync(request, cancellationToken);
+    public Task<LocalWorkerFeatureReplyV1> ReadCapturedFeatureAsync(LocalWorkerFeatureRequestV1 request,
+        CancellationToken cancellationToken = default) => RequireRecoveryLocal().ReadCapturedFeatureAsync(request, cancellationToken);
+    private LocalWorkerClient RequireRecoveryLocal() => local ??
+        throw new NotSupportedException("Private feature recovery requires the exact local authenticated owner route.");
     public async Task<T> GetAsync<T>(string operation, object? arguments = null, string? profileId = null, CancellationToken cancellationToken = default)
     {
         var result = await CommandAsync(operation, arguments, profileId, cancellationToken);

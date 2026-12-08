@@ -10,14 +10,22 @@ param(
 
 $ErrorActionPreference = 'Stop'
 trap {
-    if (-not [string]::IsNullOrWhiteSpace($ReceiptPath)) {
-        $receipt = [pscustomobject]@{ contract='pegasus.cerebral.plugin-resources.install/1'; at=[DateTimeOffset]::UtcNow.ToString('O'); ok=$false; error=$_.Exception.Message }
-        $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReceiptPath))
-        [IO.Directory]::CreateDirectory($parent) | Out-Null
-        $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
+    $originalInstallError = $_
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($ReceiptPath)) {
+            $receipt = [pscustomobject]@{ contract='pegasus.cerebral.plugin-resources.install/1'; at=[DateTimeOffset]::UtcNow.ToString('O'); ok=$false; error=$originalInstallError.Exception.Message }
+            $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReceiptPath))
+            [IO.Directory]::CreateDirectory($parent) | Out-Null
+            $receipt | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ReceiptPath -Encoding UTF8
+        }
+    } catch {
+        throw [AggregateException]::new('Plugin resource installation and its failure receipt both failed.', [Exception[]]@($originalInstallError.Exception, $_.Exception))
     }
-    throw
+    # A bare throw in a PowerShell trap replaces the original cause with
+    # ScriptHalted. Rethrow the captured ErrorRecord after optional reporting.
+    throw $originalInstallError
 }
+Import-Module ([IO.Path]::Combine($PSScriptRoot, 'Cerebral.DesktopPluginPackage.psm1')) -Force
 $PackagePath = [IO.Path]::GetFullPath($PackagePath)
 if (-not $PackagePath.EndsWith('.CerebralPlugin', [StringComparison]::OrdinalIgnoreCase) -or
     -not (Test-Path -LiteralPath $PackagePath -PathType Leaf)) {
@@ -45,10 +53,9 @@ try {
         if ($archive.Entries.Count -lt 2 -or $archive.Entries.Count -gt 2048) { throw 'The plugin package has an unsupported entry count.' }
         $manifestEntries = @($archive.Entries | Where-Object { $_.FullName -ceq 'cerebral-plugin.json' })
         if ($manifestEntries.Count -ne 1 -or $manifestEntries[0].Length -gt 64KB) { throw 'The plugin package manifest is missing or invalid.' }
-        $reader = [IO.StreamReader]::new($manifestEntries[0].Open(), [Text.UTF8Encoding]::new($false, $true), $true)
-        try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-        if ($manifest.schemaVersion -ne 2 -or $manifest.contract -cne 'pegasus.cerebral.plugin' -or
-            $manifest.kind -cne 'desktop' -or $null -eq $manifest.resources) {
+        $manifestInput = $manifestEntries[0].Open()
+        try { $manifest = Read-CerebralDesktopPluginPackageManifest -Stream $manifestInput } finally { $manifestInput.Dispose() }
+        if ($manifest.schemaVersion -notin @(2, 3) -or $null -eq $manifest.resources) {
             throw 'The plugin package does not declare a supported resource contract.'
         }
 

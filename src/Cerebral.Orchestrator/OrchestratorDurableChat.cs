@@ -156,7 +156,10 @@ public sealed partial class OrchestratorWindow
         UpdateMainChatWorkflowChoice();
         RenderAttachmentDrafts();
         desktopPluginHost?.PublishConversationChanged();
-        foreach (var item in snapshot.Events.Where(x => x.Type == "workflow.result" && x.Projection.Human == HumanVisibility.Transcript))
+        foreach (var item in snapshot.Events.Where(x => x.Projection.Human == HumanVisibility.Transcript &&
+            (x.Type == "workflow.result" || x.Type == CerebralEventTypes.Message &&
+                x.Actor.Kind == EventActorKind.Agent && x.Data is { } data &&
+                data.ValueKind == JsonValueKind.Object && data.TryGetProperty("ownerMessageRequestId", out _))))
         {
             if (!presentedPluginMessages.Add(item.Id)) continue;
             var text = string.Join("\n", item.Content.Select(part => part switch

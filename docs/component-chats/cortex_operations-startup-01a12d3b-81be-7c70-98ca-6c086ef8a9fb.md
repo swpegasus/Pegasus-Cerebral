@@ -1,0 +1,21 @@
+# Cortex Native Pipe and PAO Reserve startup
+
+Date: 2026-10-11 (America/Los_Angeles). Task: 01a12d3b-81be-7c70-98ca-6c086ef8a9fb. Status: startup ready; paused pending settings change and authorized resume. No deferred product work resumed.
+
+Domain: Cortex native user pipe, typed PAO user-host/broker integration, and exact executable/resource contracts. Source root: C:\CodexProjects\Pegasus Cortex. Cerebral source/database ownership remains separate. Cerebral uses native pipe; Codex uses MCP. Privileged services, security/enrollment and installation remain separately controlled; public SDKs stay frozen.
+
+Recovery: read Cortex AGENTS.md, bounded START_HERE.md sections, .cortex/project.json, the operations component brief, relevant coordination sections and selected native/V2 contracts. Cortex Coordinator and Cerebral Contract (task 01a12d3b-7157-7352-ac1f-a5f549ceb103, host local) confirmed this lane owns native user-pipe transport, typed PAO user-host/broker integration and executable/resource contracts. Concrete transport ownership includes src/PegasusCortex.Mcp.Local/Transport/CortexResidentServer.cs and related native/MCP clients, PAO host/CLI handlers and focused tests/docs. CortexClientApplication.cs, composition/discovery, shared admission/resource routing, deployment-root/lifecycle and public contracts require coordinator review across boundaries. Cerebral consumer/connector/relay files remain Core-owned; SDKs stay frozen. This confirms ownership, not implementation authorization.
+
+Continuity binding: write project.pegasus-cortex; ordered reads project.pegasus-cortex, knowledge.shared, project.pegasus-cerebral for integration only. The pegasus_cortex semantic MCP tools were removed from this chat during recovery. No cortex_start, exact retained reads, task creation or cortex_finish committed; no substitute database or offline frame was created.
+
+Current evidence: source VERSION.json declares 2.2026.10.08.05.26.A, without proving the installed release. The installed CLI resolves to C:\Program Files\Pegasus\Cortex\bin\pao.exe. Local help for read_lines and wr succeeded. Initial read-lines with optional fields returned err=invalid without a receipt; the canonical --json read-lines invocation completed the exact contact-index read (ok=true, state=done, partial=false, exitCode=0; job 29011ae4285d468a873fb550e7a724a1). This establishes one ordinary typed read only. The initial invalid-input cause was not isolated in this lane; the coordinator separately reports reproducing pre-admission err=invalid when output=agent is added to CLI read-lines and success without that field. Use the canonical --json CLI form until the contract discrepancy is reviewed. Existing documents report prior Source Worker/native acceptance and distinct remaining LocalService/installed-consumer acceptance; those prior runtime claims were not reverified here.
+
+Next interoperability checklist, only after authorized resume:
+1. Confirm source-file and shared-contract ownership with Cortex Coordinator.
+2. Recover the admitted MCP continuity route using this exact task ID; retrieve a 4096-byte brief, search bounded previews and exact-read selected typed coordinates.
+3. Inventory caller OS identity/admission, framing/deadlines/cancellation and uncertain-dispatch reconciliation without credentials or product writes.
+4. Discover the bounded exposed PAO/CLI operations and exact registered executable/resource contracts; preserve error/receipt evidence.
+5. Distinguish signed-in user-host lifetime, adapter EOF, optional profile availability and privileged-broker availability.
+6. Identify the smallest Cerebral-native/Codex-MCP acceptance case; label source, fixture, executable, installed consumer, PAO and sustained-load evidence separately.
+
+Deferred: OS containment proposal, immutable recipe/recovery contract, peer enrollment and installed-consumer/LocalService acceptance. Startup performed no builds, tests, inference, source edits, Source activation, service/ACL/trust/key/PATH/registry changes, installed release changes or product-data mutation. This task-owned documentation is the local checkpoint. A settings change alone or an unsolicited agent request does not authorize resumption.

@@ -3,10 +3,54 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Cerebral.Worker.Tests")]
+
 namespace Cerebral.Tools;
 
 public sealed class ManagedProcess : IDisposable
 {
+    // Closing a current-process member job would kill the Worker itself. Keep its
+    // handle strongly rooted until OS process death; never Dispose it in shutdown.
+    private static readonly object workerLifetimeGate = new();
+    private static SafeFileHandle? workerLifetimeJob;
+
+    /// <summary>Admits only the current Windows Worker before its first child is created.
+    /// Failure is fatal to startup; nested per-model cleanup jobs remain required.</summary>
+    public static void EstablishCurrentWorkerLifetimeJob()
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        lock (workerLifetimeGate)
+        {
+            if (workerLifetimeJob is not null) return;
+            workerLifetimeJob = RequireWorkerLifetimeAssignment(CreateCleanupJob(),
+                candidate => AssignProcessToJobObject(candidate, GetCurrentProcess()));
+        }
+    }
+
+    // Shared refusal/cleanup branch. The public entry always supplies the real native
+    // assignment to THIS process; tests can deterministically refuse an unassigned fake.
+    internal static SafeFileHandle RequireWorkerLifetimeAssignment(SafeFileHandle candidate,
+        Func<SafeFileHandle, bool> assign)
+    {
+        if (assign(candidate)) return candidate;
+        // A false assignment never admitted the candidate to the current process.
+        candidate.Dispose();
+        throw new InvalidOperationException("Cannot establish the current Worker lifetime cleanup job.");
+    }
+
+    private static SafeFileHandle CreateCleanupJob()
+    {
+        var job = CreateJobObject(IntPtr.Zero, null);
+        var limits = new JobLimits { Basic = new BasicLimits { LimitFlags = 0x2000 } };
+        try
+        {
+            if (job.IsInvalid || !SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<JobLimits>()))
+                throw new InvalidOperationException("Cannot establish process cleanup job.");
+            return job;
+        }
+        catch { job.Dispose(); throw; }
+    }
+
     public Process Process { get; }
     private SafeFileHandle? _job;
     private readonly bool _processGroup;
@@ -59,12 +103,7 @@ public sealed class ManagedProcess : IDisposable
         }
         var process = new Process { StartInfo = info };
         SafeFileHandle? job = null;
-        if (OperatingSystem.IsWindows())
-        {
-            job = CreateJobObject(IntPtr.Zero, null);
-            var limits = new JobLimits { Basic = new BasicLimits { LimitFlags = 0x2000 } };
-            if (job.IsInvalid || !SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<JobLimits>())) { job.Dispose(); throw new InvalidOperationException("Cannot establish process cleanup job."); }
-        }
+        if (OperatingSystem.IsWindows()) job = CreateCleanupJob();
         try
         {
             process.Start();
@@ -249,5 +288,6 @@ public sealed class ManagedProcess : IDisposable
     private static extern bool QueryInformationJobObject(IntPtr job, int infoClass, out JobAccounting info, uint size, out uint returned);
     [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+    [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
     [DllImport("libc", SetLastError = true)] private static extern int kill(int pid, int signal);
 }

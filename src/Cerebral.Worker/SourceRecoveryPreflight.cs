@@ -47,11 +47,20 @@ internal static class SourceRecoveryPreflight
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly string[] Columns = ["id", "request_id", "conversation_id", "profile_id", "status", "revision", "submission", "payload"];
 
+    private static DatabaseLocationSnapshot PinnedRecoveryLocations(string dataRoot, string ownerId)
+    {
+        var location = DatabaseLocations.Resolve(dataRoot, ownerId);
+        if (!location.IsLegacyRoot || location.ExplicitSelection && !location.InitializationCompleted)
+            throw Error(SourceRecoveryFailure.database_root_unpinned);
+        return location;
+    }
+
     public static SourceRecoveryPreflightResult Verify(SourceRecoveryManifest manifest, CancellationToken token)
     {
         try
         {
             token.ThrowIfCancellationRequested(); manifest.RequireUnchanged(); manifest.ValidateCurrentOwner();
+            _ = PinnedRecoveryLocations(manifest.SourceRoot, manifest.OwnerSid);
             var baseline = manifest.ReadBaseline();
             VerifyPinnedFiles(manifest, token);
             var state = ReadPersistedState(manifest, SourceRecoveryExpectedState.Held, token, out var settings);
@@ -72,7 +81,7 @@ internal static class SourceRecoveryPreflight
     /// its durable row rather than being assumed resolved from the marker alone.</summary>
     internal static void VerifyOfflinePackageRecoveryWork(ServicePackageOfflineRecoveryRequest request)
     {
-        using var main = new ReadDatabase(Path.Combine(request.DataRoot, "cerebral.db"), false,
+        using var main = new ReadDatabase(PinnedRecoveryLocations(request.DataRoot, request.MaintenanceCode.OwnerSid).DatabasePath, false,
             CancellationToken.None);
         using (var settings = JsonDocument.Parse(main.ReadRecord("settings", "host", MaximumSettingsBytes)))
         {
@@ -133,7 +142,7 @@ internal static class SourceRecoveryPreflight
                 throw new InvalidDataException("Captured legacy work is missing, unresolved or changed.");
         }
         main.Complete();
-        using var engine = new ReadDatabase(Path.Combine(request.DataRoot, "engine.db"), false,
+        using var engine = new ReadDatabase(PinnedRecoveryLocations(request.DataRoot, request.MaintenanceCode.OwnerSid).EngineDatabasePath, false,
             CancellationToken.None);
         using (var identity = engine.Command("PRAGMA application_id"))
             if (Convert.ToInt64(identity.ExecuteScalar(), CultureInfo.InvariantCulture) != 0x50434556)
@@ -181,7 +190,7 @@ internal static class SourceRecoveryPreflight
         try
         {
             token.ThrowIfCancellationRequested(); manifest.RequireUnchanged(); manifest.ValidateCurrentOwner();
-            using var database = new ReadDatabase(Path.Combine(manifest.SourceRoot, "cerebral.db"), false, token);
+            using var database = new ReadDatabase(PinnedRecoveryLocations(manifest.SourceRoot, manifest.OwnerSid).DatabasePath, false, token);
             var bytes = database.ReadRecord(ResourcePausePersistence.RecordKind, ResourcePausePersistence.RecordId, 16 * 1024);
             using var document = JsonDocument.Parse(bytes);
             RequireObject(document.RootElement, ["version", "pauseRequested", "state", "rerouteEligibleWork",
@@ -281,7 +290,7 @@ internal static class SourceRecoveryPreflight
         if (target == SourceRecoveryExpectedState.Held)
             Require(selectionHash == manifest.SelectionSha256, SourceRecoveryFailure.selection_mismatch);
         ValidateSelection(selectionBytes, manifest, target);
-        using var database = new ReadDatabase(Path.Combine(manifest.SourceRoot, "cerebral.db"), false, token);
+        using var database = new ReadDatabase(PinnedRecoveryLocations(manifest.SourceRoot, manifest.OwnerSid).DatabasePath, false, token);
         var settingsBytes = database.ReadRecord("settings", "host", MaximumSettingsBytes);
         var settingsHash = Digest(settingsBytes);
         Require(settingsHash == manifest.SettingsSha256, SourceRecoveryFailure.settings_invalid);
@@ -418,7 +427,7 @@ internal static class SourceRecoveryPreflight
     private static SourceRecoveryFingerprintVerdict ReadRows(SourceRecoveryManifest manifest,
         IReadOnlyList<SourceRecoveryRowFingerprint> baseline, bool immutable, CancellationToken token)
     {
-        using var database = new ReadDatabase(Path.Combine(manifest.SourceRoot, "engine.db"), immutable, token);
+        using var database = new ReadDatabase(PinnedRecoveryLocations(manifest.SourceRoot, manifest.OwnerSid).EngineDatabasePath, immutable, token);
         using (var identity = database.Command("PRAGMA application_id"))
             Require(Convert.ToInt64(identity.ExecuteScalar(), CultureInfo.InvariantCulture) == 0x50434556,
                 SourceRecoveryFailure.row_storage_invalid);

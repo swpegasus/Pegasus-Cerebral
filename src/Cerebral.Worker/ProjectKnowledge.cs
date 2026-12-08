@@ -1,3 +1,5 @@
+using System.Text;
+using System.Text.Json;
 using Cerebral.Core;
 using Cerebral.Tools;
 
@@ -5,6 +7,211 @@ namespace Cerebral.Worker;
 
 public sealed class ProjectKnowledge(StateStore store, Configuration configuration, EventHub events)
 {
+    private const string ProjectHashDomain = "cerebral.project-knowledge.full-settings/1";
+    private const string HostHashDomain = "cerebral.project-knowledge.host-scope/1";
+    private const string ComparisonError = "Project knowledge comparison exceeds its closed bounds.";
+
+    internal static WorkerWorkflows.OperationDescriptor WriteNamespaceInspectOperation { get; } = new(
+        "projects.knowledge.write-namespace.inspect", 1,
+        "Inspect an exact saved project and current host comparison without returning private provider settings.",
+        Schema("""{"type":"object","properties":{"projectId":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,100}$"}},"required":["projectId"],"additionalProperties":false}"""), OwnerOnly: true);
+    internal static WorkerWorkflows.OperationDescriptor WriteNamespacePatchOperation { get; } = new(
+        "projects.knowledge.write-namespace.patch", 1,
+        "Change only a reviewed project write namespace at an exact saved project and host comparison.",
+        Schema("""{"type":"object","properties":{"schemaVersion":{"const":1},"projectId":{"type":"string","pattern":"^[A-Za-z0-9._-]{1,100}$"},"expectedRevision":{"type":"integer","minimum":1},"expectedFullSettingsSha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"expectedHostScopeSha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"writeNamespace":{"type":["string","null"],"maxLength":256}},"required":["schemaVersion","projectId","expectedRevision","expectedFullSettingsSha256","expectedHostScopeSha256","writeNamespace"],"additionalProperties":false}"""), OwnerOnly: true);
+
+    private static JsonElement Schema(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.Clone();
+    }
+
+    /// <summary>Read only saved rows. Get() intentionally has a different, default-creating contract.</summary>
+    public object InspectWriteNamespace(JsonElement args)
+    {
+        RequireFields(args, "projectId");
+        var projectId = RequiredProjectId(args);
+        return store.Locked(() =>
+        {
+            Project(projectId);
+            var saved = store.Get<ProjectKnowledgeSettings>("project-knowledge", projectId)
+                ?? throw new InvalidOperationException("Project knowledge has no saved row; initialize it normally before inspection.");
+            var host = configuration.ReadExistingInitializedForCapabilityPatch();
+            CanonicalComparisonJson.RequireLosslessRow(store, "project-knowledge", projectId, saved,
+                32 * 1024, 12, 512);
+            CanonicalComparisonJson.RequireLosslessRow(store, "settings", "host", host,
+                1024 * 1024, 32, 16_384);
+            var provider = RequireReadyProvider(saved, host);
+            ValidateComparisonShape(saved, host, projectId, provider);
+            return Comparison(saved, host, provider, false);
+        });
+    }
+
+    public object PatchWriteNamespace(JsonElement args)
+    {
+        RequireFields(args, "schemaVersion", "projectId", "expectedRevision",
+            "expectedFullSettingsSha256", "expectedHostScopeSha256", "writeNamespace");
+        if (!ExactPositiveInteger(args.GetProperty("schemaVersion"), out var version) || version != 1 ||
+            !ExactPositiveInteger(args.GetProperty("expectedRevision"), out var revision))
+            throw new ArgumentException("An exact version-one request and positive project revision are required.");
+        var projectId = RequiredProjectId(args);
+        var expectedProjectHash = RequiredHash(args.GetProperty("expectedFullSettingsSha256"));
+        var expectedHostHash = RequiredHash(args.GetProperty("expectedHostScopeSha256"));
+        var target = args.GetProperty("writeNamespace");
+        if (target.ValueKind is not (JsonValueKind.Null or JsonValueKind.String))
+            throw new ArgumentException("Write namespace must be an explicit string or null.");
+        var writeNamespace = target.ValueKind == JsonValueKind.Null ? null : target.GetString();
+        if (writeNamespace is not null && (writeNamespace.Length is < 1 or > 256 ||
+            Encoding.UTF8.GetByteCount(writeNamespace) > 512 || writeNamespace.Any(char.IsControl)))
+            throw new ArgumentException("Write namespace exceeds the closed comparison bounds.");
+
+        var effectAttempted = false;
+        (ProjectKnowledgeSettings Saved, HostSettings Host, McpRegistration Provider, bool Changed) result;
+        try
+        {
+            result = store.Locked(() =>
+            {
+                Project(projectId);
+                var saved = store.Get<ProjectKnowledgeSettings>("project-knowledge", projectId)
+                    ?? throw new InvalidOperationException("Project knowledge has no saved row.");
+                var host = configuration.ReadExistingInitializedForCapabilityPatch();
+                CanonicalComparisonJson.RequireLosslessRow(store, "project-knowledge", projectId, saved,
+                    32 * 1024, 12, 512);
+                CanonicalComparisonJson.RequireLosslessRow(store, "settings", "host", host,
+                    1024 * 1024, 32, 16_384);
+                var provider = RequireReadyProvider(saved, host);
+                ValidateComparisonShape(saved, host, projectId, provider);
+                if (saved.Revision != revision || FullSettingsHash(saved) != expectedProjectHash ||
+                    HostScopeHash(host, provider) != expectedHostHash)
+                    throw new InvalidOperationException("The saved project or host scope changed; inspect again before saving.");
+
+                var proposed = CerebralJson.Read<ProjectKnowledgeSettings>(CerebralJson.Element(saved));
+                proposed.WriteNamespace = writeNamespace;
+                ValidateAgainstHost(proposed, host);
+                if (writeNamespace is not null && !saved.ReadNamespaces.Contains(writeNamespace, StringComparer.Ordinal))
+                    throw new UnauthorizedAccessException("Project write namespace must already be selected for reading.");
+                var unchangedFields = CerebralJson.Read<ProjectKnowledgeSettings>(CerebralJson.Element(proposed));
+                unchangedFields.WriteNamespace = saved.WriteNamespace;
+                if (FullSettingsHash(unchangedFields) != FullSettingsHash(saved))
+                    throw new InvalidOperationException("The project candidate changes another field; no settings were saved.");
+                if (string.Equals(saved.WriteNamespace, writeNamespace, StringComparison.Ordinal))
+                    return (saved, host, provider, false);
+                proposed.Revision = checked(saved.Revision + 1);
+                effectAttempted = true;
+                store.Put("project-knowledge", projectId, proposed);
+                return (proposed, host, provider, true);
+            });
+        }
+        catch (Exception error) when (effectAttempted)
+        {
+            throw new InvalidOperationException("Project write namespace may have applied. Inspect the saved result before retrying.", error);
+        }
+        if (result.Changed)
+        {
+            try { events.Publish("project.knowledge.updated", null,
+                new { result.Saved.ProjectId, result.Saved.Revision }); }
+            catch (Exception error)
+            {
+                throw new InvalidOperationException("Project write namespace may have applied. Inspect the saved result before retrying.", error);
+            }
+        }
+        try { return Comparison(result.Saved, result.Host, result.Provider, result.Changed); }
+        catch (Exception error) when (result.Changed)
+        {
+            throw new InvalidOperationException("Project write namespace may have applied. Inspect the saved result before retrying.", error);
+        }
+    }
+
+    private static object Comparison(ProjectKnowledgeSettings saved, HostSettings host, McpRegistration provider, bool changed) => new
+    {
+        schema = "cerebral.project-knowledge.write-namespace/1", saved.ProjectId, saved.Revision,
+        saved.CortexServerId, readNamespaces = saved.ReadNamespaces.ToArray(), saved.WriteNamespace,
+        saved.AutomaticRetrieval, saved.AutomaticContinuity, saved.RequireKnowledgeApproval,
+        fullSettingsSha256 = FullSettingsHash(saved), hostRevision = host.Revision,
+        providerId = provider.Id, providerFingerprint = CortexOperationPolicy.ProviderFingerprint(provider),
+        hostScopeSha256 = HostScopeHash(host, provider), changed
+    };
+
+    private static string FullSettingsHash(ProjectKnowledgeSettings saved) =>
+        CanonicalComparisonJson.DomainHash(ProjectHashDomain, CerebralJson.Element(saved), 32 * 1024, 12, 512,
+            ComparisonError, ComparisonError, "Project knowledge comparison has duplicate fields.");
+
+    private static string HostScopeHash(HostSettings host, McpRegistration provider) =>
+        CanonicalComparisonJson.DomainHash(HostHashDomain, CerebralJson.Element(new
+        {
+            host.Revision, providerId = provider.Id,
+            providerFingerprint = CortexOperationPolicy.ProviderFingerprint(provider),
+            provider.Enabled, provider.RequiresConfiguration, provider.CortexNativeRequired,
+            readNamespaces = host.CortexNamespaces, writeNamespaces = host.CortexWriteNamespaces
+        }), 64 * 1024, 12, 512, ComparisonError, ComparisonError,
+            "Host scope comparison has duplicate fields.");
+
+    private static void ValidateComparisonShape(ProjectKnowledgeSettings saved, HostSettings host,
+        string selectedId, McpRegistration provider)
+    {
+        Configuration.ValidateId(saved.ProjectId);
+        if (saved.ProjectId != selectedId || saved.Revision < 1 || host.Revision < 1 ||
+            saved.ReadNamespaces is null || saved.ReadNamespaces.Count is < 1 or > 8 ||
+            host.CortexNamespaces is null || host.CortexWriteNamespaces is null ||
+            host.CortexNamespaces.Count > 128 || host.CortexWriteNamespaces.Count > 128 ||
+            saved.ReadNamespaces.Distinct(StringComparer.Ordinal).Count() != saved.ReadNamespaces.Count ||
+            host.CortexNamespaces.Distinct(StringComparer.Ordinal).Count() != host.CortexNamespaces.Count ||
+            host.CortexWriteNamespaces.Distinct(StringComparer.Ordinal).Count() != host.CortexWriteNamespaces.Count ||
+            saved.ReadNamespaces.Concat(host.CortexNamespaces).Concat(host.CortexWriteNamespaces)
+                .Any(item => item is null || item.Length is < 1 or > 256 || Encoding.UTF8.GetByteCount(item) > 512 || item.Any(char.IsControl)))
+            throw new InvalidDataException(ComparisonError);
+        if (provider.Arguments is null || provider.Arguments.Count > 128 ||
+            new[] { provider.Id, provider.Executable, provider.Url }.Any(item =>
+                item is not null && (item.Length > 4096 || Encoding.UTF8.GetByteCount(item) > 8192)) ||
+            provider.Arguments.Any(item => item is null || item.Length > 4096 ||
+                Encoding.UTF8.GetByteCount(item) > 8192))
+            throw new InvalidDataException(ComparisonError);
+        provider.CortexNative?.Validate();
+        if (Encoding.UTF8.GetByteCount(CerebralJson.Element(provider).GetRawText()) > 128 * 1024)
+            throw new InvalidDataException(ComparisonError);
+    }
+
+    private static McpRegistration RequireReadyProvider(ProjectKnowledgeSettings saved, HostSettings host)
+    {
+        if (string.IsNullOrEmpty(saved.CortexServerId) || saved.CortexServerId.Length > 100 ||
+            host.McpServers is null || host.McpServers.Count > 128)
+            throw new InvalidOperationException("The saved Cortex provider is unavailable.");
+        var providers = host.McpServers.Where(item => item.Id == saved.CortexServerId).Take(2).ToArray();
+        if (providers.Length != 1 || !providers[0].Enabled || providers[0].RequiresConfiguration ||
+            providers[0].CortexNativeRequired && providers[0].CortexNative is null)
+            throw new InvalidOperationException("The saved Cortex provider is not ready for an exact write comparison.");
+        return providers[0];
+    }
+
+    private static void RequireFields(JsonElement args, params string[] names)
+    {
+        if (args.ValueKind != JsonValueKind.Object) throw new ArgumentException("A closed project knowledge request is required.");
+        var fields = args.EnumerateObject().Select(item => item.Name).ToArray();
+        if (fields.Length != names.Length || fields.Distinct(StringComparer.Ordinal).Count() != names.Length ||
+            fields.Any(field => !names.Contains(field, StringComparer.Ordinal)))
+            throw new ArgumentException("Project knowledge request has missing, duplicate, or unsupported fields.");
+    }
+    private static string RequiredProjectId(JsonElement args)
+    {
+        var field = args.GetProperty("projectId");
+        if (field.ValueKind != JsonValueKind.String) throw new ArgumentException("An exact project ID is required.");
+        var id = field.GetString()!;
+        Configuration.ValidateId(id);
+        return id;
+    }
+    private static string RequiredHash(JsonElement field)
+    {
+        var hash = field.ValueKind == JsonValueKind.String ? field.GetString() : null;
+        if (hash is null || hash.Length != 64 || hash.Any(ch => !char.IsAsciiDigit(ch) && ch is < 'a' or > 'f'))
+            throw new ArgumentException("An exact lowercase SHA-256 comparison is required.");
+        return hash;
+    }
+    private static bool ExactPositiveInteger(JsonElement field, out int value)
+    {
+        value = 0;
+        return field.ValueKind == JsonValueKind.Number && field.TryGetInt32(out value) && value > 0 &&
+            field.GetRawText().All(char.IsAsciiDigit);
+    }
     public NavigationNode Project(string id)
     {
         Configuration.ValidateId(id);
@@ -48,6 +255,10 @@ public sealed class ProjectKnowledge(StateStore store, Configuration configurati
     public void Validate(ProjectKnowledgeSettings value)
     {
         var host = configuration.Get();
+        ValidateAgainstHost(value, host);
+    }
+    private static void ValidateAgainstHost(ProjectKnowledgeSettings value, HostSettings host)
+    {
         if (value.Revision < 0) throw new ArgumentException("Project settings revision cannot be negative.");
         if (string.IsNullOrWhiteSpace(value.CortexServerId) || !host.McpServers.Any(x => x.Id == value.CortexServerId))
             throw new ArgumentException("Choose a configured Cortex MCP connection.");

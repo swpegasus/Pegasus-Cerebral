@@ -11,7 +11,7 @@ namespace Cerebral.ChatIconsPlugin.Tests;
 /// <summary>Explicit, narrow Source filesystem admission. The caller owns subsequent runtime inspection.</summary>
 internal static class SourceChatIconsInstaller
 {
-    private const string Repository = @"C:\Development\Pegasus-Cerebral";
+    private const string Repository = @"C:\CodexProjects\Pegasus Cerebral";
     private static readonly string Artifacts = Path.Combine(Repository, ".tmp", "icon-native-consumer-20261008");
     private static readonly string ReviewedManifest = Path.Combine(Artifacts, "bin", "Cerebral.ChatIconsPlugin", "release", "desktop-plugin.json");
     private const string ResourceSource = "Resources/Icons/chat-v1";

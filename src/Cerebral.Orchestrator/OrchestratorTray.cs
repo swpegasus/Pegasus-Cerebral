@@ -31,8 +31,16 @@ internal sealed class OrchestratorTray : IDisposable
     private readonly CancellationTokenSource lifetime = new();
     private bool exiting;
     private bool preparingExit;
+    private bool cleanExitPreparationComplete;
+    private bool preserveExitControlDuringShutdown;
     private bool disposed;
     private OrchestratorWindow? connectedWindow;
+    private MainExitDecision? exitDecision;
+    private MainExitController? exitController;
+    private Task<LocalWorkerExitSession>? selectedExitSession;
+    private Task? exitTask;
+    private CancellationTokenSource? exitGrace;
+    private readonly MainNativeSelfExit nativeSelfExit = MainNativeSelfExit.ForCurrentProcess();
 
     public OrchestratorTray(Application app, OrchestratorWindow window)
         : this(app, window, presentDesktop: true) { }
@@ -82,6 +90,7 @@ internal sealed class OrchestratorTray : IDisposable
         menu.Items.Add(status);
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Exit " + Branding.ApplicationName, null, (_, _) => ExitCerebral());
+        menu.Items.Add("Force Exit " + Branding.ApplicationName + "…", null, (_, _) => ForceExitCerebral());
         notification = new Forms.NotifyIcon
         {
             Icon = icon,
@@ -100,6 +109,7 @@ internal sealed class OrchestratorTray : IDisposable
 
     internal bool IsNotificationVisible => !disposed && notification.Visible;
     internal bool IsExiting => exiting;
+    internal bool CleanExitConfirmed { get; private set; }
 
     // Application properties survive a tray replacement within one launch and reset with a new Main process.
     internal static bool ClaimHideNotice(IDictionary applicationProperties, bool enabled, bool hideCompleted)
@@ -150,10 +160,80 @@ internal sealed class OrchestratorTray : IDisposable
     internal void ExitCerebral()
     {
         if (disposed || exiting || preparingExit) return;
-        OnUi(() => _ = ExitCerebralAsync());
+        OnUi(() => exitTask ??= ExitCerebralAsync());
     }
 
     private void OnFullExitRequested(object? sender, EventArgs args) => ExitCerebral();
+
+    internal void ForceExitCerebral()
+    {
+        if (disposed || CleanExitConfirmed) return;
+        OnUi(() =>
+        {
+            EnsureExitController();
+            exitController?.ReportGraceFailure();
+            exitController?.BringForward();
+        });
+    }
+
+    // The independent STA control starts before capture or UI-affine cleanup. Capture uses the
+    // selected client generation, never a later discovery or a globally enrolled Worker.
+    private void EnsureExitController()
+    {
+        if (exitController is not null) return;
+        var decision = new MainExitDecision();
+        var controller = new MainExitController(decision, ForceSelectedWorkerAsync,
+            ForceMainOnly, () => nativeSelfExit.Attempted, KeepOpenRequested);
+        exitDecision = decision;
+        exitController = controller;
+        if (connectedWindow is not { } main || !main.UsesInstalledUserWorkerForExit) return;
+        var selected = main.SnapshotSelectedWorkerForExit();
+        if (selected is null) return; // Self-only remains explicit and usable.
+        selectedExitSession = LocalDevelopment.CaptureInstalledUserExitSessionAsync(selected, CancellationToken.None);
+        _ = ObserveSelectedCaptureAsync(selectedExitSession, controller);
+    }
+
+    private static async Task ObserveSelectedCaptureAsync(Task<LocalWorkerExitSession> capture, MainExitController controller)
+    {
+        try { _ = await capture; controller.SetOwnedReady(); }
+        catch (Exception) { controller.ReportGraceFailure(); }
+    }
+
+    private async Task ForceSelectedWorkerAsync()
+    {
+        CancelGraceWait();
+        var capture = selectedExitSession;
+        if (capture is not { IsCompletedSuccessfully: true })
+            throw new InvalidOperationException("The exact selected Worker could not be captured for force quit.");
+        if (!await capture.Result.ForceAsync(CancellationToken.None))
+            throw new InvalidOperationException("The selected Worker exit was not confirmed. Main remains dirty.");
+        nativeSelfExit.TerminateOnce();
+    }
+
+    private void ForceMainOnly()
+    {
+        CancelGraceWait();
+        nativeSelfExit.TerminateOnce();
+    }
+
+    private void CancelGraceWait()
+    {
+        try { _ = exitGrace?.CancelAsync(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void KeepOpenRequested()
+    {
+        // A plugin callback may ignore cancellation, but a later Worker request must see it.
+        CancelGraceWait();
+        OnUi(() =>
+        {
+            cleanExitPreparationComplete = false;
+            exiting = false;
+            if (!disposed) window.IsEnabled = true;
+            if (!disposed && presentDesktop) DesktopApplicationInstance.Show(window);
+        });
+    }
 
     private async Task ExitCerebralAsync()
     {
@@ -162,24 +242,45 @@ internal sealed class OrchestratorTray : IDisposable
         var wasEnabled = window.IsEnabled;
         try
         {
+            EnsureExitController();
+            if (exitDecision?.BeginGrace() != true) return;
+            // One overall monotonic budget includes target capture, saves, plugin retirement,
+            // Worker request, and Main close. Expiry does not cancel a blocked plugin callback.
+            exitGrace = new CancellationTokenSource(MainExitDecision.GraceBudget);
+            await exitController!.Ready;
             if (window is OrchestratorWindow main)
             {
                 window.IsEnabled = false;
-                await main.PrepareForFullExitAsync(lifetime.Token);
+                await main.PrepareForFullExitAsync(selectedExitSession, exitGrace.Token);
             }
+            if (exitDecision?.TryGraceSucceeded() != true) return;
+            cleanExitPreparationComplete = true;
             exiting = true;
             window.IsEnabled = wasEnabled;
             window.Close(); // Closing can still retain the window when a required owner save fails.
+            if (!CleanExitConfirmed)
+            {
+                cleanExitPreparationComplete = false;
+                exiting = false;
+                exitDecision.CleanCloseRefused();
+                exitController.ReportGraceFailure();
+                if (window is OrchestratorWindow refused)
+                    refused.ReportFullExitBlocked(new InvalidOperationException("Main could not complete its required close. Recovery remains unconfirmed."));
+            }
         }
         catch (Exception error)
         {
+            cleanExitPreparationComplete = false;
             exiting = false;
+            exitDecision?.GraceFailed();
+            exitController?.ReportGraceFailure();
             if (window is OrchestratorWindow main) main.ReportFullExitBlocked(error);
             if (!disposed && presentDesktop) DesktopApplicationInstance.Show(window);
         }
         finally
         {
-            preparingExit = false;
+            exitGrace?.Dispose();
+            exitGrace = null;
             if (!disposed) window.IsEnabled = wasEnabled;
         }
     }
@@ -251,6 +352,9 @@ internal sealed class OrchestratorTray : IDisposable
     {
         if (args.Cancel)
         {
+            cleanExitPreparationComplete = false;
+            exitDecision?.CleanCloseRefused();
+            exitController?.ReportGraceFailure();
             if (window is OrchestratorWindow { ComposerDraftCloseBlocked: true })
             {
                 exiting = false;
@@ -272,9 +376,37 @@ internal sealed class OrchestratorTray : IDisposable
     private void OnWindowClosed(object? sender, EventArgs args)
     {
         exiting = true;
-        Dispose();
-        if (!app.Dispatcher.HasShutdownStarted && !app.Dispatcher.HasShutdownFinished)
-            app.Shutdown();
+        // Keep the separate force control alive if Main's own shutdown callback blocks.
+        // Only an actual returned close + shutdown may allow the outer clean marker.
+        preserveExitControlDuringShutdown = true;
+        var cleanupSucceeded = false;
+        var shutdownSucceeded = false;
+        try { Dispose(); cleanupSucceeded = true; }
+        catch (Exception) { } // A tray cleanup failure must not prevent Main shutdown.
+        try
+        {
+            if (!app.Dispatcher.HasShutdownStarted && !app.Dispatcher.HasShutdownFinished)
+            {
+                app.Shutdown();
+                shutdownSucceeded = true;
+            }
+        }
+        catch (Exception) { } // A failed shutdown remains dirty.
+        finally
+        {
+            CleanExitConfirmed = cleanupSucceeded && shutdownSucceeded &&
+                cleanExitPreparationComplete && !nativeSelfExit.Attempted &&
+                exitDecision?.ConfirmCleanClosed() == true;
+            preserveExitControlDuringShutdown = false;
+            if (CleanExitConfirmed) exitController?.Dispose();
+            else
+            {
+                exitDecision?.CleanCloseRefused();
+                exitController?.ReportGraceFailure();
+            }
+            if (CleanExitConfirmed && selectedExitSession is { IsCompletedSuccessfully: true })
+                selectedExitSession.Result.Dispose();
+        }
     }
 
     private void OnSessionEnding(object sender, SessionEndingCancelEventArgs args) => exiting = true;
@@ -319,5 +451,7 @@ internal sealed class OrchestratorTray : IDisposable
         menu.Dispose();
         icon.Dispose();
         lifetime.Dispose();
+        if (!preserveExitControlDuringShutdown) exitController?.Dispose();
+        // A still-running original grace or force Task retains its exact session until exit.
     }
 }

@@ -28,6 +28,19 @@ internal static class ServicePackageOfflineRecoveryChecks
             Directory.CreateDirectory(preserved);
             Directory.CreateDirectory(Path.Combine(repository, ".lifecycle"));
             Directory.CreateDirectory(Path.Combine(data, "Engine"));
+            var gateCalls = 0;
+            var validGateArgs = new[] { "--local-run", "--data", data, "--service-plugins", repository,
+                "--service-package-recover", Path.Combine(root, "unread-request.json") };
+            var gateRefused = false;
+            try { _ = ServicePackageOfflineRecovery.RunWithAdmission(validGateArgs,
+                selected => { Check(selected == data, "offline gate receives the selected data root"); gateCalls++; throw new UnauthorizedAccessException("unit gate"); }); }
+            catch (UnauthorizedAccessException) { gateRefused = true; }
+            Check(gateRefused && gateCalls == 1 && !File.Exists(validGateArgs[6]),
+                "valid offline grammar refuses before request, owner lock or recovery");
+            try { _ = ServicePackageOfflineRecovery.RunWithAdmission(["--local-run", "--data", data],
+                _ => gateCalls++); }
+            catch (ArgumentException) { }
+            Check(gateCalls == 1, "malformed offline grammar never observes protected enrollment");
             var holdId = Guid.NewGuid().ToString("N");
             var holdRequestId = Guid.NewGuid().ToString("N");
             var jobId = Guid.NewGuid().ToString("N");

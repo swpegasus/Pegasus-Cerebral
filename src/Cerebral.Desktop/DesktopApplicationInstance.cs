@@ -122,6 +122,7 @@ public sealed class DesktopApplicationInstance : IDisposable
     public DesktopApplicationInstance(string applicationId, DesktopApplicationIdentity requestedIdentity)
     {
         ArgumentNullException.ThrowIfNull(requestedIdentity);
+        using var databaseAdmission = DesktopDatabaseMaintenance.Acquire();
         var name = GetInstanceObjectName(applicationId);
         requested = requestedIdentity;
         Mutex? createdMutex = null;
@@ -477,19 +478,39 @@ public sealed class DesktopApplicationInstance : IDisposable
             window.Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() => Show(window)));
             return;
         }
-        window.ShowActivated = true;
-        if (!window.IsVisible) window.Show();
-        var minimized = RestoreMinimizedState(window);
-        var handle = new WindowInteropHelper(window).Handle;
-        if (minimized && handle != IntPtr.Zero) _ = ShowWindowAsync(handle, RestoreWindow);
-        if (handle != IntPtr.Zero) _ = SetForegroundWindow(handle);
-        _ = window.Activate(); _ = window.Focus();
+        BringForward(window, window.IsVisible, window.Show, () =>
+        {
+            var handle = new WindowInteropHelper(window).Handle;
+            // SW_RESTORE preserves the native maximized-before-minimize placement.
+            if (handle != IntPtr.Zero) _ = ShowWindowAsync(handle, RestoreWindow);
+            else window.WindowState = WindowState.Normal;
+        }, () =>
+        {
+            var handle = new WindowInteropHelper(window).Handle;
+            if (handle != IntPtr.Zero) _ = SetForegroundWindow(handle);
+            _ = window.Activate(); _ = window.Focus();
+        });
     }
 
-    internal static bool RestoreMinimizedState(Window window)
+    // The callbacks keep placement decisions testable without showing a window or creating an HWND.
+    internal static void BringForward(Window window, bool isVisible, Action show, Action restoreMinimized, Action activate)
+    {
+        window.Dispatcher.VerifyAccess();
+        window.ShowActivated = true;
+        if (isVisible || window.IsLoaded) window.WindowStartupLocation = WindowStartupLocation.Manual;
+        if (!isVisible) show();
+        RestoreMinimizedState(window, restoreMinimized);
+        activate();
+    }
+
+    internal static bool RestoreMinimizedState(Window window, Action? restore = null)
     {
         var minimized = window.WindowState == WindowState.Minimized;
-        if (minimized) window.WindowState = WindowState.Normal;
+        if (minimized)
+        {
+            if (restore is not null) restore();
+            else window.WindowState = WindowState.Normal; // Existing unshown/no-native-window callers.
+        }
         return minimized;
     }
 

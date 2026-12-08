@@ -478,7 +478,7 @@ public sealed class NativeCortexContinuity
     {
         // Bounded native-only projection; StateStore.List would hydrate every unrelated legacy record.
         using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        { DataSource = Path.Combine(legacy.DirectoryPath, "cerebral.db"), Mode = SqliteOpenMode.ReadOnly, DefaultTimeout = 5 }.ToString());
+        { DataSource = legacy.DatabasePath, Mode = SqliteOpenMode.ReadOnly, DefaultTimeout = 5 }.ToString());
         connection.Open(); using var command = connection.CreateCommand();
         command.CommandText = """
             SELECT id FROM records WHERE kind=$kind AND (

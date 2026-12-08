@@ -39,6 +39,12 @@ public sealed class DesktopPluginManifest
     public string EntryType { get; set; } = "";
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<DesktopPluginDependency>? Dependencies { get; set; }
+    /// <summary>Schema four opt-in host requirements. Absent on legacy manifests.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? RequiredHostFacets { get; set; }
+    /// <summary>Opt-in schema-four compatibility requirements, never grants or dispatch readiness.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<DesktopPluginFeatureRequirementV1>? FeatureRequirements { get; set; }
     /// <summary>Schema 3: whether a bundled package is enabled the first time it is installed.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? DefaultEnabled { get; set; }

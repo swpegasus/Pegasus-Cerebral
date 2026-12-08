@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "contract": "pegasus.cerebral.service",
+  "apiVersion": 1,
+  "id": "pegasus.books",
+  "name": "Pegasus Books",
+  "version": "1.12.0",
+  "description": "SQLite-canonical Books workflows and a bounded read-only books.planning.context.v1 snapshot for optional shared agent planning; existing tools and workflows are unchanged.",
+  "assembly": "Cerebral.Books.dll",
+  "entryType": "Cerebral.Books.BooksServicePlugin"
+}

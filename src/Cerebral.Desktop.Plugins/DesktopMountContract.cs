@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Text.Json;
 
 namespace Cerebral.Desktop.Plugins;
 
@@ -86,6 +87,18 @@ public interface IDesktopMountContribution
 
 public sealed record DesktopMountAction(DesktopMountDescriptor Descriptor, string Label,
     Func<CancellationToken, Task> ExecuteAsync, string? ToolTip = null) : IDesktopMountContribution
+{
+    public DesktopMountKind Kind => DesktopMountKind.Action;
+}
+
+/// <summary>Immutable static feature proposal displayed and committed by the host, not an
+/// arbitrary plugin Execute callback. IntentKey is stable caller correlation, never approval.
+/// Editing these values requires a separately versioned snapshot-update capability; ordinary
+/// RefreshPresentation does not replace this admitted contribution. Existing action slots/kind
+/// are reused intentionally, while the runtime keeps this subtype separate from legacy callbacks.</summary>
+public sealed record DesktopMountFeatureAction(DesktopMountDescriptor Descriptor, string Label,
+    string Summary, string IntentKey, DesktopPluginFeatureRequirementV1 Requirement,
+    JsonElement Arguments, string? ToolTip = null) : IDesktopMountContribution
 {
     public DesktopMountKind Kind => DesktopMountKind.Action;
 }

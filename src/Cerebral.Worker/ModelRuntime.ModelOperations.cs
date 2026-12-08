@@ -40,10 +40,22 @@ public sealed partial class ModelRuntime
         internal ModelOperationMemoryReservation Reservation { get; private set; } = reservation;
         private bool effects, retired;
         internal void BeginProviderEffect() { effects = true; ownership.Phase(ModelOwnershipPhase.Loading, effectStarted: true); }
-        internal async Task MaterializedAsync(CancellationToken token)
+        internal async Task RequireCurrentAsync(CancellationToken token)
         {
             await owner.lifecycle.WaitAsync(token).ConfigureAwait(false);
-            try { Reservation = owner.modelOperationCapacity.Materialize(Reservation.Id); ownership.Phase(ModelOwnershipPhase.Ready, effectStarted: true); effects = true; }
+            try
+            {
+                token.ThrowIfCancellationRequested(); owner.ThrowIfOwnerRuntimeDisposed();
+                if (retired || Reservation.Unknown || ownership.IsRetired || ownership.IsUnknown ||
+                    !owner.Accounting.Snapshot().AdmissionOpen || owner.resourcePauseRequested)
+                    throw new ModelOperationAdmissionException("dispatch_held", "The exact resource lease or current runtime hold prevents dispatch.", waiting: true);
+            }
+            finally { owner.lifecycle.Release(); }
+        }
+        internal async Task MaterializedAsync(CancellationToken token, long remainingPromisedBytes = 0)
+        {
+            await owner.lifecycle.WaitAsync(token).ConfigureAwait(false);
+            try { Reservation = owner.modelOperationCapacity.Materialize(Reservation.Id, remainingPromisedBytes); ownership.Phase(ModelOwnershipPhase.Ready, effectStarted: true); effects = true; }
             finally { owner.lifecycle.Release(); }
         }
         internal async Task ReleaseConfirmedAsync(CancellationToken token)

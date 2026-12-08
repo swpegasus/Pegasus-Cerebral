@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Core;
 using Cerebral.Engine.Persistence;
 using Microsoft.Data.Sqlite;
@@ -35,7 +36,7 @@ internal static class ServiceHostFacetAdmissionTests
         {
             var source = Path.Combine(root, "source");
             Directory.CreateDirectory(source);
-            var assembly = typeof(ScalarFacetFixturePlugin).Assembly.Location;
+            var assembly = typeof(DependencyFixturePlugin).Assembly.Location;
             File.Copy(assembly, Path.Combine(source, Path.GetFileName(assembly)));
             var manifestPath = Path.Combine(source, ServicePluginRuntime.ManifestFileName);
             var manifest = JsonSerializer.SerializeToNode(new ServicePluginManifest
@@ -87,6 +88,13 @@ internal static class ServiceHostFacetAdmissionTests
                 var initial = lifecycle.Inspect(legacy.Id);
                 var retained = Snapshot(repository);
 
+                var scalarSource = Path.Combine(root, "scalar-source");
+                Directory.CreateDirectory(scalarSource);
+                var scalarAssembly = typeof(ScalarFacetFixturePlugin).Assembly.Location;
+                File.Copy(scalarAssembly, Path.Combine(scalarSource, Path.GetFileName(scalarAssembly)));
+                source = scalarSource;
+                manifestPath = Path.Combine(source, ServicePluginRuntime.ManifestFileName);
+                manifest["assembly"] = Path.GetFileName(scalarAssembly);
                 manifest["schemaVersion"] = 2;
                 manifest["version"] = "1.0.1";
                 manifest["entryType"] = typeof(ScalarFacetFixturePlugin).FullName!;
@@ -120,16 +128,18 @@ internal static class ServiceHostFacetAdmissionTests
                 Write();
                 Check(ServicePluginRuntime.InspectPackage(source, manifestPath, requireMatchingDirectory: false)
                           .RequiredHostFacets is null,
-                    "schema-2 packages without a facet requirement retain ordinary admission");
+                    "schema-2 manifest syntax may omit facets; this does not establish executable SDK-load admission");
                 manifest["coreMinimum"] = "1.0.0";
                 Write();
                 Refuse(() => lifecycle.Stage(manifestPath, initial.Revision), "unsupported or invalid fields");
                 Check(Same(retained, Snapshot(repository)), "undeclared coreMinimum cannot bypass strict manifest admission");
                 manifest.Remove("coreMinimum");
-                manifest["requiredHostFacets"] = new JsonArray(ServicePluginContract.ScalarGenerationHostFacetV1);
+                manifest["requiredHostFacets"] = new JsonArray(ServicePluginContract.ScalarGenerationHostFacetV1,
+                    PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet);
                 Write();
                 var accepted = ServicePluginRuntime.InspectPackage(source, manifestPath, requireMatchingDirectory: false);
-                Check(accepted.RequiredHostFacets!.SequenceEqual([ServicePluginContract.ScalarGenerationHostFacetV1]),
+                Check(accepted.RequiredHostFacets!.SequenceEqual([ServicePluginContract.ScalarGenerationHostFacetV1,
+                        PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet]),
                     "schema-2 manifest admits the exact supported versioned facet");
                 var stagedFacet = lifecycle.Stage(manifestPath, initial.Revision);
                 Check(stagedFacet.StagedVersion == "1.0.1" && !File.Exists(Path.Combine(data, legacy.Id, "scalar-facet-initialized.txt")),

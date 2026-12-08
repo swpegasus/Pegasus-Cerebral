@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 3,
+  "contract": "pegasus.cerebral.desktop",
+  "apiVersion": 1,
+  "id": "pegasus.generative-ui",
+  "name": "Interactive Responses",
+  "version": "0.1.0",
+  "description": "Optional bounded native interactive response scaffold.",
+  "assembly": "Cerebral.GenerativeUiPlugin.dll",
+  "entryType": "Cerebral.GenerativeUiPlugin.GenerativeUiPlugin",
+  "dependencies": [],
+  "defaultEnabled": false
+}

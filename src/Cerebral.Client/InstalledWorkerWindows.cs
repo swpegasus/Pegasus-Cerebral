@@ -172,6 +172,14 @@ public static class InstalledWorkerWindows
         return ObservePeer(pipe.SafePipeHandle, server: false);
     }
 
+    /// <summary>Observe the connected client process without imposing the installed service
+    /// pipe ACL shape on a local user pipe. The caller must validate its own pipe policy.</summary>
+    public static InstalledWorkerProcessObservation ObserveClientProcess(NamedPipeServerStream pipe)
+    {
+        ArgumentNullException.ThrowIfNull(pipe);
+        return ObserveProcess(pipe.SafePipeHandle, server: false);
+    }
+
     public static InstalledWorkerPipeEndpoint ObserveClientEndpoint(NamedPipeServerStream pipe)
     {
         ArgumentNullException.ThrowIfNull(pipe);

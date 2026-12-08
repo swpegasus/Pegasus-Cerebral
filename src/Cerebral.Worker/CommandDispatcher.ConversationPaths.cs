@@ -8,7 +8,7 @@ public sealed partial class CommandDispatcher
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var field in arguments.EnumerateObject())
-            if (!names.Add(field.Name) || (save ? field.Name is not ("id" or "expectedRevision" or "grants" or "initial") : field.Name != "id"))
+            if (!names.Add(field.Name) || (save ? field.Name is not ("id" or "expectedRevision" or "grants" or "initial" or "captureEntry") : field.Name != "id"))
                 throw new ArgumentException("Chat path rules contain duplicate or unsupported arguments.");
         var service = new ConversationPathGrants(store,
             workflows ?? throw new InvalidOperationException("Native chat path rules are unavailable on this Worker."), events);
@@ -31,6 +31,19 @@ public sealed partial class CommandDispatcher
             parsed.Add(new(Text(grant, "path"), access));
         }
         var initial = arguments.TryGetProperty("initial", out var preparation) ? ReadInitialChatPreparation(preparation) : null;
+        if (arguments.TryGetProperty("captureEntry", out var captured))
+        {
+            if (initial is null) throw new ArgumentException("A captured preparation requires its exact initial tuple.");
+            var reference = captured.Deserialize<Cerebral.Core.LocalWorkerFeatureCaptureEntryRefV1>(
+                new JsonSerializerOptions(Cerebral.Core.CerebralJson.Options)
+                { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+                    RespectRequiredConstructorParameters = true });
+            if (reference is null) throw new ArgumentException("A complete captured entry reference is required.");
+            Cerebral.Core.LocalWorkerFeatureRecoveryProtocol.Validate(reference);
+            return service.PrepareCaptured(id, expectedRevision, parsed, initial, reference);
+        }
+        if (initial is not null && expectedRevision > 0)
+            return service.PrepareCaptured(id, expectedRevision, parsed, initial, null);
         return service.Save(id, expectedRevision, parsed, initial);
     }
     private static ConversationPathGrants.Initial ReadInitialChatPreparation(JsonElement value)

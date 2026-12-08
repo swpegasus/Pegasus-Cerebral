@@ -101,11 +101,26 @@ public static class InstalledWorkerEnrollment
         if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
             throw new UnauthorizedAccessException("Writing installed Cerebral enrollment requires elevated setup.");
 
+        WriteProtectedValue(plan.Binding.OwnerSid, InstalledWorkerBindingStore.BindingValueName, plan.Binding.ToJson());
+        var verified = InstalledWorkerBindingStore.ReadRegistered()
+            ?? throw new IOException("The installed Cerebral enrollment was not readable after writing.");
+        if (verified != plan.Binding) throw new IOException("The installed Cerebral enrollment changed while it was being verified.");
+        return verified;
+    }
+
+    internal static void WriteRegisteredUserValue(InstalledUserWorkerBinding binding)
+    {
+        binding.Validate();
+        WriteProtectedValue(binding.OwnerSid, InstalledWorkerBindingStore.UserBindingValueName, binding.ToJson());
+    }
+
+    private static void WriteProtectedValue(string ownerSid, string valueName, string text)
+    {
         var descriptor = IntPtr.Zero;
         SafeRegistryHandle? key = null;
         try
         {
-            var sddl = "O:BAG:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;LS)(A;;KR;;;" + plan.Binding.OwnerSid + ")";
+            var sddl = "O:BAG:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;LS)(A;;KR;;;" + ownerSid + ")";
             if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out descriptor, out var descriptorBytes)
                 || descriptor == IntPtr.Zero || descriptorBytes is < 20 or > 65536)
                 throw NativeFailure("Windows could not prepare the protected Cerebral enrollment policy");
@@ -119,11 +134,10 @@ public static class InstalledWorkerEnrollment
             if (status != 0) throw RegistryFailure("The protected Cerebral enrollment key could not be opened", status);
             status = RegSetKeySecurity(key, OwnerSecurityInformation | DaclSecurityInformation | ProtectedDaclSecurityInformation, descriptor);
             if (status != 0) throw RegistryFailure("The protected Cerebral enrollment policy could not be applied", status);
-            var text = plan.Binding.ToJson();
             var value = StrictUnicode.GetBytes(text + '\0');
             if (value.Length > InstalledWorkerBinding.MaximumDocumentBytes * 2 + 2)
                 throw new InvalidDataException("Installed Worker enrollment is oversized.");
-            status = RegSetValueEx(key, InstalledWorkerBindingStore.BindingValueName, 0, RegSz, value, value.Length);
+            status = RegSetValueEx(key, valueName, 0, RegSz, value, value.Length);
             if (status != 0) throw RegistryFailure("The protected Cerebral enrollment document could not be written", status);
             status = RegFlushKey(key);
             if (status != 0) throw RegistryFailure("The protected Cerebral enrollment document could not be committed", status);
@@ -133,10 +147,6 @@ public static class InstalledWorkerEnrollment
             key?.Dispose();
             if (descriptor != IntPtr.Zero) _ = LocalFree(descriptor);
         }
-        var verified = InstalledWorkerBindingStore.ReadRegistered()
-            ?? throw new IOException("The installed Cerebral enrollment was not readable after writing.");
-        if (verified != plan.Binding) throw new IOException("The installed Cerebral enrollment changed while it was being verified.");
-        return verified;
     }
 
     private static Win32Exception NativeFailure(string message) => new(Marshal.GetLastWin32Error(), message + ".");

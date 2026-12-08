@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Runtime.CompilerServices;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Core;
 using Cerebral.Engine.Persistence;
 using Microsoft.Data.Sqlite;
@@ -148,6 +149,7 @@ public static class WorkflowPortableSettingsApprovalRuntimeTests
         var manifest = new ServicePluginManifest
         {
             SchemaVersion = 2, Id = PluginId, Name = "Portable approval fixture", Version = "1.0.0",
+            RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
             Assembly = assembly, EntryType = typeof(PortableSettingsFixturePlugin).FullName!,
             PortableSettings = new ServicePluginPortableSettings
             {

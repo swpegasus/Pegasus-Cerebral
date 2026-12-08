@@ -31,18 +31,9 @@ public static partial class HardwareProbe
         }
         try
         {
-            var start = new ProcessStartInfo("nvidia-smi") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-            start.ArgumentList.Add("--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu"); start.ArgumentList.Add("--format=csv,noheader,nounits");
-            using var process = Process.Start(start) ?? throw new IOException("Cannot start GPU probe.");
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(5));
-            try
-            {
-                var outputTask = process.StandardOutput.ReadToEndAsync(timeout.Token); var errorTask = process.StandardError.ReadToEndAsync(timeout.Token);
-                await process.WaitForExitAsync(timeout.Token); var output = await outputTask; var error = await errorTask;
-                if (process.ExitCode != 0) throw new IOException(error[..Math.Min(error.Length, 400)]);
-                gpus.AddRange(ParseGpuInventory(output, physicalTotal, available));
-            }
-            finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            var result = await RunNvidiaQueryAsync(NvidiaQuery.Inventory, token).ConfigureAwait(false);
+            if (result.ExitCode != 0) throw new IOException(result.Error.Text[..Math.Min(result.Error.Text.Length, 400)]);
+            gpus.AddRange(ParseGpuInventory(result.Output.Text, physicalTotal, available));
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested) { gpus.Add(new("GPU probe unavailable", null, null, false, ex.Message)); }
         return new(Environment.WorkingSet / 1024 / 1024, available, gpus)
@@ -58,33 +49,336 @@ public static partial class HardwareProbe
     internal static async Task<GpuProcessMemoryProbe> ReadGpuProcessMemoryAsync(IReadOnlySet<int> processIds,
         CancellationToken token = default)
     {
-        if (processIds.Count == 0) return new(0, null);
         try
         {
-            var start = new ProcessStartInfo("nvidia-smi")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            start.ArgumentList.Add("--query-compute-apps=pid,used_gpu_memory");
-            start.ArgumentList.Add("--format=csv,noheader,nounits");
-            using var process = Process.Start(start) ?? throw new IOException("Cannot start GPU process probe.");
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(5));
-            var outputTask = process.StandardOutput.ReadToEndAsync(timeout.Token);
-            var errorTask = process.StandardError.ReadToEndAsync(timeout.Token);
-            await process.WaitForExitAsync(timeout.Token);
-            var output = await outputTask; var error = await errorTask;
-            if (process.ExitCode != 0)
-                return new(null, BoundProbeError(error, "The NVIDIA process-memory probe failed."));
-            return ParseGpuProcessMemory(output, processIds);
+            Queries.RequireOpen();
+            if (processIds.Count == 0) return new(0, null);
+            var result = await RunNvidiaQueryAsync(NvidiaQuery.ProcessMemory, token).ConfigureAwait(false);
+            if (result.ExitCode != 0)
+                return new(null, BoundProbeError(result.Error.Text, "The NVIDIA process-memory probe failed."));
+            return ParseGpuProcessMemory(result.Output.Text, processIds);
         }
         catch (Exception error) when (error is not OperationCanceledException || !token.IsCancellationRequested)
         {
             return new(null, BoundProbeError(error.Message, "Per-process GPU memory is unavailable."));
         }
+    }
+
+
+    private enum NvidiaQuery { Inventory, ProcessMemory }
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(5);
+    internal const int MaximumProbeCharacters = 65_536;
+
+    internal sealed record ProbeDrain(string Text, bool EndOfStream, bool Overflow, Exception? Failure);
+    internal sealed record OwnedQueryResult(int ExitCode, ProbeDrain Output, ProbeDrain Error);
+
+    private static readonly OwnedQueryLifetime Queries = new();
+
+    // ApplicationStopping closes admission synchronously. The retained completion is awaited
+    // again without a host deadline in Program's final cleanup, including failed startup.
+    internal static void RequestShutdown() => _ = Queries.CloseAndDrainAsync();
+    internal static Task CloseAndDrainAsync() => Queries.CloseAndDrainAsync();
+
+    private static Task<OwnedQueryResult> RunNvidiaQueryAsync(NvidiaQuery query, CancellationToken token) =>
+        Queries.RunAsync(queryToken =>
+        {
+            // Reservation precedes even Process construction, not just Start.
+            var start = new ProcessStartInfo("nvidia-smi")
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                UseShellExecute = false, CreateNoWindow = true
+            };
+            start.ArgumentList.Add(query switch
+            {
+                NvidiaQuery.Inventory => "--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu",
+                NvidiaQuery.ProcessMemory => "--query-compute-apps=pid,used_gpu_memory",
+                _ => throw new ArgumentOutOfRangeException(nameof(query))
+            });
+            start.ArgumentList.Add("--format=csv,noheader,nounits");
+            return ExecuteAndDisposeOwnedQueryAsync(new Process { StartInfo = start }, ProbeTimeout, queryToken, token);
+        }, token);
+
+    /// <summary>The fixed query wrapper; the internal unstarted-Process seam also serves friend tests.</summary>
+    internal static async Task<OwnedQueryResult> ExecuteAndDisposeOwnedQueryAsync(Process process,
+        TimeSpan timeout, CancellationToken queryToken, CancellationToken callerToken)
+    {
+        OwnedQueryResult? result = null;
+        Exception? primary = null;
+        var cleanup = new List<Exception>();
+        try
+        {
+            result = await ExecuteOwnedQueryAsync(process, timeout, queryToken).ConfigureAwait(false);
+            // Never parse a prefix as a complete inventory or a false zero process measurement.
+            if (result.Output.Overflow || result.Error.Overflow)
+                throw new IOException("GPU probe output exceeded its bounded capture.");
+        }
+        catch (Exception error) { primary = error; }
+        // The core returns/throws only before start or after the original exit and both readers settle.
+        try { process.Dispose(); } catch (Exception error) { cleanup.Add(error); }
+        ThrowProbeFailure(primary, cleanup, callerToken);
+        return result!;
+    }
+
+    /// <summary>Process-local admission and terminal-task ownership, not a process census.</summary>
+    internal sealed class OwnedQueryLifetime
+    {
+        private sealed class Entry
+        {
+            internal readonly TaskCompletionSource<OwnedQueryResult> Reply = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            internal Task? Observer;
+        }
+
+        private readonly object gate = new();
+        private readonly HashSet<Entry> active = [];
+        private readonly CancellationTokenSource shutdown = new();
+        private readonly TaskCompletionSource retired = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private bool closing;
+        private Task? shutdownWork;
+
+        internal void RequireOpen()
+        {
+            lock (gate)
+                if (closing) throw new IOException("GPU probe admission is closed for Worker shutdown.");
+        }
+
+        internal Task<OwnedQueryResult> RunAsync(Func<CancellationToken, Task<OwnedQueryResult>> operation,
+            CancellationToken caller)
+        {
+            ArgumentNullException.ThrowIfNull(operation);
+            caller.ThrowIfCancellationRequested();
+            var entry = new Entry();
+            lock (gate)
+            {
+                if (closing) throw new IOException("GPU probe admission is closed for Worker shutdown.");
+                active.Add(entry);
+            }
+            // A close between registration and task publication still owns this entry. The
+            // production factory only constructs one new query process and returns its task.
+            entry.Observer = ObserveAsync(entry, operation, caller);
+            return entry.Reply.Task;
+        }
+
+        private async Task ObserveAsync(Entry entry, Func<CancellationToken, Task<OwnedQueryResult>> operation,
+            CancellationToken caller)
+        {
+            CancellationTokenSource? linked = null;
+            OwnedQueryResult? result = null;
+            Exception? primary = null;
+            var cleanup = new List<Exception>();
+            try
+            {
+                linked = CancellationTokenSource.CreateLinkedTokenSource(caller, shutdown.Token);
+                var originalTask = operation(linked.Token) ?? throw new InvalidOperationException("A GPU query returned no owned task.");
+                // This await observes the actual wrapper task terminal AFTER its same-process
+                // settlement and Dispose attempt. A disconnected caller does not own this await.
+                result = await originalTask.ConfigureAwait(false);
+            }
+            catch (Exception error) { primary = error; }
+            try { linked?.Dispose(); } catch (Exception error) { cleanup.Add(error); }
+            try
+            {
+                ThrowProbeFailure(primary, cleanup, caller);
+                entry.Reply.TrySetResult(result!);
+            }
+            catch (Exception error) { entry.Reply.TrySetException(error); }
+            finally
+            {
+                lock (gate)
+                {
+                    active.Remove(entry);
+                    if (closing && active.Count == 0) retired.TrySetResult();
+                }
+            }
+        }
+
+        internal Task CloseAndDrainAsync()
+        {
+            var begin = false;
+            lock (gate)
+            {
+                if (!closing)
+                {
+                    closing = true;
+                    if (active.Count == 0) retired.TrySetResult();
+                    begin = true;
+                }
+            }
+            // Retain the work and the one completion. No caller/host cancellation token can
+            // detach the drain; callbacks observe failures later through the final owner await.
+            if (begin) shutdownWork = FinishShutdownAsync();
+            return closed.Task;
+        }
+
+        private async Task FinishShutdownAsync()
+        {
+            var failures = new List<Exception>();
+            try { await shutdown.CancelAsync().ConfigureAwait(false); } catch (Exception error) { failures.Add(error); }
+            try { await retired.Task.ConfigureAwait(false); } catch (Exception error) { failures.Add(error); }
+            try { shutdown.Dispose(); } catch (Exception error) { failures.Add(error); }
+            if (failures.Count == 0) closed.TrySetResult();
+            else closed.TrySetException(new AggregateException("Hardware query shutdown cleanup failed.", failures));
+        }
+    }
+
+    /// <summary>Internal friend-test seam; ownership starts here on one new, unassociated Process.</summary>
+    internal static async Task<OwnedQueryResult> ExecuteOwnedQueryAsync(Process process,
+        TimeSpan timeout, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(process);
+        if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromMinutes(1))
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+        if (process.StartInfo.UseShellExecute || !process.StartInfo.RedirectStandardOutput ||
+            !process.StartInfo.RedirectStandardError)
+            throw new ArgumentException("A probe requires two redirected streams and no shell.", nameof(process));
+        var associated = true;
+        try { _ = process.Id; } catch (InvalidOperationException) { associated = false; }
+        if (associated) throw new ArgumentException("A probe requires a new unstarted Process.", nameof(process));
+        token.ThrowIfCancellationRequested();
+
+        Exception? primary = null;
+        var cleanup = new List<Exception>();
+        void Record(Exception error)
+        {
+            if (primary is null) primary = error;
+            else cleanup.Add(error);
+        }
+        try
+        {
+            if (!process.Start()) throw new IOException("Cannot start GPU probe.");
+        }
+        catch (Exception error)
+        {
+            // A failed start normally has no association. If it acquired one before failing,
+            // keep that same object and settle it rather than discarding a possible child.
+            var hasOriginal = false;
+            try { _ = process.Id; hasOriginal = true; } catch (InvalidOperationException) { }
+            if (!hasOriginal) throw;
+            Record(error);
+        }
+
+        var elapsed = Stopwatch.StartNew();
+        Task<ProbeDrain> outputTask;
+        Task<ProbeDrain> errorTask;
+        Task? exitTask = null;
+        try { outputTask = DrainOwnedProbeAsync(process.StandardOutput); }
+        catch (Exception error) { outputTask = Task.FromResult(new ProbeDrain("", false, false, error)); }
+        try { errorTask = DrainOwnedProbeAsync(process.StandardError); }
+        catch (Exception error) { errorTask = Task.FromResult(new ProbeDrain("", false, false, error)); }
+        try { exitTask = process.WaitForExitAsync(CancellationToken.None); }
+        catch (Exception error) { Record(error); }
+
+        ProbeDrain? output = null, errorOutput = null;
+        var exitTaskObserved = false;
+        var exitObserved = false;
+        var exitObservationFailed = false;
+        var stopRequested = false;
+        var deadlineObserved = false;
+        var cancellationObserved = false;
+        var exitCode = 0;
+        while (true)
+        {
+            if (output is null && outputTask.IsCompleted)
+            {
+                try { output = await outputTask.ConfigureAwait(false); }
+                catch (Exception error) { output = new("", false, false, error); }
+                if (output.Failure is { } failure) Record(failure);
+                else if (!output.EndOfStream) Record(new IOException("GPU probe stdout ended without EOF."));
+            }
+            if (errorOutput is null && errorTask.IsCompleted)
+            {
+                try { errorOutput = await errorTask.ConfigureAwait(false); }
+                catch (Exception error) { errorOutput = new("", false, false, error); }
+                if (errorOutput.Failure is { } failure) Record(failure);
+                else if (!errorOutput.EndOfStream) Record(new IOException("GPU probe stderr ended without EOF."));
+            }
+            if (!exitTaskObserved && exitTask is { IsCompleted: true })
+            {
+                exitTaskObserved = true;
+                try { await exitTask.ConfigureAwait(false); }
+                catch (Exception error) { Record(error); }
+            }
+            if (!exitObserved)
+            {
+                try
+                {
+                    if (process.HasExited) { exitCode = process.ExitCode; exitObserved = true; }
+                }
+                catch (Exception error)
+                {
+                    if (!exitObservationFailed) { Record(error); exitObservationFailed = true; }
+                }
+            }
+            if (!cancellationObserved && token.IsCancellationRequested)
+            {
+                cancellationObserved = true;
+                Record(new OperationCanceledException("GPU probe caller cancelled.", token));
+            }
+            if (!deadlineObserved && elapsed.Elapsed >= timeout)
+            {
+                deadlineObserved = true;
+                Record(new TimeoutException("GPU probe timed out."));
+            }
+            if (primary is not null && !stopRequested)
+            {
+                stopRequested = true;
+                if (!exitObserved)
+                {
+                    try { process.Kill(entireProcessTree: true); }
+                    catch (Exception error) { Record(error); }
+                }
+            }
+            // A failed reader is terminal, not EOF. It can settle a failed optional query only
+            // after the exact original exits; it can never supply successful parsed GPU data.
+            if (exitObserved && output is not null && errorOutput is not null &&
+                (exitTask is null || exitTaskObserved)) break;
+            // No cancelled wait, bounded cleanup escape, PID adoption or second stop request.
+            // Unknown exit or a still-running reader retains this operation and all its owners.
+            await Task.Delay(10, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        ThrowProbeFailure(primary, cleanup, token);
+        return new(exitCode, output!, errorOutput!);
+    }
+
+    internal static async Task<ProbeDrain> DrainOwnedProbeAsync(TextReader reader)
+    {
+        var text = new System.Text.StringBuilder();
+        var buffer = new char[4096];
+        var overflow = false;
+        try
+        {
+            while (true)
+            {
+                var count = await reader.ReadAsync(buffer.AsMemory(), CancellationToken.None).ConfigureAwait(false);
+                if (count == 0) return new(text.ToString(), true, overflow, null);
+                var keep = Math.Min(count, MaximumProbeCharacters - text.Length);
+                if (keep > 0) text.Append(buffer, 0, keep);
+                if (keep < count) overflow = true;
+                // Continue consuming both pipes after the retained prefix is full.
+            }
+        }
+        catch (Exception error) { return new(text.ToString(), false, overflow, error); }
+    }
+
+    internal static void ThrowProbeFailure(Exception? primary, IReadOnlyList<Exception> cleanup,
+        CancellationToken token)
+    {
+        Exception? combined = primary;
+        if (cleanup.Count != 0)
+        {
+            var failures = new List<Exception>();
+            if (primary is not null) failures.Add(primary);
+            failures.AddRange(cleanup);
+            combined = new AggregateException("GPU probe primary and cleanup failures.", failures);
+        }
+        // Keep cancellation outermost so existing optional-probe catch filters cannot swallow it.
+        if (token.IsCancellationRequested)
+            throw new OperationCanceledException("GPU probe cancelled after owned-query settlement.", combined, token);
+        if (combined is null) return;
+        if (cleanup.Count == 0)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(combined).Throw();
+        throw new IOException("GPU probe failed during owned-query cleanup.", combined);
     }
 
     internal static IReadOnlyList<GpuInfo> ParseGpuInventory(string output, long? physicalTotalMb = null,

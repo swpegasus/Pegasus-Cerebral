@@ -322,7 +322,7 @@ public sealed partial class WorkerWorkflowEffects
     internal ContextWindow? ReadIdleWindow(WorkflowRun completed, long head,
         ConversationContextCheckpoint? baseline, CancellationToken token)
     {
-        var journal = new EventJournal(Path.Combine(store.DirectoryPath, "engine.db"));
+        var journal = new EventJournal(store.EngineDatabasePath);
         var workflowStore = new WorkflowStore(journal);
         var cutoff = completed.Submission.ConversationSequence;
         var goal = workflowStore.ReadConversationGoal(completed.Submission.DefinitionId, completed.Submission.ConversationId);

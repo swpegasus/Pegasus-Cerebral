@@ -28,8 +28,112 @@ public static partial class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Any(value => string.Equals(value, "--runtime-paths-only", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(value, "--first-run-dialog-only", StringComparison.OrdinalIgnoreCase)))
+        {
+            var runtimePaths = args[0] == "--runtime-paths-only" &&
+                (args.Length == 1 || args.Length == 2 && Path.IsPathFullyQualified(args[1]));
+            var firstRunDialog = args[0] == "--first-run-dialog-only" &&
+                (args.Length == 1 || args.Length == 2 && args[1] == "--render");
+            if (!runtimePaths && !firstRunDialog)
+            {
+                Console.Error.WriteLine("Use --runtime-paths-only [absolute fresh owned scratch parent], or --first-run-dialog-only [--render], without other arguments.");
+                return 2;
+            }
+            try
+            {
+                if (runtimePaths)
+                {
+                    Console.WriteLine($"Runtime roots: {RuntimePathTests.Run(args.Length == 2 ? args[1] : null)} deterministic topology/first-run decision/manifest checks passed; no registry writes, signature admission, installer, inference or network.");
+                    return 0;
+                }
+                var count = FirstRunSetupDialogChecks.Run(args.Length == 2, out var preview);
+                Console.WriteLine($"First-run dialog: {count} unshown WPF layout checks passed; no startup, registration, installer, trust, Worker or network action.");
+                if (preview is not null) Console.WriteLine("FIRST_RUN_PREVIEW=" + Convert.ToBase64String(preview));
+                return 0;
+            }
+            catch (Exception ex) { Console.Error.WriteLine(ex.ToString()); return 1; }
+        }
+        if (args.Contains("--component-candidate-consumer-only", StringComparer.OrdinalIgnoreCase))
+        {
+            if (args.Length != 4 || args[0] != "--component-candidate-consumer-only" ||
+                !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[3]) ||
+                args[1].Length > 2048 || args[3].Length > 2048 ||
+                args[1].Any(char.IsControl) || args[3].Any(char.IsControl) ||
+                args[2].Length != 64 || !args[2].All(char.IsAsciiHexDigit))
+            {
+                Console.WriteLine("{\"schema\":\"cerebral.component-candidate-consumer/1\",\"status\":\"nonpass\",\"failureCode\":\"arguments-refused\"}");
+                return 2;
+            }
+            return FeaturePackageTests.ConsumeCandidate(args[1], args[2], args[3]);
+        }
         try
         {
+            if (args.Contains("--goal-planning-render-only", StringComparer.Ordinal))
+            {
+                if (args.Length != 4 || args[0] != "--goal-planning-render-only" ||
+                    args.Skip(1).Any(path => !Path.IsPathFullyQualified(path)))
+                    throw new ArgumentException("Use --goal-planning-render-only <absolute-goal-dll> <absolute-planning-native-dll> <absolute-fresh-owned-directory>.");
+                System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+                _ = Application.Current ?? new Application();
+                var count = GoalCardPluginTests.RenderComponents(args[1], args[2], args[3]);
+                Console.WriteLine($"Goal and Planning components: {count} synthetic software/offscreen checks passed after cleanup; no shown-window, provider or installed acceptance.");
+                return 0;
+            }
+            if (args.FirstOrDefault() == "--books-planning-only")
+            {
+#if CEREBRAL_BOOKS
+                if (args.Length != 3 || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]))
+                    throw new ArgumentException("Use --books-planning-only <absolute-source-service-dll> <absolute-source-desktop-dll>.");
+                System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+                _ = Application.Current ?? new Application();
+                var count = BooksPlanningChecks.Run(args[1], args[2]);
+                Console.WriteLine($"Books planning: {count} synthetic scratch Books/unshown native checks passed; fake host commitment only, no installed Coordinator/model/network/visible UI proof.");
+                return 0;
+#else
+                throw new NotSupportedException("Books planning checks require CerebralIncludeBooks=true.");
+#endif
+            }
+            if (args.FirstOrDefault() == "--worker-exit-guards-only")
+            {
+                if (args.Length != 1) throw new ArgumentException("Use --worker-exit-guards-only without other arguments.");
+                Console.WriteLine($"Selected Worker exit guards: PASS {LocalDevelopmentPipeChecks.VerifyExitTargetGuards()} pure controls; no Worker, enrollment, process or UI action.");
+                return 0;
+            }
+            if (args.FirstOrDefault() == "--worker-native-exit-only")
+            {
+                if (args.Length != 2 || !Path.IsPathFullyQualified(args[1]))
+                    throw new ArgumentException("Use --worker-native-exit-only <absolute-owned-scratch-parent>.");
+                Console.WriteLine($"Owned native Worker exit: PASS {LocalDevelopmentPipeChecks.VerifyOwnedNativeExitAsync(args[1]).GetAwaiter().GetResult()} controls; actual harmless test-apphost native handles/exit, synthetic grace; no product Worker, installed enrollment, model or UI action.");
+                return 0;
+            }
+            if (args.FirstOrDefault() == "--installed-user-pipe")
+                return LocalDevelopmentPipeChecks.RunNativeExitOwnedChildAsync(args).GetAwaiter().GetResult();
+            if (args.Contains("--window-placement-only", StringComparer.Ordinal))
+            {
+                if (args.Length != 1) throw new ArgumentException("Use --window-placement-only without other arguments.");
+                System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+                Console.WriteLine($"Window placement: {WindowPlacementChecks.Run()} controlled unshown WPF/synthetic preference checks passed; no native activation or visible UI proof.");
+                return 0;
+            }
+            if (args.FirstOrDefault() == "--goal-card-private-catalog-only")
+            {
+                if (args.Length != 2)
+                {
+                    Console.WriteLine("{\"schema\":\"cerebral.goal-card-private-catalog-checks/1\",\"status\":\"nonpass\",\"failureCode\":\"argument-arity\"}");
+                    return 1;
+                }
+                return ActualGoalPlanningPackageChecks.ReadPrivateCatalog(args[1]);
+            }
+            if (args.FirstOrDefault() == "--actual-goal-planning-packages-only")
+            {
+                if (args.Length != 2)
+                {
+                    Console.WriteLine("{\"schema\":\"cerebral.actual-goal-planning-package-checks/1\",\"status\":\"nonpass\",\"failureCode\":\"argument-arity\"}");
+                    return 1;
+                }
+                return ActualGoalPlanningPackageChecks.Run(args[1]);
+            }
             if (args.FirstOrDefault() == "--connection-store-writer-child")
                 return ConnectionStoreConcurrencyChecks.RunChild(args);
             if (args.Length == 1 && args[0] == "--connection-store-concurrency-only")
@@ -37,7 +141,34 @@ public static partial class Program
                 Console.WriteLine($"Connection CAS: {ConnectionStoreConcurrencyChecks.Run()} real-process synthetic checks passed; no user connection file was opened.");
                 return 0;
             }
+            if (args.Length == 1 && args[0] == "--component-packages-only")
+            {
+                Console.WriteLine($"Component package inbox: {ComponentPackageInboxTests.Run()} bounded filesystem and marker checks passed; no package or native code loaded.");
+                Console.WriteLine($"Feature packages: {FeaturePackageTests.Run()} controlled archive/admission checks passed; no installed component, Worker, model, registry or network change.");
+                return 0;
+            }
+            if (args.Length == 1 && args[0] == "--canonical-feature-recovery-only")
+            {
+                _ = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                var frame = new DispatcherFrame(); Exception? failure = null; var count = 0;
+                _ = Dispatcher.CurrentDispatcher.BeginInvoke(new Action(async () =>
+                {
+                    try { count = await FeatureRecoveryChecks.RunAsync(); }
+                    catch (Exception error) { failure = error; }
+                    finally { frame.Continue = false; }
+                }));
+                Dispatcher.PushFrame(frame);
+                if (failure is not null) throw new InvalidOperationException("Feature recovery fixture failed.", failure);
+                Console.WriteLine($"Feature recovery: {count} controlled-host/actual Runtime checks passed; unshown WPF, synthetic receipts and ACK callbacks, no provider/pipe/physical UI proof.");
+                return 0;
+            }
             _ = new Application();
+            if (args.Length == 1 && args[0] == "--development-mode-only")
+            {
+                Console.WriteLine($"Development preference custody: {DevelopmentPreferenceCustodyChecks.Run()} pure policy and owned scratch checks passed.");
+                Console.WriteLine($"Development mode: {DevelopmentModeChecks.Run()} pure policy and unshown WPF checks passed; no user preference, registry, installer, Worker, model or network operation.");
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "--chat-activity-counts-only")
             {
                 Console.WriteLine($"Chat activity counts: {ChatActivityCountChecks.Verify()} deterministic journal/DTO checks passed; no shown window, Worker, inference or network.");
@@ -110,11 +241,6 @@ public static partial class Program
                 Console.WriteLine($"Background render: {BackgroundRenderScopeTests.Run()} native WPF checks passed; no inference or network.");
                 return 0;
             }
-            if (args.Length == 1 && args[0] == "--runtime-paths-only")
-            {
-                Console.WriteLine($"Runtime roots: {RuntimePathTests.Run()} deterministic topology checks passed; no registry writes, inference or network.");
-                return 0;
-            }
             if (args.Length == 1 && args[0] == "--connection-store-only")
             {
                 Console.WriteLine($"Connection store: {ConnectionStoreChecks.Verify()} isolated file and identity-policy checks passed; no installed Worker, service or user connection was opened.");
@@ -145,6 +271,7 @@ public static partial class Program
             }
             if (args.Length == 2 && args[0] == "--goal-card-only")
             {
+                System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
                 Console.WriteLine($"Goal card: {GoalCardPluginTests.Run(args[1])} deterministic WPF/adapter checks passed; no inference or network.");
                 return 0;
             }

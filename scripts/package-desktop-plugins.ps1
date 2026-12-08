@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$SourceRoot = (Join-Path $PSScriptRoot '..\deploy\win-x64\Plugins\Desktop'),
+    [Parameter(Mandatory)][string]$SourceRoot,
     [string]$OutputRoot = (Join-Path $PSScriptRoot '..\deploy\Plugins'),
     [string]$ProjectRoot = (Join-Path $PSScriptRoot '..'),
     [string]$ResourceBindingsPath = (Join-Path $PSScriptRoot '..\setup\plugin-package-resources.json')
@@ -15,6 +15,11 @@ $maximumEntries = 2048
 $maximumDirectories = 512
 $maximumDepth = 16
 $maximumExpandedBytes = 4GB
+
+# Compile the same BCL-only metadata policy used by Desktop from this checkout;
+# there is no caller-supplied code path and no plugin assembly is loaded.
+$facetMetadataSource = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', 'shared', 'DesktopPluginHostFacetMetadata.cs'))
+Add-Type -Path $facetMetadataSource -ErrorAction Stop
 
 if (-not (Test-Path -LiteralPath $SourceRoot -PathType Container)) {
     throw "Desktop plugin source folder does not exist: $SourceRoot"
@@ -40,6 +45,97 @@ function Resolve-ContainedPath([string]$Root, [string]$Relative, [string]$Label)
     return $candidate
 }
 
+function Assert-PlainAssemblyPath([string]$Path) {
+    for ($part = $Path; $null -ne $part; $part = [IO.Path]::GetDirectoryName($part)) {
+        $attributes = [IO.File]::GetAttributes($part)
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'The fixed Core inspection assembly cohort cannot traverse a link or junction.'
+        }
+    }
+}
+function Open-AssemblyPin([string]$Path, [string]$Name) {
+    Assert-PlainAssemblyPath $Path
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($stream.Length -lt 1024 -or $stream.Length -gt 16MB) { throw 'The fixed Core inspection assembly exceeds its file bound.' }
+        $sha = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($stream))
+        $stream.Position = 0
+        $pe = [Reflection.PortableExecutable.PEReader]::new($stream, [Reflection.PortableExecutable.PEStreamOptions]::LeaveOpen)
+        try {
+            if (-not $pe.HasMetadata) { throw 'The fixed Core inspection assembly has no metadata.' }
+            $metadata = [Reflection.Metadata.PEReaderExtensions]::GetMetadataReader(
+                $pe, [Reflection.Metadata.MetadataReaderOptions]::Default)
+            $definition = $metadata.GetAssemblyDefinition()
+            if ($metadata.GetString($definition.Name) -cne $Name) { throw 'The fixed Core inspection assembly has the wrong identity.' }
+            $module = $metadata.GetModuleDefinition()
+            $mvid = $metadata.GetGuid($module.Mvid)
+            $version = $definition.Version
+        } finally { $pe.Dispose() }
+        $stream.Position = 0
+        return [pscustomobject]@{Path=$Path;Name=$Name;Stream=$stream;Length=$stream.Length;
+            Sha256=$sha;Mvid=$mvid;Version=$version}
+    } catch { $stream.Dispose(); throw }
+}
+function Assert-LoadedAssembly($Pin) {
+    $matches = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -ceq $Pin.Name })
+    if ($matches.Count -gt 1) { throw 'Conflicting Core inspection assemblies are loaded.' }
+    $assembly = if ($matches.Count -eq 1) { $matches[0] } else { [Reflection.Assembly]::LoadFrom($Pin.Path) }
+    if ($assembly.IsDynamic -or [string]::IsNullOrWhiteSpace($assembly.Location) -or
+        -not ([IO.Path]::GetFullPath($assembly.Location)).Equals($Pin.Path, [StringComparison]::OrdinalIgnoreCase) -or
+        $assembly.GetName().Name -cne $Pin.Name -or $assembly.GetName().Version -ne $Pin.Version -or
+        $assembly.ManifestModule.ModuleVersionId -ne $Pin.Mvid) {
+        throw 'The loaded Core inspection assembly differs from its fixed normal Release image.'
+    }
+    return $assembly
+}
+function Inspect-Schema4Desktop([string]$ManifestPath) {
+    # This is a packaging-time structural inspector. It admits neither executable
+    # plugin entryType nor source-to-binary currentness and never selects a DLL from input.
+    $root = [IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..'))
+    $contractsPath = Join-Path $root 'src\Cerebral.Contracts\bin\Release\net10.0\Cerebral.Contracts.dll'
+    $coreRoot = Join-Path $root 'src\Cerebral.Core\bin\Release\net10.0'
+    $corePath = Join-Path $coreRoot 'Cerebral.Core.dll'
+    $coreContractsPath = Join-Path $coreRoot 'Cerebral.Contracts.dll'
+    $pins = [Collections.Generic.List[object]]::new()
+    $failure = $null; $identity = $null
+    try {
+        foreach ($candidate in @(@($contractsPath,'Cerebral.Contracts'),
+                @($coreContractsPath,'Cerebral.Contracts'),@($corePath,'Cerebral.Core'))) {
+            if (-not [IO.File]::Exists($candidate[0])) {
+                throw 'Schema four packaging requires the fixed normal Core and Contracts Release/net10.0 outputs; build those projects first.'
+            }
+            $pins.Add((Open-AssemblyPin $candidate[0] $candidate[1]))
+        }
+        if ($pins[0].Length -ne $pins[1].Length -or $pins[0].Sha256 -cne $pins[1].Sha256 -or
+            $pins[0].Mvid -ne $pins[1].Mvid) { throw 'The normal Core and Contracts output copies are not one assembly cohort.' }
+        $contracts = Assert-LoadedAssembly $pins[0]
+        $core = Assert-LoadedAssembly $pins[2]
+        $loadedContracts = @([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -ceq 'Cerebral.Contracts' })
+        $coreContractReferences = @($core.GetReferencedAssemblies() | Where-Object { $_.Name -ceq 'Cerebral.Contracts' })
+        if ($loadedContracts.Count -ne 1 -or -not [object]::ReferenceEquals($loadedContracts[0],$contracts) -or
+            $coreContractReferences.Count -ne 1 -or $coreContractReferences[0].Version -ne $contracts.GetName().Version) {
+            throw 'The loaded Core and Contracts inspection cohort is inconsistent.'
+        }
+        $identity = [Cerebral.Core.NativeDesktopPluginPackage]::InspectWithHostFacetRequirements($ManifestPath)
+        foreach ($pin in $pins) {
+            Assert-PlainAssemblyPath $pin.Path
+            if ($pin.Stream.Length -ne $pin.Length) { throw 'The fixed Core inspection assembly changed during inspection.' }
+            $pin.Stream.Position = 0
+            if ([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($pin.Stream)) -cne $pin.Sha256) {
+                throw 'The fixed Core inspection assembly changed during inspection.'
+            }
+        }
+    } catch { $failure = $_.Exception }
+    $releaseFailures = [Collections.Generic.List[Exception]]::new()
+    foreach ($pin in $pins) { try { $pin.Stream.Dispose() } catch { $releaseFailures.Add($_.Exception) } }
+    if ($null -ne $failure -and $releaseFailures.Count -ne 0) {
+        throw [AggregateException]::new('Core inspection and assembly release both failed.',([Exception[]]@($failure)+$releaseFailures.ToArray()))
+    }
+    if ($null -ne $failure) { throw $failure }
+    if ($releaseFailures.Count -ne 0) { throw [AggregateException]::new('Core inspection assembly release failed.',$releaseFailures.ToArray()) }
+    return $identity
+}
+
 $bindings = @()
 if (Test-Path -LiteralPath $ResourceBindingsPath -PathType Leaf) {
     $bindingDocument = Get-Content -LiteralPath $ResourceBindingsPath -Raw | ConvertFrom-Json
@@ -57,11 +153,26 @@ foreach ($directory in Get-ChildItem -LiteralPath $SourceRoot -Directory | Sort-
         throw "Desktop plugin $($directory.Name) is missing desktop-plugin.json."
     }
     $desktop = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-    if ($desktop.schemaVersion -notin 1, 2, 3 -or $desktop.contract -cne 'pegasus.cerebral.desktop' -or
+    if ($desktop.schemaVersion -notin 1, 2, 3, 4 -or $desktop.contract -cne 'pegasus.cerebral.desktop' -or
         $desktop.apiVersion -ne 1 -or [string]::IsNullOrWhiteSpace($desktop.id) -or
         $desktop.id -cne $directory.Name -or [string]::IsNullOrWhiteSpace($desktop.name) -or
         [string]::IsNullOrWhiteSpace($desktop.version) -or [string]::IsNullOrWhiteSpace($desktop.description)) {
         throw "Desktop plugin identity is invalid or does not match its folder: $($directory.FullName)"
+    }
+
+    $assemblyPath = Resolve-ContainedPath $directory.FullName ([string]$desktop.assembly) 'Plugin assembly'
+    $requiredHostFacets = @([Cerebral.Packaging.DesktopPluginHostFacetMetadata]::ReadRequiredHostFacets($assemblyPath))
+    if ($desktop.schemaVersion -eq 4) {
+        $identity = Inspect-Schema4Desktop $manifestPath
+        if ($identity.SchemaVersion -ne 4 -or $identity.Id -cne $desktop.id -or
+            $identity.Assembly -cne $desktop.assembly -or
+            -not $identity.AssemblyPath.Equals($assemblyPath,[StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The schema four Core inspection differs from the selected desktop package.'
+        }
+        $union = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($facet in @($identity.RequiredHostFacets) + $requiredHostFacets) { [void]$union.Add([string]$facet) }
+        if ($union.Count -lt 1 -or $union.Count -gt 8) { throw 'Schema four requires one to eight declared or metadata-derived host facets.' }
+        $requiredHostFacets = @($union)
     }
 
     $files = @(Get-ChildItem -LiteralPath $directory.FullName -File -Recurse | Sort-Object FullName)
@@ -134,6 +245,7 @@ foreach ($directory in Get-ChildItem -LiteralPath $SourceRoot -Directory | Sort-
     $safeId = $desktop.id -replace '[^A-Za-z0-9._-]', '-'
     $safeVersion = $desktop.version -replace '[^A-Za-z0-9._-]', '-'
     $destination = Join-Path $OutputRoot "$safeId-$safeVersion.CerebralPlugin"
+    if (Test-Path -LiteralPath $destination) { throw "Package output already exists; preserve it and use a new version or output folder: $destination" }
     $temporary = "$destination.$([Guid]::NewGuid().ToString('N')).partial"
     try {
         $stream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
@@ -141,7 +253,7 @@ foreach ($directory in Get-ChildItem -LiteralPath $SourceRoot -Directory | Sort-
             $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
             try {
                 $outer = [ordered]@{
-                    schemaVersion = $(if ($resources.Count -eq 0) { 1 } else { 2 })
+                    schemaVersion = $(if ($requiredHostFacets.Count -ne 0) { 3 } elseif ($resources.Count -eq 0) { 1 } else { 2 })
                     contract = 'pegasus.cerebral.plugin'
                     kind = 'desktop'
                     id = [string]$desktop.id
@@ -151,7 +263,8 @@ foreach ($directory in Get-ChildItem -LiteralPath $SourceRoot -Directory | Sort-
                     payload = 'plugin/desktop-plugin.json'
                     settingsMode = 'none'
                 }
-                if ($resources.Count -ne 0) { $outer.resources = $resources }
+                if ($desktop.schemaVersion -eq 4 -or $resources.Count -ne 0 -or $requiredHostFacets.Count -ne 0) { $outer.resources = $resources }
+                if ($requiredHostFacets.Count -ne 0) { $outer.requiredHostFacets = $requiredHostFacets }
                 $entry = $archive.CreateEntry('cerebral-plugin.json', [IO.Compression.CompressionLevel]::Optimal)
                 $writer = [IO.StreamWriter]::new($entry.Open(), [Text.UTF8Encoding]::new($false))
                 try { $writer.Write(($outer | ConvertTo-Json -Depth 8)) } finally { $writer.Dispose() }
@@ -164,15 +277,11 @@ foreach ($directory in Get-ChildItem -LiteralPath $SourceRoot -Directory | Sort-
                 }
             } finally { $archive.Dispose() }
         } finally { $stream.Dispose() }
-        foreach ($oldPackage in Get-ChildItem -LiteralPath $OutputRoot -File -Filter "$safeId-*.CerebralPlugin") {
-            if ($oldPackage.FullName -cne $destination) { Remove-Item -LiteralPath $oldPackage.FullName -Force }
-        }
-        [IO.File]::Move($temporary, $destination, $true)
+        [IO.File]::Move($temporary, $destination)
     } finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
     }
     $built += Get-Item -LiteralPath $destination
 }
 
-if ($built.Count -eq 0) { throw 'No published desktop plugins were found to package.' }
 $built | Select-Object FullName, Length

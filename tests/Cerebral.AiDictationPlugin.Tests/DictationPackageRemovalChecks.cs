@@ -22,8 +22,8 @@ internal static partial class Program
         const string id = "pegasus.ai-dictation";
         const string version = "1.1.9";
         const string packageSha = "c6039cbf6c8aa739107cda718a2073d5e1f104fa39d52d0bd0309dbd8748f8a9";
-        const string held = @"C:\Development\Pegasus-Cerebral\build\Configurator\S18PluginRemovalHeld";
-        const string package = @"C:\Development\Pegasus-Cerebral\build\Configurator\S17InterfaceFollowupHeld\Packages\AI-Dictation-1.1.9-code-only.CerebralPlugin";
+        const string held = @"C:\CodexProjects\Pegasus Cerebral\build\Configurator\S18PluginRemovalHeld";
+        const string package = @"C:\CodexProjects\Pegasus Cerebral\build\Configurator\S17InterfaceFollowupHeld\Packages\AI-Dictation-1.1.9-code-only.CerebralPlugin";
         string root = Path.GetFullPath(directory);
         string parent = Path.Combine(held, "Cases") + Path.DirectorySeparatorChar;
         if (!root.StartsWith(parent, StringComparison.OrdinalIgnoreCase) ||

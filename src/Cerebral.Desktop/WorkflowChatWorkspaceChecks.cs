@@ -28,6 +28,7 @@ public static class WorkflowChatWorkspaceChecks
             throw new ArgumentException("Workspace preview requires an absolute PNG path in an existing owned directory.", nameof(previewPath));
         var dispatcher = Application.Current?.Dispatcher ?? throw new InvalidOperationException("A WPF dispatcher is required.");
         dispatcher.VerifyAccess();
+        Ui.EnsureTheme(Application.Current!);
         if (SynchronizationContext.Current is not DispatcherSynchronizationContext)
             throw new InvalidOperationException("Run from an active WPF dispatcher callback.");
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
@@ -273,7 +274,7 @@ public static class WorkflowChatWorkspaceChecks
             "Chat history exposes one bounded Load earlier messages row at the top of the conversation page.");
         var nativeActivity = Find<Button>(workspace, "WorkflowActivity") ??
             throw new InvalidOperationException("The native Activity summary action is missing.");
-        const string expectedNativeHeader = "Activity · Builder · Waiting 0:02 · 1 call shown · 3 completed shown · 0 failed shown · 15,961 in / 497 out shown · Earlier activity omitted · — tok/s";
+        const string expectedNativeHeader = "Activity · Builder · Waiting 0:02 · 1 call shown · 3 completed receipts shown · 0 failed receipts shown · Whole-run totals unavailable · 15,961 in / 497 out shown · Earlier activity omitted · — tok/s";
         var nativeHeader = nativeActivity.Content as string;
         var nativeHeaderMatches = string.Equals(nativeHeader, expectedNativeHeader, StringComparison.Ordinal);
         var noInlineExpander = Find<Expander>(workspace, "WorkflowActivity") is null;
@@ -690,8 +691,239 @@ public static class WorkflowChatWorkspaceChecks
         checks += await VerifyServiceChildFollowAsync();
         checks += await VerifyPassiveInteractionRecoveryAsync();
         checks += await VerifyOptionalQuestionFormsAsync();
+        checks += await VerifyGuardedHostAdoptionAsync();
+        checks += await VerifyMutationPresentationBoundaryAsync();
         Console.WriteLine(JsonSerializer.Serialize(new { success = true, nativeChatChecks = checks,
             evidence = "deterministic native WPF controls and workflow adapter delegates", serviceCommandsExecuted = false, networkUsed = false, windowShown = false }));
+        return checks;
+    }
+
+    private static async Task<int> VerifyMutationPresentationBoundaryAsync()
+    {
+        var checks = 0; var commands = new List<string>(); var diagnostics = new List<string>();
+        var failBefore = false; var failAfter = false; var failTransport = false; var reporterFails = true;
+        var transportFailure = new IOException("private transport fixture content");
+        var now = DateTimeOffset.UnixEpoch;
+        WorkflowRun? saved = null; CerebralEvent? original = null;
+        void Check(bool condition, string label) { if (!condition) throw new InvalidOperationException(label); checks++; }
+        Task<CommandResult> Dispatch(CommandRequest request, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested(); commands.Add(request.Operation);
+            if (request.Operation == "jobs.workflow.submit")
+            {
+                if (failTransport) throw transportFailure;
+                var value = request.Arguments;
+                var submission = new WorkflowSubmission(value.GetProperty("requestId").GetString()!,
+                    value.GetProperty("conversationId").GetString()!, value.GetProperty("profileId").GetString()!,
+                    value.GetProperty("definitionId").GetString()!, value.GetProperty("definitionVersion").GetString()!,
+                    value.GetProperty("userText").GetString()!, value.GetProperty("assignmentText").GetString(),
+                    value.GetProperty("input").Clone(), WorkflowContract.EmptyObject) { ConversationSequence = 10 };
+                saved = new WorkflowRun { Id = submission.RequestId, Submission = submission, Revision = 1,
+                    Status = WorkflowStatus.Waiting, CreatedAt = now, UpdatedAt = now,
+                    Questions = new("presentation-questions", 1, [new("decision", "Decision")], new Dictionary<string, string>()) };
+                original = new CerebralEvent("original-" + saved.Id, submission.ConversationId, saved.Id, 11,
+                    CerebralEventTypes.Message, new(EventActorKind.User), [new TextContentPart(submission.UserText)],
+                    new(ModelInclusion.Required, HumanVisibility.Transcript), new(EventSourceKind.User), now);
+                return Task.FromResult(CommandResult.Ok(saved));
+            }
+            if (request.Operation == "jobs.workflow.events.previous") return Task.FromResult(CommandResult.Ok(new
+                { events = new[] { original! }, snapshotSequence = 11L, nextBeforeSequence = (long?)null }));
+            if (request.Operation == "jobs.workflow.get") return Task.FromResult(CommandResult.Ok(saved!));
+            if (request.Operation == "jobs.workflow.answer")
+            {
+                saved = saved! with { Revision = saved.Revision + 1, Status = WorkflowStatus.Completed, Questions = null };
+                return Task.FromResult(CommandResult.Ok(saved));
+            }
+            if (request.Operation == "jobs.workflow.cancel")
+            {
+                saved = saved! with { Revision = saved.Revision + 1, Status = WorkflowStatus.Cancelled, Questions = null };
+                return Task.FromResult(CommandResult.Ok(saved));
+            }
+            throw new InvalidOperationException("Unexpected presentation fixture command: " + request.Operation);
+        }
+        using var workspace = new WorkflowWorkspace(Dispatch, () => Array.Empty<AgentProfile>(),
+            (message, error) =>
+            {
+                if (!error) return;
+                diagnostics.Add(message);
+                if (reporterFails) throw new InvalidOperationException("private reporter fixture content");
+            }, embedded: true);
+        workspace.BeginConversation("presentation-chat");
+        workspace.SnapshotChanged += (_, _) =>
+        {
+            if (failBefore && workspace.MutationPending || failAfter && !workspace.MutationPending)
+                throw new InvalidOperationException("private observer fixture content");
+        };
+        WorkflowConversationSubmission Submission(string id) => new(id, "lead", ConversationControlClient.ChatDefinitionId,
+            ConversationControlClient.ChatDefinitionVersion, "Presentation fixture", WorkflowContract.EmptyObject);
+        failBefore = true;
+        var refusedBeforeDispatch = false;
+        try { await workspace.SubmitConversationAsync(Submission("presentation-one")); }
+        catch (InvalidOperationException error) when (error.Message.Contains("No service request was sent", StringComparison.Ordinal))
+        { refusedBeforeDispatch = true; }
+        Check(refusedBeforeDispatch && !workspace.MutationPending && commands.Count == 0 &&
+              Find<TextBlock>(workspace, "WorkflowState")?.Text.Contains("No service request was sent", StringComparison.Ordinal) == true,
+            "A pre-dispatch observer failure clears the pending gate and reports that no command was sent.");
+        failBefore = false; failAfter = true;
+        var first = await workspace.SubmitConversationAsync(Submission("presentation-one"));
+        Check(first.Run is { Id: "presentation-one", Revision: 1 } && !workspace.MutationPending &&
+              commands.Count(operation => operation == "jobs.workflow.submit") == 1 &&
+              Find<TextBlock>(workspace, "WorkflowState")?.Text.Contains("Inspect the saved outcome", StringComparison.Ordinal) == true,
+            "An accepted submission keeps its exact receipt when post-action observers and the reporter fail.");
+        var answered = await workspace.AnswerConversationAsync("presentation-one", new Dictionary<string, string> { ["decision"] = "Keep" });
+        Check(answered.Run is { Id: "presentation-one", Revision: 2, Status: WorkflowStatus.Completed } &&
+              commands.Count(operation => operation == "jobs.workflow.answer") == 1 && !workspace.MutationPending,
+            "The ChangeAsync answer path retains its accepted receipt through post-action display failure.");
+        await workspace.SubmitConversationAsync(Submission("presentation-two"));
+        await workspace.CancelConversationAsync();
+        Check(workspace.Snapshot?.Run is { Id: "presentation-two", Status: WorkflowStatus.Cancelled } &&
+              commands.Count(operation => operation == "jobs.workflow.cancel") == 1 && !workspace.MutationPending,
+            "The cancel path retains its accepted terminal receipt through post-action display failure.");
+        failTransport = true;
+        var originalTransportPreserved = false;
+        try { await workspace.SubmitConversationAsync(Submission("presentation-three")); }
+        catch (IOException error) { originalTransportPreserved = ReferenceEquals(error, transportFailure); }
+        Check(originalTransportPreserved && workspace.Snapshot is { RunId: "presentation-three", MutationUncertain: true } &&
+              !workspace.MutationPending && commands.Count(operation => operation == "jobs.workflow.submit") == 3,
+            "A failed transport retains its original exception, exact uncertain request and one dispatch despite observer failure.");
+        failTransport = false;
+        var retry = (Task)typeof(WorkflowWorkspace).GetMethod("RetrySubmissionAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(workspace, null)!;
+        await retry;
+        Check(workspace.Snapshot is { RunId: "presentation-three", MutationUncertain: false } &&
+              commands.Count(operation => operation == "jobs.workflow.submit") == 4 && !workspace.MutationPending &&
+              diagnostics.Count >= 2 && diagnostics.All(message =>
+                  !message.Contains("private", StringComparison.Ordinal) && message.Contains("Work display", StringComparison.Ordinal)),
+            "The retained identical retry renders without losing its accepted receipt or leaking observer and transport details.");
+
+        // B is queued before A records a presentation diagnostic. B's later unrelated failure
+        // must not inherit A's action identity or be swallowed by the async UI handler.
+        reporterFails = false; failAfter = false;
+        var runMethod = typeof(WorkflowWorkspace).GetMethod("Run", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        void RunAction(Func<Task> action) => runMethod.Invoke(workspace, [action]);
+        using var queueDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var enteredA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enteredB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var beforeQueued = diagnostics.Count; var commandsBeforeQueued = commands.Count;
+        RunAction(async () =>
+        {
+            enteredA.TrySetResult();
+            await releaseA.Task;
+            failBefore = true;
+            try { await workspace.SubmitConversationAsync(Submission("presentation-four")); }
+            finally { failBefore = false; }
+        });
+        await enteredA.Task.WaitAsync(queueDeadline.Token);
+        RunAction(() =>
+        {
+            enteredB.TrySetResult();
+            throw new InvalidOperationException("Unrelated queued presentation error");
+        });
+        releaseA.TrySetResult();
+        await enteredB.Task.WaitAsync(queueDeadline.Token);
+        await workspace.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle, queueDeadline.Token);
+        Check(diagnostics.Skip(beforeQueued).Any(message => message.Contains("No service request was sent", StringComparison.Ordinal)) &&
+              diagnostics.Skip(beforeQueued).Any(message => message == "Unrelated queued presentation error") &&
+              commands.Count == commandsBeforeQueued && !workspace.MutationPending,
+            "Queued B reports its own unrelated error after A's no-dispatch observer failure, without replaying a command.");
+        workspace.Reset();
+        var beforeResetError = diagnostics.Count;
+        RunAction(() => throw new InvalidOperationException("Ordinary error after Reset"));
+        await workspace.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle, queueDeadline.Token);
+        Check(diagnostics.Count == beforeResetError + 1 && diagnostics[^1] == "Ordinary error after Reset" &&
+              Find<TextBlock>(workspace, "WorkflowState")?.Text == "Ordinary error after Reset",
+            "Reset clears a stale mutation diagnostic; an ordinary handler error still reaches its normal presenter.");
+
+        var lateReports = 0; var lateObservers = 0; var lateCalls = 0; var lateObserverThrows = false;
+        using var lateWorkspace = new WorkflowWorkspace((_, _) => throw new InvalidOperationException("No late command expected."),
+            () => Array.Empty<AgentProfile>(), (_, error) => { if (error) lateReports++; }, embedded: true);
+        lateWorkspace.SnapshotChanged += (_, _) =>
+        {
+            lateObservers++;
+            if (lateObserverThrows) throw new InvalidOperationException("Late observer failure");
+        };
+        var deferred = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mutate = typeof(WorkflowWorkspace).GetMethod("MutateAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .MakeGenericMethod(typeof(int));
+        var lateTask = (Task<int>)mutate.Invoke(lateWorkspace, [new Func<Task<int>>(() => { lateCalls++; return deferred.Task; }), true])!;
+        var observersBeforeDispose = lateObservers;
+        lateWorkspace.Dispose();
+        lateObserverThrows = true;
+        deferred.TrySetResult(17);
+        Check(await lateTask == 17 && lateCalls == 1 && !lateWorkspace.MutationPending && lateReports == 0 &&
+              lateObservers == observersBeforeDispose,
+            "A delayed action completed after disposal retains its result and clears pending without a late report.");
+        return checks;
+    }
+
+    private static async Task<int> VerifyGuardedHostAdoptionAsync()
+    {
+        // Real unshown WPF controller, deterministic read delegate; no owner pipe or rights proof.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var reads = 0; var checks = 0;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<CommandResult> Read(CommandRequest request, CancellationToken token)
+        {
+            if (request.Operation != "jobs.workflow.get") throw new InvalidOperationException("Unexpected guarded controller read.");
+            reads++; entered.TrySetResult(); return response.Task.WaitAsync(token);
+        }
+        using var workspace = new WorkflowWorkspace(Read, () => new List<AgentProfile> { new() { Id = "builder", Role = "lead" } }, (_, _) => { }, embedded: true);
+        workspace.BeginConversation("guard-chat");
+        var before = workspace.Snapshot;
+        var controls = Descendants(workspace).OfType<Button>().Select(button => button.IsEnabled).ToArray();
+        async Task RejectOpen(Task<WorkflowConversationSnapshot> opening)
+        {
+            try { await opening; }
+            catch (InvalidOperationException) { checks++; return; }
+            throw new InvalidOperationException("The stale host adoption guard did not refuse.");
+        }
+        await RejectOpen(workspace.OpenRunSnapshotAsync("guard-run", () => false, deadline.Token));
+        if (reads != 0 || !ReferenceEquals(before, workspace.Snapshot) ||
+            !controls.SequenceEqual(Descendants(workspace).OfType<Button>().Select(button => button.IsEnabled)))
+            throw new InvalidOperationException("An early false host guard performed a read or changed the selected controls.");
+        checks++;
+        var current = true;
+        var pending = workspace.OpenRunSnapshotAsync("guard-run", () => current, deadline.Token);
+        await entered.Task.WaitAsync(deadline.Token);
+        current = false;
+        response.TrySetResult(CommandResult.Ok(new WorkflowRun {
+            Id = "guard-run", Submission = new("guard-run", "guard-chat", "builder", "pegasus.conversation:chat", "1.0.0",
+                "Controlled read", null, WorkflowContract.EmptyObject, WorkflowContract.EmptyObject),
+            Revision = 1, CreatedAt = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch }));
+        await RejectOpen(pending);
+        if (reads != 1 || !ReferenceEquals(before, workspace.Snapshot) || workspace.Snapshot?.Run is not null ||
+            !controls.SequenceEqual(Descendants(workspace).OfType<Button>().Select(button => button.IsEnabled)))
+            throw new InvalidOperationException("A guard retired during the read adopted a run or changed the selected controls.");
+        checks++;
+        var lateEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateReply = new TaskCompletionSource<CommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateCurrent = true;
+        var readable = new WorkflowRun { Id = "guard-run", Submission = new("guard-run", "guard-chat", "builder",
+            "pegasus.conversation:chat", "1.0.0", "Controlled read", null, WorkflowContract.EmptyObject, WorkflowContract.EmptyObject),
+            Revision = 1, CreatedAt = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch };
+        async Task<CommandResult> LateRead(CommandRequest request, CancellationToken token)
+        {
+            if (request.Operation == "jobs.workflow.get") return CommandResult.Ok(readable);
+            if (request.Operation != "jobs.workflow.events.previous") throw new InvalidOperationException("Unexpected late adoption read.");
+            lateEntered.TrySetResult(); return await lateReply.Task.WaitAsync(token);
+        }
+        using var lateWorkspace = new WorkflowWorkspace(LateRead, () => new List<AgentProfile> { new() { Id = "builder", Role = "lead" } }, (_, _) => { }, embedded: true);
+        lateWorkspace.BeginConversation("guard-chat");
+        var lateBefore = lateWorkspace.Snapshot;
+        var lateControls = Descendants(lateWorkspace).OfType<Button>().Select(button => button.IsEnabled).ToArray();
+        var lateOpen = lateWorkspace.OpenRunSnapshotAsync("guard-run", () => lateCurrent, deadline.Token);
+        await lateEntered.Task.WaitAsync(deadline.Token); lateCurrent = false;
+        var original = new CerebralEvent("guard-original", "guard-chat", "guard-run", 1, CerebralEventTypes.Message,
+            new(EventActorKind.User), [new TextContentPart("Controlled read")], new(ModelInclusion.Recent, HumanVisibility.Transcript),
+            new(EventSourceKind.User), DateTimeOffset.UnixEpoch);
+        lateReply.TrySetResult(CommandResult.Ok(new { events = new[] { original }, snapshotSequence = 1L, nextBeforeSequence = (long?)null }));
+        await RejectOpen(lateOpen);
+        if (!ReferenceEquals(lateBefore, lateWorkspace.Snapshot) || lateWorkspace.Snapshot?.Run is not null ||
+            !lateControls.SequenceEqual(Descendants(lateWorkspace).OfType<Button>().Select(button => button.IsEnabled)))
+            throw new InvalidOperationException("A guard retired during follow-up history reads adopted or rendered stale work.");
+        checks++;
         return checks;
     }
 

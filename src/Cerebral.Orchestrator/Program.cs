@@ -10,6 +10,41 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // Emergency owner-bound Force Exit cannot wait for a potentially held
+        // development-preference file. Its exact closed CLI admits no mode flags.
+        if (args.Contains("--force-exit", StringComparer.Ordinal))
+            return MainForceExitCommand.RunAsync(args).GetAwaiter().GetResult();
+        // Fixed task-local application-channel check; never starts WPF or selects installed endpoints.
+        if (args.Contains("--check-initial-service-channel-owner", StringComparer.Ordinal))
+            return InitialServiceChannelOwnerChecks.Run(args);
+        // This one unshown fixture chooses its owned UI roots before development preferences,
+        // portable package admission, theme, or any Main/Worker startup can read ordinary state.
+        if (args.Contains("--check-header-ui", StringComparer.Ordinal))
+        {
+            try
+            {
+                if (args.Length == 1 && args[0] == "--check-header-ui")
+                    return OrchestratorWindow.RunIsolatedHeaderUiFixture(null);
+                if (args.Length == 3 && args[0] == "--check-header-ui" && args[1] == "--preview")
+                    return OrchestratorWindow.RunIsolatedHeaderUiFixture(args[2]);
+            }
+            catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+            Console.Error.WriteLine("Use --check-header-ui, optionally followed by --preview and its path.");
+            return 2;
+        }
+        // Closed visible component check; selects no Worker, model, preference or installed data.
+        if (args.Contains("--check-exit-controller-window", StringComparer.Ordinal))
+        {
+            if (args.Length == 1 && args[0] == "--check-exit-controller-window")
+                return MainExitControllerWindowChecks.Run();
+            Console.Error.WriteLine("Use --check-exit-controller-window alone.");
+            return 2;
+        }
+        try { args = Cerebral.Core.DevelopmentMode.InitializeFromArguments(args); }
+        catch (Exception error) { Console.Error.WriteLine(error.Message); return 2; }
+        // Closed controlled-interface diagnostic: development mode is initialized, but no Main/Worker/model startup occurs.
+        if (args.Contains("--check-task-workflow-progress-interface", StringComparer.Ordinal))
+            return TaskWorkflowProgressAcceptance.Run(args);
         // CLI refusal must never fall through to WPF startup or its modal error handler.
         if (args.Contains("--exit", StringComparer.Ordinal))
             return MainExitCommand.RunAsync(args).GetAwaiter().GetResult();
@@ -18,7 +53,7 @@ public static class Program
             if (args.Length == 1 && args[0] == "--check-main-cli-exit")
             {
                 var checks = MainCliExitChecks.VerifyAsync().GetAwaiter().GetResult();
-                Console.WriteLine($"Main CLI Exit: {checks} deterministic admission/client/entry assertions passed; no pipe, window, Worker, model or installed-state operation.");
+                Console.WriteLine($"Main CLI Exit: {checks} deterministic admission/client, launch grammar and recovery-compaction assertions passed; no pipe, window, Worker, model or installed-state operation.");
                 return 0;
             }
             if (args.Length == 1 && args[0] == "--check-tray-hide-notice")
@@ -390,13 +425,12 @@ public static class Program
             }));
             return app.Run();
         }
-        var diagnostic = args.Any(x => x is "--check-durable-chat-ui" or "--check-header-ui" or "--check-navigation-ui" or "--check-interface-preferences-ui" or "--check-activity-ui" or
+        var diagnostic = args.Any(x => x is "--check-durable-chat-ui" or "--check-navigation-ui" or "--check-interface-preferences-ui" or "--check-activity-ui" or
             "--check-question-ui" or "--check-files-ui" or "--check-ui" or "--check-service-ui");
         if (diagnostic)
         {
             var window = new OrchestratorWindow();
             if (args.Contains("--check-durable-chat-ui", StringComparer.Ordinal)) return window.CheckDurableChatUi();
-            if (args.Contains("--check-header-ui", StringComparer.Ordinal)) return window.CheckHeaderUi(args.SkipWhile(x => x != "--preview").Skip(1).FirstOrDefault());
             if (args.Contains("--check-navigation-ui", StringComparer.Ordinal)) return window.CheckNavigationUi(args.SkipWhile(x => x != "--preview").Skip(1).FirstOrDefault());
             if (args.Contains("--check-interface-preferences-ui", StringComparer.Ordinal)) return window.CheckInterfacePreferencesUi();
             if (args.Contains("--check-activity-ui", StringComparer.Ordinal)) return window.CheckActivityUi(args.SkipWhile(x => x != "--preview").Skip(1).FirstOrDefault(), args.Contains("--summary-only", StringComparer.Ordinal));
@@ -419,8 +453,15 @@ public static class Program
             var inherited = args.Contains("--source-local", StringComparer.Ordinal) ? null : DesktopInstancePaths.ReadInheritedSource();
             DesktopInstancePaths.UseSource(sourceLocal.DataDirectory, inherited?.InstallDirectory ?? ManagementProcess.SourceProgramDirectory);
         }
-        var launchIdentity = DesktopLaunchIdentity(sourceLocal);
-        using var instance = new DesktopApplicationInstance("Pegasus.Cerebral.Orchestrator", launchIdentity);
+        DesktopApplicationInstance instance;
+        using (var startupAdmission = sourceLocal is null ? DesktopDatabaseMaintenance.Acquire() : null)
+        {
+            if (sourceLocal is null && FirstRunInstallation.BeforeStartup(args, explicitPortable, "Orchestrator", startupAdmission) is { } setupExit)
+                return setupExit;
+            var launchIdentity = DesktopLaunchIdentity(sourceLocal);
+            instance = new DesktopApplicationInstance("Pegasus.Cerebral.Orchestrator", launchIdentity);
+        }
+        using var instanceLifetime = instance;
         if (!instance.IsPrimary)
         {
             if (instance.RequestActivation()) return 0;
@@ -431,9 +472,13 @@ public static class Program
                 "Pegasus Cerebral is already running", MessageBoxButton.OK, MessageBoxImage.Information);
             return 3;
         }
+        // Publish the exact primary process generation before constructing Main or starting
+        // a source Worker. A forced or crashed process leaves this record dirty.
+        var recovery = MainProcessRecoveryMarker.Begin(DesktopInstancePaths.Current.UserDataDirectory,
+            instance.RequestedMode);
         if (sourceLocal is not null)
-            return RunSourceLocal(app, instance, sourceLocal, args.Contains("--tray", StringComparer.Ordinal));
-        return RunInstalledWithSplash(app, instance, args.Contains("--tray", StringComparer.Ordinal));
+            return RunSourceLocal(app, instance, sourceLocal, args.Contains("--tray", StringComparer.Ordinal), recovery);
+        return RunInstalledWithSplash(app, instance, args.Contains("--tray", StringComparer.Ordinal), recovery);
     }
 
     private static DesktopApplicationIdentity DesktopLaunchIdentity(SourceLocalOptions? sourceLocal)
@@ -451,11 +496,14 @@ public static class Program
         };
     }
 
-    private static int RunInstalledWithSplash(Application app, DesktopApplicationInstance instance, bool startHidden)
+    private static int RunInstalledWithSplash(Application app, DesktopApplicationInstance instance, bool startHidden,
+        MainProcessRecoveryMarker recovery)
     {
         app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
         using var startupLifetime = new CancellationTokenSource();
         var splash = CerebralStartupWindow.ForInstalled();
+        if (recovery.PriorUncleanCount > 0)
+            splash.SetWarning($"Recovery · {recovery.PriorUncleanCount} earlier Main generation(s) ended without confirmed cleanup. Inspect unfinished Worker work before retrying it.");
         OrchestratorWindow? mainWindow = null;
         OrchestratorTray? tray = null;
         DesktopControlServer? desktopControl = null;
@@ -488,6 +536,7 @@ public static class Program
                 var paths = DesktopInstancePaths.Current;
                 mainWindow = new OrchestratorWindow(new(paths.UserPluginDirectory), paths.PluginDataDirectory,
                     composerDraftPaths: paths);
+                DevelopmentModeBranding.Apply(mainWindow);
                 var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 mainClosed = closed;
                 mainWindow.Closed += (_, _) => closed.TrySetResult();
@@ -498,6 +547,7 @@ public static class Program
                 _ = ObserveNormalDesktopControlAsync(desktopControl, mainWindow);
                 tray = new OrchestratorTray(app, mainWindow);
                 RequirePreparedWindow(mainWindow);
+                mainWindow.ReportPriorUncleanExit(recovery.PriorUncleanCount);
                 splash.SetProgress(startHidden ? "Tray · Cerebral is ready in the notification area." : "Interface · Cerebral is ready.");
                 startupLifetime.Token.ThrowIfCancellationRequested();
                 replacingSplash = true;
@@ -542,12 +592,14 @@ public static class Program
             }
             finally { starting = false; }
         }
-        try { return app.Run(); }
+        var runExit = -1;
+        try { return runExit = app.Run(); }
         finally
         {
             startupLifetime.Cancel();
             tray?.Dispose();
             if (desktopControl is not null) desktopControl.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            if (runExit == 0 && tray?.CleanExitConfirmed == true) recovery.CompleteClean();
         }
     }
 
@@ -562,11 +614,13 @@ public static class Program
     }
 
     private static int RunSourceLocal(Application app, DesktopApplicationInstance instance,
-        SourceLocalOptions options, bool startHidden)
+        SourceLocalOptions options, bool startHidden, MainProcessRecoveryMarker recovery)
     {
         app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
         using var startupLifetime = new CancellationTokenSource();
         var splash = CerebralStartupWindow.ForSource(options);
+        if (recovery.PriorUncleanCount > 0)
+            splash.SetWarning($"Recovery · {recovery.PriorUncleanCount} earlier Main generation(s) ended without confirmed cleanup. Inspect unfinished Worker work before retrying it.");
         splash.ShowActivated = !startHidden;
         OrchestratorWindow? mainWindow = null;
         OrchestratorTray? tray = null;
@@ -593,12 +647,14 @@ public static class Program
                 var paths = DesktopInstancePaths.Current;
                 mainWindow = new OrchestratorWindow(new Cerebral.Desktop.Plugins.DesktopPluginCatalog(paths.PluginDirectory),
                     paths.PluginDataDirectory, composerDraftPaths: paths);
+                DevelopmentModeBranding.Apply(mainWindow);
                 splash.SetProgress("Interface · Enabling local semantic diagnostics…");
                 desktopControl = await DesktopControlServer.StartAsync(mainWindow, options.DataDirectory, startupLifetime.Token);
                 app.MainWindow = mainWindow;
                 await PrimeMainWindowAsync(mainWindow, splash, startupLifetime.Token, MainStartupMode.SourceLocal);
                 tray = new OrchestratorTray(app, mainWindow);
                 RequirePreparedWindow(mainWindow);
+                mainWindow.ReportPriorUncleanExit(recovery.PriorUncleanCount);
                 splash.SetProgress(startHidden ? "Tray · Source Cerebral is ready in the notification area." : "Interface · Opening the conversation workspace…");
                 replacingSplash = true;
                 RevealPreparedWindow(mainWindow, splash, startHidden);
@@ -611,12 +667,14 @@ public static class Program
                 splash.ShowFailure(error);
             }
         }));
-        try { return app.Run(); }
+        var runExit = -1;
+        try { return runExit = app.Run(); }
         finally
         {
             startupLifetime.Cancel();
             tray?.Dispose();
             if (desktopControl is not null) desktopControl.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            if (runExit == 0 && tray?.CleanExitConfirmed == true) recovery.CompleteClean();
         }
     }
 

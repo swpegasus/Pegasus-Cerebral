@@ -113,6 +113,126 @@ public static class InstalledWorkerBindingTests
             "desktop enrollment round trips without service registration fields");
         Check(InstalledWorkerBindingStore.UserBindingValueName != InstalledWorkerBindingStore.BindingValueName,
             "desktop enrollment has a distinct protected registry value");
+        var locator = new RetainedGenerationFenceLocator(1, userBinding.BindingId, userBinding.OwnerSid,
+            userBinding.WorkerExecutable, userBinding.DataDirectory, RetainedGenerationFenceLocator.Pending);
+        var locatorJson = JsonSerializer.Serialize(locator, CerebralJson.Options);
+        Check(RetainedGenerationFenceLocator.Parse(Encoding.UTF8.GetBytes(locatorJson)) == locator &&
+            locator.Matches(userBinding) && InstalledWorkerBindingStore.RetainedFenceLocatorValueName !=
+            InstalledWorkerBindingStore.UserBindingValueName,
+            "bounded transition locator binds independent user enrollment on the protected key");
+        Reject<InvalidDataException>(() => RetainedGenerationFenceLocator.Parse(Encoding.UTF8.GetBytes(
+            locatorJson.TrimEnd('}') + ",\"state\":\"pending\"}")), "duplicate locator state accepted");
+        Reject<InvalidDataException>(() => RetainedGenerationFenceLocator.Parse(Encoding.UTF8.GetBytes(
+            locatorJson.TrimEnd('}') + ",\"head\":\"unverified\"}")), "future locator field accepted by legacy refusal parser");
+        Reject<InvalidDataException>(() => (locator with { Version = 2 }).Validate(), "v2 locator accepted as legacy");
+        byte[] VersionTwo(byte[] document)
+        {
+            var value = JsonNode.Parse(Encoding.UTF8.GetString(document))!.AsObject();
+            value["version"] = 2;
+            return Encoding.UTF8.GetBytes(value.ToJsonString());
+        }
+        var validUserBytes = Encoding.UTF8.GetBytes(userBinding.ToJson());
+        var validServiceBytes = Encoding.UTF8.GetBytes(binding.ToJson());
+        var validLocatorBytes = Encoding.UTF8.GetBytes(locatorJson);
+        var observationType = typeof(InstalledUserWorkerFenceObservation);
+        var originalConstructor = observationType.GetConstructor(
+            [typeof(InstalledUserWorkerBinding), typeof(RetainedGenerationFenceLocator), typeof(InstalledWorkerBinding)]);
+        var requiredConstructor = observationType.GetConstructor(
+            [typeof(InstalledUserWorkerBinding), typeof(RetainedGenerationFenceLocator),
+                typeof(InstalledWorkerBinding), typeof(InstalledUserWorkerGenerationCarrier)]);
+        Check(originalConstructor is not null &&
+            originalConstructor.GetParameters().Select(parameter => parameter.Name)
+                .SequenceEqual(["UserBinding", "Locator", "ServiceBinding"], StringComparer.Ordinal) &&
+            originalConstructor.GetParameters()[2].IsOptional &&
+            requiredConstructor is not null &&
+            requiredConstructor.GetParameters().Select(parameter => parameter.Name)
+                .SequenceEqual(["UserBinding", "Locator", "ServiceBinding", "RequiredGeneration"], StringComparer.Ordinal) &&
+            requiredConstructor.GetParameters().All(parameter => !parameter.IsOptional),
+            "the original three-argument public constructor and explicit four-argument addition have exact signatures");
+        Check(observationType.GetMethods().Where(method => method.Name == "Deconstruct")
+            .Select(method => method.GetParameters().Length).SequenceEqual([3]),
+            "the record retains only its original three-value deconstruction shape");
+        var originalObservation = new InstalledUserWorkerFenceObservation(userBinding, locator, binding);
+        var (originalUser, originalLocator, originalService) = originalObservation;
+        Check(originalUser == userBinding && originalLocator == locator && originalService == binding &&
+            new InstalledUserWorkerFenceObservation(userBinding, locator).ServiceBinding is null,
+            "the original constructor and deconstruction retain their values and optional service default");
+        var carrier = new InstalledUserWorkerGenerationCarrier(2, userBinding.BindingId, userBinding.OwnerSid,
+            userBinding.WorkerExecutable, userBinding.DataDirectory, "223456781234123412341234567890ab", 1,
+            new string('a', 64), new string('b', 64), new string('c', 64), new string('d', 64),
+            @"C:\Users\Owner\AppData\Local\Pegasus\Cerebral\RetainedGeneration\head.v1.json",
+            DatabaseLocations.MissingSelection, 1, 1);
+        carrier.Validate(); checks++;
+        var expandedObservation = new InstalledUserWorkerFenceObservation(userBinding, locator, binding, carrier);
+        var copiedObservation = expandedObservation with { Locator = null };
+        Check(expandedObservation.RequiredGeneration == carrier && copiedObservation.RequiredGeneration == carrier &&
+            copiedObservation.UserBinding == userBinding && copiedObservation.Locator is null &&
+            (originalObservation with { RequiredGeneration = carrier }).ServiceBinding == binding,
+            "the explicit four-argument carrier and additive init property survive a record copy");
+        var carrierBytes = JsonSerializer.SerializeToUtf8Bytes(carrier, CerebralJson.Options);
+        Check(InstalledUserWorkerGenerationCarrier.Parse(carrierBytes) == carrier && carrier.Matches(locator),
+            "version-two owner carrier has a closed passive document and matches the independent notice");
+        var selectedCarrier = carrier with { DatabaseSelectionSha256 = new string('e', 64) };
+        Check(InstalledUserWorkerGenerationCarrier.Parse(JsonSerializer.SerializeToUtf8Bytes(
+            selectedCarrier, CerebralJson.Options)) == selectedCarrier,
+            "an exact lowercase database-selection hash is distinct from absent selection metadata");
+        Check(InstalledWorkerBindingStore.ParseFenceObservation(carrierBytes, validLocatorBytes, validServiceBytes, false) is
+            { UserBinding: null, Locator: not null, ServiceBinding: not null, RequiredGeneration: not null } joined &&
+            joined.RequiredGeneration == carrier,
+            "same protected observation classifies version-two owner metadata without treating service as its owner");
+        Check(InstalledWorkerBindingStore.ParseFenceObservation(carrierBytes, null, null, false) is
+            { UserBinding: null, Locator: null, RequiredGeneration: not null },
+            "a version-two owner carrier without its mandatory notice remains visible to the refusal gate");
+        Reject<InvalidDataException>(() => InstalledUserWorkerBinding.Parse(carrierBytes),
+            "the unchanged version-one getter parser accepted version-two enrollment");
+        void RejectCarrier(Action<JsonObject> change, string label)
+        {
+            var value = JsonNode.Parse(carrierBytes)!.AsObject(); change(value);
+            Reject<InvalidDataException>(() => InstalledWorkerBindingStore.ParseFenceObservation(
+                Encoding.UTF8.GetBytes(value.ToJsonString()), validLocatorBytes, null, false), label);
+        }
+        RejectCarrier(value => value.Remove("headDocumentSha256"), "missing version-two field accepted");
+        RejectCarrier(value => value["HeadPath"] = carrier.HeadPath, "case-aliased version-two field accepted");
+        RejectCarrier(value => value["Version"] = 2, "case-aliased version accepted beside the exact field");
+        RejectCarrier(value => value["serviceName"] = binding.ServiceName, "service role field accepted as owner carrier");
+        RejectCarrier(value => value["version"] = "2", "string version accepted as a genuine integer");
+        RejectCarrier(value => value["version"] = 3, "future owner carrier version fell back to legacy");
+        RejectCarrier(value => value["epoch"] = 1.5, "fractional epoch accepted");
+        RejectCarrier(value => value["epoch"] = 0, "zero epoch accepted");
+        RejectCarrier(value => value["requiredHeadSha256"] = new string('A', 64), "uppercase commitment accepted");
+        RejectCarrier(value => value["transitionId"] = Guid.Empty.ToString("N"), "empty transition ID accepted");
+        RejectCarrier(value => value["headPath"] = @"C:\Other\..\head.json", "unsafe head path accepted");
+        RejectCarrier(value => value["databaseSelectionSha256"] = "Missing", "noncanonical missing-selection token accepted");
+        RejectCarrier(value => value["markerFormat"] = "1", "string marker format accepted");
+        Reject<InvalidDataException>(() => InstalledWorkerBindingStore.ParseFenceObservation(
+            Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(carrierBytes).TrimEnd('}') + ",\"version\":2}"),
+            validLocatorBytes, null, false), "duplicate owner carrier version accepted");
+        Reject<InvalidDataException>(() => InstalledWorkerBindingStore.ParseFenceObservation(
+            new byte[InstalledUserWorkerGenerationCarrier.MaximumDocumentBytes + 1], null, null, false),
+            "oversized owner carrier accepted");
+        Check(InstalledWorkerBindingStore.ParseFenceObservation(null, null, null, false) is
+            { UserBinding: null, Locator: null, ServiceBinding: null, RequiredGeneration: null },
+            "true owner-binding and locator absence remains legacy without inventing service state");
+        Check(InstalledWorkerBindingStore.ParseFenceObservation(validUserBytes, null, null, false).UserBinding == userBinding,
+            "valid v1 owner enrollment is parsed even without a locator");
+        Reject<InvalidDataException>(() => InstalledWorkerBindingStore.ParseFenceObservation(
+            VersionTwo(validUserBytes), null, null, false), "v2 owner enrollment without locator became legacy absence");
+        Reject<InvalidDataException>(() => InstalledWorkerBindingStore.ParseFenceObservation(
+            Encoding.UTF8.GetBytes(userBinding.ToJson().TrimEnd('}') + ",\"unknown\":true}"), null, null, false),
+            "malformed owner enrollment without locator became legacy absence");
+        Check(InstalledWorkerBindingStore.ParseFenceObservation(validUserBytes, null, validServiceBytes, true).ServiceBinding == binding,
+            "selected-root entry separately parses a present service enrollment without a locator");
+        Reject<InvalidDataException>(() => InstalledWorkerBindingStore.ParseFenceObservation(
+            validUserBytes, null, VersionTwo(validServiceBytes), true),
+            "v2 service enrollment without locator became selected-root legacy");
+        Reject<InvalidDataException>(() => InstalledWorkerBindingStore.ParseFenceObservation(
+            validUserBytes, null, Encoding.UTF8.GetBytes(binding.ToJson().TrimEnd('}') + ",\"unknown\":true}"), true),
+            "malformed service enrollment without locator became selected-root legacy");
+        Check(InstalledWorkerBindingStore.ParseFenceObservation(validUserBytes, null, VersionTwo(validServiceBytes), false)
+            is { ServiceBinding: null }, "bound-user entry does not require an unrelated service enrollment");
+        Check(InstalledWorkerBindingStore.ParseFenceObservation(validUserBytes, validLocatorBytes, validServiceBytes, false)
+            is { UserBinding: not null, Locator: not null, ServiceBinding: not null },
+            "present locator retains all three independently parsed roles");
         Reject<InvalidDataException>(() => InstalledUserWorkerBinding.Parse(Encoding.UTF8.GetBytes(
             userBinding.ToJson().TrimEnd('}') + ",\"serviceName\":\"PegasusCerebral\"}")),
             "service-shaped fields accepted by desktop enrollment");
@@ -153,6 +273,49 @@ public static class InstalledWorkerBindingTests
             [binding.WorkerExecutable, "--installed-user-pipe", "--data", binding.DataDirectory,
                 "--pipe-name", userEndpoint.PipeName, "--pipe-instance", userEndpoint.InstanceId]);
         Check(expectedUser.Endpoint == userEndpoint, "exact installed-user native arguments admitted");
+        var dotnetHost = @"C:\Program Files\dotnet\dotnet.exe";
+        var workerEntry = Path.ChangeExtension(binding.WorkerExecutable, ".dll")!;
+        string[][] hostForms = [[binding.WorkerExecutable], [dotnetHost, workerEntry],
+            [dotnetHost, "exec", workerEntry]];
+        foreach (var host in hostForms)
+        {
+            foreach (var mode in new[] { "--dev-mode", "--no-dev-mode" })
+            {
+                string[] trailing = [.. host, .. userArguments, mode];
+                var expected = new LocalWorkerExpectedOwner(userEndpoint, 4567, 123456789,
+                    host[0], owner, 1, binding.DataDirectory, trailing);
+                Check(expected.NativeArgv.SequenceEqual(trailing, StringComparer.Ordinal),
+                    "the reviewed native argv retains the exact development flag and host form");
+                string[] leading = [.. host, mode, .. userArguments];
+                expected = new LocalWorkerExpectedOwner(userEndpoint, 4567, 123456789,
+                    host[0], owner, 1, binding.DataDirectory, leading);
+                Check(expected.NativeArgv.SequenceEqual(leading, StringComparer.Ordinal),
+                    "the reviewed native argv retains an early development flag without moving it");
+            }
+            string[][] invalidDevelopmentTails =
+            [
+                ["--dev-mode", "--dev-mode"], ["--no-dev-mode", "--no-dev-mode"],
+                ["--dev-mode", "--no-dev-mode"], ["--no-dev-mode", "--dev-mode"],
+                ["--dev-mode", "true"], ["--no-dev-mode", "false"],
+                ["--Dev-mode", "true"], ["--NO-DEV-MODE", "false"],
+                ["--dev-mode=1", "true"], ["--other", "value"]
+            ];
+            foreach (var tail in invalidDevelopmentTails)
+                Reject<ArgumentException>(() => new LocalWorkerExpectedOwner(userEndpoint, 4567, 123456789,
+                    host[0], owner, 1, binding.DataDirectory, [.. host, .. userArguments, .. tail]),
+                    "duplicate, conflicting, valued or unknown development flag accepted");
+        }
+        string[] localFlags = ["--local-run", "--data", binding.DataDirectory,
+            "--pipe-name", userEndpoint.PipeName, "--pipe-instance", userEndpoint.InstanceId,
+            "--engines", @"C:\Program Files\Pegasus\Cerebral\Engines", "--model-admission-closed"];
+        foreach (var mode in new[] { "--dev-mode", "--no-dev-mode" })
+        {
+            string[] native = [binding.WorkerExecutable, .. localFlags, mode];
+            var expected = new LocalWorkerExpectedOwner(userEndpoint, 4567, 123456789,
+                binding.WorkerExecutable, owner, 1, binding.DataDirectory, native);
+            Check(expected.NativeArgv.SequenceEqual(native, StringComparer.Ordinal),
+                "the local-run native argv retains its exact closed model and development flags");
+        }
         Reject<ArgumentException>(() => new LocalWorkerExpectedOwner(userEndpoint, 4567, 123456789,
             binding.WorkerExecutable, owner, 1, binding.DataDirectory,
             [binding.WorkerExecutable, "--installed-user-pipe", "--data", binding.DataDirectory,

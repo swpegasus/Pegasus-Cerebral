@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Text;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Contracts.Context;
 using Cerebral.Contracts.Models;
 using Cerebral.Contracts.Workflows;
@@ -404,6 +405,7 @@ internal static class WorkflowPortableSettingsIntegrationLane
         var manifest = new ServicePluginManifest
         {
             SchemaVersion = 2, Id = PackageId, Name = "Portable workflow lane", Version = "1.0.0",
+            RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
             Assembly = assembly, EntryType = typeof(PortableSettingsLanePlugin).FullName!,
             PortableSettings = new ServicePluginPortableSettings
             {
@@ -432,6 +434,7 @@ internal static class WorkflowPortableSettingsIntegrationLane
             var assembly = Path.GetFileName(typeof(OwnerMapLanePlugin).Assembly.Location);
             File.Copy(typeof(OwnerMapLanePlugin).Assembly.Location, Path.Combine(directory, assembly));
             var manifest = new ServicePluginManifest { SchemaVersion = 2, Id = id, Name = id,
+                RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
                 Version = "1.0.0", Assembly = assembly, EntryType = typeof(OwnerMapLanePlugin).FullName! };
             File.WriteAllText(Path.Combine(directory, ServicePluginRuntime.ManifestFileName),
                 JsonSerializer.Serialize(manifest, CerebralJson.Options));

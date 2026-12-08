@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Cerebral.Core;
 
 namespace Cerebral.Programming;
@@ -63,25 +64,26 @@ internal static class ProgrammingSourceGeneration
 
         var prompt = PreparePrompt(instructions, source, references);
 
-        var sinkArguments = CerebralJson.Element(new
+        // BCL JSON nodes avoid collectible payload types in serializer metadata.
+        var sinkArguments = ProgrammingJson.Element(new JsonObject
         {
-            path = source.Path,
-            collision = "replace",
-            expectedSha256 = source.Sha256
+            ["path"] = JsonValue.Create(source.Path),
+            ["collision"] = JsonValue.Create("replace"),
+            ["expectedSha256"] = JsonValue.Create(source.Sha256)
         });
         var generation = new ToolGenerationRequest(prompt, "file.write", sinkArguments,
             ContentProperty: "content", MaxTokens: 4096, CompleteAssignment: false, MaxAttempts: 2);
         ToolGenerationPlan.Validate(generation);
-        var receipt = JsonSerializer.Serialize(new
+        var receipt = ProgrammingJson.Serialize(new JsonObject
         {
-            prepared = true,
-            path = source.Path,
-            sha256 = source.Sha256,
-            sourceBytes = source.Utf8Bytes,
-            referenceCount = references.Count,
-            referenceBytes,
-            message = "The service prepared one bounded raw-source generation followed by revision-checked file.write. No file was changed during preparation."
-        }, CerebralJson.Options);
+            ["prepared"] = JsonValue.Create(true),
+            ["path"] = JsonValue.Create(source.Path),
+            ["sha256"] = JsonValue.Create(source.Sha256),
+            ["sourceBytes"] = JsonValue.Create(source.Utf8Bytes),
+            ["referenceCount"] = JsonValue.Create(references.Count),
+            ["referenceBytes"] = JsonValue.Create(referenceBytes),
+            ["message"] = JsonValue.Create("The service prepared one bounded raw-source generation followed by revision-checked file.write. No file was changed during preparation.")
+        });
         return new ToolResult(true, receipt, Generation: generation)
         {
             // This preparation completed after scoped reads and preimage validation. It

@@ -24,6 +24,9 @@ public sealed partial class OrchestratorWindow
     private CompletionCall? mainCompletionAuthority;
     private string? mainCompletionMirror;
     private Brush? mainCompletionMirrorBrush;
+    private CompletionScope? mainCompletionAcceptedScope;
+    private string? mainCompletionAcceptedText;
+    private Brush? mainCompletionAcceptedBrush;
     private volatile bool mainCompletionObservationDegraded;
 
     private CompletionOwner CurrentCompletionOwner()
@@ -42,6 +45,8 @@ public sealed partial class OrchestratorWindow
         mainCompletionAuthority = null; mainCompletionObservationDegraded = false;
         if (CompletionMirrorCurrent()) SetStatus("Completion status is updating for this connection.");
         mainCompletionMirror = null; mainCompletionMirrorBrush = null;
+        mainCompletionAcceptedScope = null; mainCompletionAcceptedText = null;
+        mainCompletionAcceptedBrush = null;
         return mainCompletionOwner;
     }
 
@@ -183,19 +188,23 @@ public sealed partial class OrchestratorWindow
 
     private void ApplyMainCompletionPresentation(MainCompletionStatus.Presentation presentation)
     {
-        sessionState.Text = presentation.Caption;
-        sessionState.Foreground = presentation.Error is null ? Ui.Muted : Ui.ErrorText;
+        // Progress is a status even while a previous, still unresolved failure remains
+        // available in the separate attention surface. A wait is not itself a failure.
+        sessionState.Text = presentation.Progress;
+        sessionState.Foreground = Ui.Muted;
         sessionState.ToolTip = presentation.Error is null ? presentation.Progress :
             presentation.Progress + "\nPrevious completion error: " + presentation.Error +
             "\nThe notice clears after a later confirmed successful completion in this conversation.";
         AutomationProperties.SetAutomationId(sessionState, "ChatCompletionStatus");
-        AutomationProperties.SetName(sessionState, presentation.Caption);
+        AutomationProperties.SetName(sessionState, presentation.Progress);
         if (presentation.ClearedError && CompletionMirrorCurrent())
         {
             SetStatus("Completed successfully.");
             mainCompletionMirror = null; mainCompletionMirrorBrush = null;
         }
-        else if (presentation.Error is not null && CompletionMirrorCurrent()) MirrorCompletionPresentation(presentation);
+        else if (presentation.Error is not null &&
+            (CompletionMirrorCurrent() || CompletionAcceptedStatusCurrent()))
+            MirrorCompletionPresentation(presentation);
     }
 
     private void ReportNativeCompletionStatus(string message, bool error)
@@ -204,7 +213,8 @@ public sealed partial class OrchestratorWindow
         RenderCurrentCompletion();
         var scope = CaptureCompletionScope();
         var presentation = scope is null ? null : mainCompletionStatus.Current(scope.Owner, scope.ConversationId);
-        if (presentation?.Error is not null && CompletionMirrorCurrent())
+        if (presentation?.Error is not null &&
+            (CompletionMirrorCurrent() || CompletionAcceptedStatusCurrent()))
             MirrorCompletionPresentation(presentation);
         else SetStatus(message, error);
     }
@@ -219,16 +229,39 @@ public sealed partial class OrchestratorWindow
                 ? "Accepted · waiting for completion" : null);
         ApplyMainCompletionPresentation(presentation);
         if (presentation.Error is not null) MirrorCompletionPresentation(presentation);
-        else SetStatus(result.Message ?? result.State.ToString(),
-            result.State is DesktopOperationState.Rejected or DesktopOperationState.Failed or DesktopOperationState.Uncertain);
+        else
+        {
+            SetStatus(result.Message ?? result.State.ToString(),
+                result.State is DesktopOperationState.Rejected or DesktopOperationState.Failed or DesktopOperationState.Uncertain);
+            if (result.State == DesktopOperationState.Accepted)
+            {
+                // Only this exact neutral acceptance may be replaced by its later saved failure.
+                // Another notice, owner, or conversation keeps its own status surface.
+                mainCompletionAcceptedScope = scope;
+                mainCompletionAcceptedText = Status.Text;
+                mainCompletionAcceptedBrush = Status.Foreground;
+            }
+            else
+            {
+                mainCompletionAcceptedScope = null; mainCompletionAcceptedText = null;
+                mainCompletionAcceptedBrush = null;
+            }
+        }
     }
 
     private bool CompletionMirrorCurrent() => mainCompletionMirror is not null &&
         Status.Text == mainCompletionMirror && ReferenceEquals(Status.Foreground, mainCompletionMirrorBrush);
+    private bool CompletionAcceptedStatusCurrent() => mainCompletionAcceptedScope is { } accepted &&
+        CompletionOwnerCurrent(accepted.Owner) && accepted.ConversationId == durableConversationId &&
+        mainCompletionAcceptedText is not null && Status.Text == mainCompletionAcceptedText &&
+        ReferenceEquals(Status.Foreground, mainCompletionAcceptedBrush);
     private void MirrorCompletionPresentation(MainCompletionStatus.Presentation presentation)
     {
-        SetStatus(presentation.Caption, presentation.Error is not null);
+        if (presentation.Error is null) return;
+        SetStatus(presentation.Error, true);
         mainCompletionMirror = Status.Text; mainCompletionMirrorBrush = Status.Foreground;
+        mainCompletionAcceptedScope = null; mainCompletionAcceptedText = null;
+        mainCompletionAcceptedBrush = null;
     }
 
     private async Task<T?> CompletionOnUiAsync<T>(Func<T?> action) where T : class

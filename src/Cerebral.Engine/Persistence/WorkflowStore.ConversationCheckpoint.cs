@@ -1,3 +1,4 @@
+using Cerebral.Engine.Workflows;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Context;
 using Cerebral.Contracts.Workflows;
@@ -13,6 +14,7 @@ public sealed partial class WorkflowStore
     {
         Identifier(conversationId, nameof(conversationId));
         if (throughRevision < 0) throw new ArgumentOutOfRangeException(nameof(throughRevision));
+        if (UsesSlots) return ReadConversationCheckpointSlot(conversationId, throughRevision).Value;
         using var connection = journal.Open();
         using var command = EventJournal.Command(connection, null, """
             SELECT source_revision,checkpoint FROM conversation_context_checkpoints
@@ -56,6 +58,9 @@ public sealed partial class WorkflowStore
         WorkflowRun run, WorkflowEffect effect, WorkflowCommandResult result)
     {
         if (result.ConversationCheckpoint is not { } checkpoint) return;
+        GuardMutation(connection, transaction, run);
+        GuardResource(connection, transaction, run.Submission.ConversationId,
+            WorkflowRetainedResourceKind.ConversationCheckpoint, run.Submission.ConversationId);
         if (result.State != WorkflowEffectState.Succeeded)
             throw new ArgumentException("Only a successful confirmed effect can adopt a conversation checkpoint.", nameof(result));
         ContextValidation.ValidateWindow(new(checkpoint.ContextRevision, checkpoint.ExclusionRevision, [], checkpoint));
@@ -65,9 +70,7 @@ public sealed partial class WorkflowStore
         EventJournal.RequireCheckpointSourceMapFormat(connection, transaction);
         var payload = Serialize(checkpoint);
         var sourceRevision = run.Submission.ConversationSequence;
-        using (var current = EventJournal.Command(connection, transaction, """
-            SELECT source_revision,checkpoint,run_id FROM conversation_context_checkpoints WHERE conversation_id=$conversation;
-            """))
+        using (var current = CurrentCheckpointCommand(connection, transaction, includeOwner: true))
         {
             current.Parameters.AddWithValue("$conversation", run.Submission.ConversationId);
             using var reader = current.ExecuteReader();
@@ -94,13 +97,25 @@ public sealed partial class WorkflowStore
         // Commit an exact later-turn read coordinate with the baseline and effect result. The current
         // journal head is independent of the admission-fixed coverage cutoff. Duplicate completion is
         // handled before this method; an ID collision rolls back the entire transaction.
+        var receiptData = UsesSlotsIn(transaction) ? Element(new { kind = "conversation-checkpoint",
+            coverageThroughSequence = sourceRevision, checkpoint,
+            resource = SlotAddress(Mutation(transaction).Owner.Snapshot!.Binding,
+                new(run.Submission.ConversationId, WorkflowRetainedResourceKind.ConversationCheckpoint, run.Submission.ConversationId)),
+            baseline = SelectSlot(connection, transaction, Mutation(transaction).Owner.Snapshot!, run.Submission.ConversationId,
+                WorkflowRetainedResourceKind.ConversationCheckpoint, run.Submission.ConversationId, Mutation(transaction).ReadBudget).Selection })
+            : Element(new { kind = "conversation-checkpoint", coverageThroughSequence = sourceRevision, checkpoint });
         var receipt = new CerebralEvent(checkpoint.Id, run.Submission.ConversationId, run.Id, 0,
             "context.compaction", new(EventActorKind.Service, "cerebral.engine"), [],
             new(ModelInclusion.OnDemand, HumanVisibility.Activity), new(EventSourceKind.Service, "cerebral.engine"),
-            at, Element(new { kind = "conversation-checkpoint", coverageThroughSequence = sourceRevision, checkpoint }));
+            at, receiptData);
         EventJournal.AppendInTransaction(connection, transaction, receipt,
             EventJournal.ReadRevision(connection, transaction, receipt.ConversationId));
 
+        if (UsesSlotsIn(transaction))
+        {
+            SaveCheckpointSlot(connection, transaction, run.Submission.ConversationId, sourceRevision, run.Id, effect.Id, payload, at.ToString("O"));
+            return;
+        }
         using var save = EventJournal.Command(connection, transaction, """
             INSERT INTO conversation_context_checkpoints
                 (conversation_id,source_revision,run_id,effect_id,checkpoint,adopted_at)

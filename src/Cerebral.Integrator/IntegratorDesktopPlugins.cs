@@ -171,11 +171,13 @@ public sealed partial class IntegratorWindow
         RefreshDesktopPluginCatalog();
         var install = Ui.Button("Install…", () => Run(InstallDesktopPlugin), true);
         System.Windows.Automation.AutomationProperties.SetAutomationId(install, "DesktopPluginInstall");
+        var packages = Ui.Button("Package folder…", () => Run(() => ReviewComponentInboxAsync()));
+        AutomationProperties.SetAutomationId(packages, "ComponentPackageFolderOpen");
         var manageLabel = Ui.Text("Manage", 13, Ui.Muted);
         manageLabel.VerticalAlignment = VerticalAlignment.Center;
         System.Windows.Automation.AutomationProperties.SetLabeledBy(desktopPluginManage, manageLabel);
         return Ui.Page("Desktop plugins", "Select one or more plugins. Right-click for actions on the selection.",
-            body, install, manageLabel, desktopPluginManage, desktopPluginManageGo!);
+            body, install, packages, manageLabel, desktopPluginManage, desktopPluginManageGo!);
     }
     private void InitializeDesktopPluginManageControls()
     {
@@ -635,11 +637,16 @@ public sealed partial class IntegratorWindow
     }
     private async Task InstallDesktopPlugin()
     {
-        var picker = new OpenFileDialog { Title = "Select a Cerebral plugin package", Filter = "Cerebral plugin package|*.CerebralPlugin|Unpacked desktop plugin manifest|desktop-plugin.json", CheckFileExists = true };
+        var picker = new OpenFileDialog { Title = "Select a Cerebral component package", Filter = "Cerebral component packages|*.CerebralPlugin;*.CerebralFeature|Unpacked desktop plugin manifest|desktop-plugin.json", CheckFileExists = true };
         if (picker.ShowDialog(this) != true) return;
         if (picker.FileName.EndsWith(CerebralPluginPackageContract.Extension, StringComparison.OrdinalIgnoreCase))
         {
             await ImportCerebralPluginPackage(picker.FileName);
+            return;
+        }
+        if (picker.FileName.EndsWith(ComponentPackageInbox.FeatureExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            await OpenPackageRequestAsync(new("feature", picker.FileName, DateTimeOffset.UtcNow));
             return;
         }
         var manifest = desktopCatalog.Inspect(picker.FileName);

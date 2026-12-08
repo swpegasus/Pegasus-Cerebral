@@ -41,8 +41,7 @@ public sealed partial class OrchestratorWindow
         if (configurationLaunch is not null) throw new InvalidOperationException("Configuration launch mapping is already selected.");
         if (!ConfigurationLaunchBindingMatches(worker))
             throw new InvalidOperationException("Configuration launch must retain this interface's exact Worker binding.");
-        var target = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", worker.Endpoint.PipeName,
-            worker.Endpoint.InstanceId, worker.WorkerDataDirectory, configurationState, worker.InstallationId])!;
+        var target = worker.WithDesktopState(configurationState);
         var ownerBinding = ConfigurationManagedPluginOwnerBinding.CreateForMain(worker, target,
             desktopPluginCatalog.RootDirectory, desktopPluginDataRoot
                 ?? throw new InvalidOperationException("Attached Main has no selected desktop plugin data root."),
@@ -151,9 +150,12 @@ public sealed partial class OrchestratorWindow
         finally { if (held) configurationLaunchGate.Release(); }
     }
 
+    // Generation coordinates remain private; the public attachment is a metadata projection only.
+    internal ExistingWorkerDesktopOptions RequireAttachedWorkerOptions() => AttachedWorkerOptions
+        ?? throw new InvalidOperationException("This Main has no original-generation Worker attachment.");
+
     private bool ConfigurationLaunchBindingMatches(ExistingWorkerDesktopOptions target) =>
-        ExistingWorkerAttachment is { } binding && binding.Endpoint == target.Endpoint &&
-        binding.WorkerDataDirectory == target.WorkerDataDirectory && binding.InstallationId == target.InstallationId;
+        AttachedWorkerOptions is { } binding && binding.SameWorker(target);
 
     private void RequireConfigurationLaunchBinding(ExistingWorkerDesktopOptions target)
     {

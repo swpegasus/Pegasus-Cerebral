@@ -26,6 +26,7 @@ if (args.FirstOrDefault() == "--stdio-fixture")
 }
 
 var passed = 0;
+InstalledUserWorkerConnectionTests.Run(Check);
 void Check(bool condition, string label)
 {
     if (!condition) throw new InvalidOperationException("FAILED: " + label);
@@ -262,6 +263,14 @@ try
     Console.SetError(startupError);
     var invalidLaunch = await OperatorMcpHost.RunInstalledAsync(["mcp", "--operator", "--url", "http://never-used.invalid"]);
     Check(invalidLaunch == 2 && startupError.ToString().Contains("no Worker was started"), "operator mode refuses alternate HTTP launch options before opening credentials/owner transport");
+    var gateCalls = 0;
+    var gated = await OperatorMcpHost.RunInstalledWithAdmissionAsync(["mcp", "--operator"], default,
+        additionalOperations: null, beforeCapture: () => { gateCalls++; throw new UnauthorizedAccessException("unit gate"); });
+    Check(gated == 2 && gateCalls == 1, "valid operator launch reaches the refusal gate before owner transport");
+    gateCalls = 0;
+    _ = await OperatorMcpHost.RunInstalledWithAdmissionAsync(["mcp", "--operator", "--url", "http://never-used.invalid"],
+        default, additionalOperations: null, beforeCapture: () => gateCalls++);
+    Check(gateCalls == 0, "malformed operator launch never observes protected enrollment");
 }
 finally { Console.SetError(originalError); }
 

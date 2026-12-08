@@ -1,6 +1,8 @@
+using System.Text.Json;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Workflows;
 using Cerebral.Core;
+using Cerebral.Conversation;
 using Cerebral.Tools;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -54,6 +56,20 @@ public static class ConversationControlWorkerTests
             Check(!(await Command("jobs.workflow.steer", steer with { Text = "Different" })).Success, "reused request cannot change direction");
             Check(!(await Command("jobs.workflow.steer", new { steer.RequestId, steer.RunId, steer.Text, caller = "owner" })).Success,
                 "transport cannot inject caller fields");
+            var ownerMessage = new WorkflowOwnerMessageRequest("control-owner-message", request.RequestId,
+                workflows.Store.Get(request.RequestId).Revision, "Can Main answer while the Coordinator works?");
+            Check(!(await Command("jobs.workflow.owner-message", ownerMessage, profile.Id)).Success &&
+                !(await Command("jobs.workflow.owner-message", ownerMessage)).Success &&
+                workflows.Store.Get(request.RequestId).OwnerMessages.Count == 0,
+                "agent impersonation and ordinary queued Chat cannot open a Main coordinator reply turn");
+            using (var duplicateFields = System.Text.Json.JsonDocument.Parse(
+                """{"requestId":"duplicate","runId":"controls-run","expectedRunRevision":1,"text":"one","text":"two"}"""))
+            {
+                var duplicate = await dispatcher.ExecuteAsync(new("jobs.workflow.owner-message",
+                    duplicateFields.RootElement));
+                Check(!duplicate.Success && workflows.Store.Get(request.RequestId).OwnerMessages.Count == 0,
+                    "duplicate raw owner-message fields refuse before typed admission");
+            }
             var rename = new ConversationRenameRequest("control-rename", request.DefinitionId, request.ConversationId, 0, "Friendly chat name");
             Check(!(await Command("conversations.rename", rename, profile.Id)).Success, "administrative agent cannot rename owner navigation");
             Check((await Command("conversations.rename", rename)).Success, "owner title save succeeds");
@@ -85,7 +101,63 @@ public static class ConversationControlWorkerTests
             Check(resumed.Success && CerebralJson.Read<WorkflowRun>(resumed.Data).Submission.ConversationCompactionRequestId == compact.RequestId &&
                 workflows.Store.GetPendingConversationCompaction(request.ConversationId) is null,
                 "next real Chat submission atomically consumes the saved compaction request");
-            foreach (var operation in new[] { "jobs.workflow.steer", "jobs.workflow.prepared.reject",
+            void CompleteFixtureRun(string id)
+            {
+                var current = workflows.Store.TryClaim(id) ?? throw new InvalidOperationException("Fixture run was not claimable.");
+                workflows.Store.ApplyStep(id, current.Revision,
+                    new(current.State, new CompleteWorkflow(WorkflowContract.EmptyObject)));
+            }
+            CompleteFixtureRun(next.RequestId);
+            // Real dispatcher admission and durable Engine identities; these checks do not advance a model.
+            var fresh = request with { RequestId = "repair-fresh", ConversationId = "repair-fresh-chat",
+                DefinitionVersion = ConversationAgentHarness.StructuredRejectionRepairVersion };
+            var freshResult = await Command("jobs.workflow.submit", fresh);
+            Check(freshResult.Success, "fresh native owner accepts the explicitly selected repair edition: " + freshResult.Error);
+            var savedFresh = workflows.Store.Get(fresh.RequestId);
+            Check(NativeConversationEditionPolicy.IsSupportedSavedMain(savedFresh.Submission),
+                "saved new Main identity is available before first Advance without a policy marker");
+            Check((await Command("jobs.workflow.submit", fresh)).Success &&
+                JsonElement.DeepEquals(workflows.Store.Get(fresh.RequestId).Submission.SettingsSnapshot,
+                    savedFresh.Submission.SettingsSnapshot),
+                "same retained RID preserves exact settings before fresh edition checks");
+            var firstClaim = workflows.Store.TryClaim(fresh.RequestId)!;
+            workflows.Store.ApplyStep(fresh.RequestId, firstClaim.Revision,
+                new(firstClaim.State, new CompleteWorkflow(WorkflowContract.EmptyObject)));
+            Check((await Command("jobs.workflow.submit", fresh with { RequestId = "repair-same-next" })).Success,
+                "same new edition continues its actual native conversation");
+            CompleteFixtureRun("repair-same-next");
+            Check(!(await Command("jobs.workflow.submit", fresh with { RequestId = "repair-to-old",
+                    DefinitionVersion = ConversationWorkflowModule.DefinitionVersion })).Success &&
+                !(await Command("jobs.workflow.submit", request with { RequestId = "old-to-repair",
+                    DefinitionVersion = fresh.DefinitionVersion })).Success,
+                "new-to-old and old-to-new native turns refuse without retargeting their histories");
+            Check((await Command("jobs.workflow.submit", fresh)).Success,
+                "accepted original RID remains readable after a later same-edition turn");
+
+            // Lower-level durable headers model preexisting/ambiguous history only, never caller authority.
+            workflows.Store.Submit(savedFresh.Submission with { RequestId = "generic-history",
+                ConversationId = "generic-history-chat", DefinitionVersion = "1.0.2" });
+            CompleteFixtureRun("generic-history");
+            Check(!(await Command("jobs.workflow.submit", fresh with { RequestId = "generic-to-repair",
+                ConversationId = "generic-history-chat" })).Success,
+                "the current generic 1.0.2 native history is old, not an empty new-edition context");
+            workflows.Store.Submit(savedFresh.Submission with { RequestId = "service-history",
+                ConversationId = "ambiguous-native-chat", Caller = new(EventActorKind.Service, "fixture", "Fixture") });
+            CompleteFixtureRun("service-history");
+            Check(!(await Command("jobs.workflow.submit", fresh with { RequestId = "ambiguous-to-repair",
+                ConversationId = "ambiguous-native-chat" })).Success,
+                "existing native summary without an original User owner refuses new-edition admission");
+            workflows.Store.Submit(savedFresh.Submission with { RequestId = "foreign-history",
+                ConversationId = "foreign-definition-chat", DefinitionId = "fixture:foreign" });
+            CompleteFixtureRun("foreign-history");
+            Check((await Command("jobs.workflow.submit", fresh with { RequestId = "native-after-foreign",
+                ConversationId = "foreign-definition-chat" })).Success,
+                "another definition namespace does not become a global version or chat lock");
+            Check(!(await Command("jobs.workflow.owner-message", new WorkflowOwnerMessageRequest(
+                "repair-nonowner-message", "repair-same-next", workflows.Store.Get("repair-same-next").Revision,
+                "Not an admitted coordinator wait."), profile.Id)).Success,
+                "a new edition still refuses an agent pretending to be the human owner");
+            foreach (var operation in new[] { "jobs.workflow.steer", "jobs.workflow.owner-message", "jobs.workflow.prepared.reject",
                 "jobs.workflow.prepared.permit-once", "conversations.rename", "conversations.compact" })
             {
                 Check((await Command("sdk.describe", new { id = operation })).Success, "owner discovers selected control contract");

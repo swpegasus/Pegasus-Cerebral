@@ -1,82 +1,61 @@
-# Pegasus AI Dictation
+# AI Dictation working source
 
-Pegasus AI Dictation **1.2.8** (`pegasus.ai-dictation`) transcribes microphone audio locally with NVIDIA NeMo-Speech.cpp and a selected speech model. It provides completed phrases after pauses, one-off **Record / Stop / Play / Insert** review, and optional live words using a separate streaming model. Dictation inserts editable text; it never submits chat messages.
+The 1.2.8 source successor repairs continuous dictation across Send. Qualification belongs under `build/ReleaseFeatureVerification-20261113/DictationSendRestart01`; local synthetic checks do not establish microphone or installed acceptance.
 
-## Requirements and installation
+Send gracefully finishes the owned Main recording, drains the final phrase and checked insertion, and joins helper shutdown before Main freezes its message. Semantic composer views cannot bypass that handoff; unrelated external destinations remain untouched. Recovery audio and uncertain insertions still require deliberate recovery or Discard. Dictation never sends a message.
 
-Use a compatible Windows x64 Cerebral host, a microphone accessible to desktop applications, .NET 10, the package's [native helper](../Cerebral.AiDictation.NativeHost/README.md), and the external CPU runtime/model described below. Recognition does not require a Chat agent, GPU slot or cloud speech account. Optional grammar correction is a separate model-backed feature.
+An explicit Start on the exact current Main prompt uses its protected draft and caret without requesting keyboard focus, including when Main's editor is collapsed after handoff. Other destinations retain their existing focus requirement. Acknowledgment does not activate a window, select a panel or steal focus.
 
-In Configuration, open **Plugins & tools > Desktop plugins**, choose **Install…** and select the built `desktop-plugin.json`. Select **Pegasus AI Dictation**, then **Manage > Enable > Go** if needed. The manifest requests first-install enablement; existing catalog settings still apply. The package shares the exclusive `dictation.input` group with [Windows Dictation](../Cerebral.DictationPlugin/README.md), with higher declared priority. Check the catalog's actual active provider rather than expecting both to mount together.
+On a compatible host, the prior continuous intent rearms only after the exact prepared request is accepted and Main acknowledges its new empty composer revision. Stop, focus/owner changes, intervening draft edits, failed/cancelled submission and pending recovery prevent rearming. An unconfirmed submission stays paused through later receipt reconciliation; check the request before using Start again. The callback neither focuses another editor nor replays audio. The original preparation overload finishes recording without automatic rearming.
 
-Select **Manage > Configure… > Go** for **AI Dictation**, or use the microphone control's settings action when supported by the host. See [PLUGINS](../../docs/PLUGINS.md) for catalog/package updates.
+The exported 1.2.8 package requires outer package schema 3 and exact host facet `cerebral.desktop.text-entry-submission-lifecycle/1`, backed by the new SDK and Desktop implementation. Earlier hosts reject that outer schema before installation. Existing package schemas 1/2 retain their contract; the inner native manifest remains API 1. Core version 0.2.22 alone does not establish this capability. No new runtime/model or framework-wide rebuild is required.
 
-## Obtain the runtime and model
+## Automatic words and manual recording
 
-The GitHub source tree contains no runtime binaries or model weights. Download external assets only from their official publisher, retain their notices, and use directories you control outside immutable plugin generations.
+Status Start uses the real Main composer. With the acknowledged automatic preference enabled, the default mode recognizes completed phrases after the saved pause duration using the selected offline CPU model, including Parakeet. PCM capture continues while recognition, optional final-phrase grammar and insertion run in order on one consumer. The 1.5-second default pause is preserved; this change does not claim measured microphone latency. Dictation never submits, sends Enter or clicks Send.
 
-| Component | Source and exact artifact |
-|---|---|
-| CPU runtime | [NVIDIA NeMo-Speech.cpp v0.1.0](https://github.com/NVIDIA/NeMo-Speech.cpp/releases/tag/v0.1.0), asset [nemo-speech-0.1.0-windows-x86_64-cpu.zip](https://github.com/NVIDIA/NeMo-Speech.cpp/releases/download/v0.1.0/nemo-speech-0.1.0-windows-x86_64-cpu.zip) |
-| Default model | [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), revision `541d1f99c6b0c3cd0b11a95167540bb8edefd82b`, file [parakeet-tdt-0.6b-v3.q8_0.gguf](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.q8_0.gguf) |
+`LiveWordsWhileSpeaking` is a separate, explicit local preference (default false). When enabled, genuine incremental recognition uses the optional installed Nemotron English model; partial hypotheses may correct earlier tentative words. No grammar request runs per partial. A missing streaming asset refuses only that selected mode before capture. Existing settings without the new preference use completed phrases, with no new asset or dependency required.
 
-The default GGUF is **713,975,456 bytes**, SHA-256:
+Opening the popout never starts recording. Its one-off Record → Stop → Play / edit → Insert flow captures before requiring AI and uses the selected offline model, including the existing Parakeet Q8. A transcription failure preserves one bounded plugin-owned temporary recording for explicit Play. Replacement, discard and disposal remove that owned clip. No system microphone/output preference is silently changed.
 
-~~~text
-e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e
-~~~
+The floating preview displays actual completed phrases in pause mode and actual recognition events in native live-word mode. The same pure WPF changed-span helper used by Main fades new/corrected glyphs together; completed text is never staggered to suggest live decoding. User interaction/reduced animation/high contrast follow the helper's cancellation/degradation behavior. One-off offline results appear together after Stop.
 
-Verify a downloaded file with PowerShell `Get-FileHash -Algorithm SHA256 -LiteralPath <downloaded-file>`; replace the placeholder with your chosen path. The runtime [SOURCE.json](Licensing/NeMo-Speech.cpp-0.1.0/SOURCE.json) records its exact release asset and expected archive size; do not invent a checksum that is not recorded there.
+Effective path resolution fills only empty exact-bundled choices from actual host ProductPaths. Explicit/custom choices and acknowledged settings are preserved; runtime resolution never saves them. Portable settings do not enable native live-word mode or import an asset choice; complete/local settings preserve its explicit preference.
 
-Extract the complete runtime archive, retaining `bin/nemo-speech.exe`, `nemo_speech_asr_c.dll` and all companion DLLs. Select that executable and the GGUF in AI Dictation settings. The executable's directory supplies the native DLL search location. Microsoft Visual C++ components have separate prerequisites/redistribution terms; the NeMo Apache license does not cover them.
+## Completed-phrase bounds and recovery
 
-Alternatively, the host's configured **ToolsDirectory** and **ModelsDirectory** support this layout:
+The plugin-private segmenter uses the existing amplitude threshold (approximately 2% PCM peak), sample-counted quiet time and 200ms of preroll. This is an energy gate, not a new VAD model or a claim of measured noise robustness. Each sample belongs to one phrase. A completed phrase owns its trailing quiet; that tail is not reused as the next phrase's preroll. Deliberate repeated words are preserved without fuzzy text deduplication.
 
-~~~text
-<ToolsDirectory>/AI-Dictation/NeMo-Speech/bin/nemo-speech.exe
-<ToolsDirectory>/AI-Dictation/NeMo-Speech/bin/nemo_speech_asr_c.dll
-<ToolsDirectory>/AI-Dictation/NeMo-Speech/bin/<companion DLLs>
-<ModelsDirectory>/AI-Dictation/parakeet-tdt-0.6b-v3.q8_0.gguf
-~~~
+There is one active decode, at most two waiting completed phrases, at most 30 seconds / 960000 bytes of waiting PCM, and at most 30 seconds per phrase including preroll and its quiet tail. A full queue or a phrase that cannot reach a complete pause within its bound stops capture explicitly. It does not silently drop a phrase, force an unaligned word split, reorder speech or retry audio. The inherited full-run capture cap is two minutes; it drains captured phrases, retains the run audio and shows a persistent recovery notice. Review earlier inserted text / Play, then explicitly Discard the recording before a new Start. Automatic capture is not indefinite.
 
-Use **Find installed runtime and model**, review the resolved fields, and **Save preferences**. These are host-configured resource roots, not instructions to add files inside an installed catalog generation. The resource manifest maps prepared package resources to those roots; a source build alone does not populate them.
+Stop ends capture, flushes the final active phrase once, drains the ordered queue and closes the resident helper. Cancellation, destination interruption or a recognition/insertion failure stops capture and abandons queued writes. The captured run WAV is finalized even when the PCM callback refuses or cancellation interrupts capture. Failed/interrupted run audio remains for explicit Play and Discard; it may contain phrases already inserted, and is never automatically re-transcribed. Pending audio blocks a new Start and submission until deliberate recovery/discard. Successfully applied run and temporary phrase WAVs are removed. Explicit Discard or plugin shutdown removes retained audio; cleanup failures are surfaced.
 
-**Show live words while speaking** is off by default. It requires the separately obtained Nemotron English streaming artifact at `<ModelsDirectory>/AI-Dictation/Nemotron-English/nemotron-speech-streaming-en-0.6b.q8_0.gguf`. That optional asset is not part of this source distribution or the Parakeet license grant. The helper checks its exact size/hash; install it only with its own applicable terms and matching host/package support. Without it, leave live words off and use offline phrase/one-off recognition.
+## Native process and audio boundaries
 
-## Set up the microphone
+`NativeSpeechProvider` is the production factory. Its fixed private `Cerebral.AiDictation.NativeHost.exe` lives in the plugin's `NativeSpeech` subfolder. Ordinary project builds include/copy that helper's executable, assembly, dependency metadata and runtime configuration. It has no listener, service, desktop-control capability or generic command interface. It loads only the selected installed NeMo-Speech CPU SDK through its stable0.1 C ABI.
 
-In AI Dictation settings:
+One owned helper retains the model between automatic phrases. Stop flushes the current stream, then destroys the recognizer and releases the model lease before closing the process. Error/cancellation ends only that owned child's input and drains abandoned output until its natural exit; no kill, name/PID discovery or automatic inference retry occurs. An expired native-call deadline is uncertain and disables a new run until actual exit is confirmed. Native DLLs belong to the process lifetime because the recorded feasibility test exposed a VCOMP/OpenMP crash after dynamic unload. Native libraries never load in Main.
 
-1. Choose **Microphone input** or **Windows default input**, then **Test microphone**. **Refresh inputs** discovers currently available devices.
-2. Set software boost only if needed. The default is **0 dB**; the control allows 0–24 dB. **Automatically normalize quiet recordings** defaults on, using a **5-second** calibration sample. Hardware gain remains a Windows/driver setting.
-3. Choose the runtime/model paths and retain accurate model ID, revision, source and license fields.
-4. **Save preferences** applies edits. **Load saved preferences** reloads central saved values; **Prepare existing local preferences** previews legacy local settings without silently applying them.
+Private framed JSON carries bounded mono16k PCM16 chunks and recognition results. Frames are capped at262144 bytes, audio chunks at6400 bytes, each recording at120 seconds, and result text/bursts at32768 characters. A64-item audio queue stops explicitly if decoding falls behind; it never silently drops or reorders audio. Requests/results carry version and monotonically increasing identifiers. Unknown operations, state conflicts, oversized/truncated input, missing readiness and incompatible SDK identity fail closed. Parent deadlines bound UI waiting; an unresponsive native call remains tracked in its exact helper process without termination or replay.
 
-Default Auto and live words are off, quiet-time detection is **1.5 seconds**, controls are docked, external Windows destinations are off, and grammar correction is off. Saved Auto is not permission to activate the microphone on launch.
+Capture sends processed chunks immediately. Optional normalization measures the initial calibration interval without holding streaming audio; its additional gain applies only to future chunks. Batch one-off calibration preserves its existing whole-calibration behavior. Silence segmentation and decoder endpointing use the saved silence-wait duration. Keeping an offline Parakeet model warm removes repeated process/model creation, but does not make Parakeet support streaming.
 
-## Dictate and review
+## Main and destination ownership
 
-Use **Start/Stop** in the compact microphone control for the Main composer, or **AI Dictate** beside a supported question-answer field. **Auto** explicitly arms phrase-mode capture for the selected destination. It keeps the offline model warm while completed phrases are transcribed in order.
+Main updates require `IDesktopDefaultTextEntryHost.SupportsDraftPresentation`, the exact default entry and current conversation binding. The existing draft compare-and-swap also checks the expected caret/selection and supplies the new selection. Only Completed plus exact predicted text, revision+1 and collapsed caret rebases the owned phrase span. Original selected text is preserved. No-op finals do not create a revision, fade or caret move.
 
-Open the floating controls from the microphone/menu action, or **Ctrl+Alt+D** when that shortcut can be registered. Opening controls does not start capture. One-off **Record**, **Stop**, **Play** and **Insert** let you inspect a recording/transcript before insertion.
+User edits, observed selection/focus changes, binding/lifetime loss and unconfirmed writes stop composition and retain pending words. Already visible tentative words may not be automatically inserted again; their retained review is inspection-only until discarded after checking Main. Earlier confirmed phrases remain. Generic/Windows entries lack atomic draft/range CAS, so only final phrases use their existing checked insertion/readback route. Their genuine partials may appear in the private floating preview, never as fabricated external edits.
 
-Start pins the destination and cursor. Confirmed insertions advance that cursor; user edits, cursor changes, changed chat/field identity or unavailable targets stop further writes. If insertion is unconfirmed, inspect the destination before recovery—do not assume retry is safe. In the controls' options you can opt into eligible Windows text destinations, docking, or grammar correction with an exact existing local `dictation.grammar` helper profile. Unsupported grammar correction preserves the recognized words and reports the limitation.
+External destination access remains a separate acknowledged opt-in for supported same-user, non-elevated plain Edit controls. Focus observations retain one eligible identity without reading text or scanning windows. Start captures that exact destination. A running operation never follows later focus into another app. Existing uncertainty/no-replay and cancellation boundaries remain in force.
 
-Capture is bounded to two minutes. Phrase mode limits pending audio and stops when it cannot safely keep up. Interrupted run audio and one-off recordings can remain for **Play** until discard/shutdown; successfully applied automatic recordings and temporary phrase files are removed. Cleanup failures are reported. Treat the plugin-owned capture directory as sensitive local audio storage.
+## Optional model admission
 
-## Build and troubleshoot
+The proposed English streaming asset is NVIDIA `nemotron-speech-streaming-en-0.6b.q8_0.gguf`, revision `ebe59e5a817142986528bbbee5dba8db7b38ed50`,699872960 bytes, SHA256 `d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d`, under the NVIDIA Open Model License. Its explicit human approval question is pending; nothing downloads it automatically. The native helper verifies its exact bytes/hash through a read lease held throughout use.
 
-From the repository root on Windows:
+Use the existing plugin resource installer with a distinct destination `AI-Dictation/Nemotron-English`, never the parent `AI-Dictation`: that installer replaces each declared destination directory. Keep the existing manual Parakeet and explicit custom settings. The bounded proposal/evidence lives under `build/ReleaseFeatureVerification-20261113/DictationLiveWorking01`.
 
-~~~powershell
-dotnet build examples/Cerebral.AiDictationPlugin/Cerebral.AiDictationPlugin.csproj -c Release
-~~~
+## Evidence levels
 
-The `net10.0-windows` project references current Contracts/Core/Desktop.Plugins/Speech sources and the x64 NativeHost project. It copies the private helper into `NativeSpeech/`, plus manifests and licensing material. This project does not define an alternate binary-SDK selector. Keep the complete package and its resource declarations; see [BUILD](../../docs/BUILD.md).
+Recorded native probe02 used existing SDK0.1.0/Parakeet, a public four-second JFK fixture and two restricted CPU threads. Two decodes completed in roughly974ms/771ms on one recognizer; offline-only streaming refusal and orderly process exit were observed. This is one native feasibility test, not actual new-model streaming, microphone latency, sustained reliability or quality evidence.
 
-A missing-helper error needs a coherent package repair/update. Missing-native-SDK errors require the complete matching runtime, not just `nemo-speech.exe`. A zero meter needs microphone/device/privacy investigation before raising gain. Missing model or unavailable live words is not fixed by loading a chat model. Source-preview build instructions do not establish microphone, native-runtime or model execution on your machine.
-
-## License and source notes
-
-First-party code uses the [Pegasus Community License 1.0](../../LICENSE). Preserve [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), the complete [NeMo license/vendor tree](Licensing/NeMo-Speech.cpp-0.1.0/LICENSE), and Parakeet's [CC BY 4.0 license](Licensing/Parakeet-TDT-0.6b-v3/LICENSE.txt), [attribution](Licensing/Parakeet-TDT-0.6b-v3/ATTRIBUTION.txt) and [model card](Licensing/Parakeet-TDT-0.6b-v3/MODEL-CARD.md). External model and Microsoft runtime rights remain separate.
-
-[AiDictationSettings.cs](AiDictationSettings.cs) defines defaults/resource lookup; [AiDictationPlugin.cs](AiDictationPlugin.cs) defines settings and capture setup; [NativeSpeechProvider.cs](NativeSpeechProvider.cs) defines helper/runtime admission; [DictationReviewView.cs](DictationReviewView.cs) defines review/options.
+The successor focused suite uses deterministic PCM/capture/providers and unshown WPF to check capture during delayed recognition, grammar and insertion, exact phrase boundaries/order, preroll, backlog/long-speech bounds, Stop/cancellation, destination conflicts, uncertain-write no-replay, separate native admission and one-off controls. Fake passes must be reported as deterministic/unit evidence. The prior real recorded IPC result is consumed and is not rerun for this successor. New model performance, audio devices, native windows, external typing and deployment require their own actual evidence.

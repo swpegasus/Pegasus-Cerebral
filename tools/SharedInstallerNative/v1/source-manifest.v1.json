@@ -1,0 +1,222 @@
+{
+  "contract": "pegasus.cerebral.native-bootstrap-source",
+  "version": 1,
+  "state": "in-progress-source-adaptation-unqualified",
+  "upstream": "Pegasus-Cortex local in-progress native/build source",
+  "license": "LICENSE",
+  "closedNames": [
+    "BootstrapMain.cpp",
+    "ChildLaunch.cpp",
+    "ChildLaunch.h",
+    "ProtectedStage.cpp",
+    "ProtectedStage.h",
+    "ResourceFile.cpp",
+    "ResourceFile.h",
+    "GuardFrame.cpp",
+    "GuardFrame.h",
+    "PegasusBootstrapGuard.cpp",
+    "PegasusBootstrapGuard.def",
+    "PegasusInstallerBootstrap.vcxproj",
+    "PegasusBootstrapGuard.vcxproj",
+    "New-PegasusManagedGuardHeader.ps1",
+    "New-PegasusBootstrapResources.ps1",
+    "LICENSE",
+    "PROVENANCE.md",
+    "OwnedBuildProcess.cs",
+    "OwnedBuildJob.cs",
+    "RetainedBuildInputs.cs",
+    "RetainedWindowsPath.cs",
+    "source-manifest.v1.json"
+  ],
+  "files": [
+    {
+      "path": "BootstrapMain.cpp",
+      "upstreamPath": "tools/windows-installer/native/BootstrapMain.cpp",
+      "upstreamBytes": 3052,
+      "upstreamSha256": "82ca74ae1d6e9cf7fcd8ca9b1a82d0ef5b1c514ee51154ef10d931cdde934c5a",
+      "bytes": 3052,
+      "sha256": "82ca74ae1d6e9cf7fcd8ca9b1a82d0ef5b1c514ee51154ef10d931cdde934c5a",
+      "modified": false
+    },
+    {
+      "path": "ChildLaunch.cpp",
+      "upstreamPath": "tools/windows-installer/native/ChildLaunch.cpp",
+      "upstreamBytes": 4837,
+      "upstreamSha256": "181394e11b139ba26c05866e8493e927ad665059b181083298a5d1e0ed297e8d",
+      "bytes": 4837,
+      "sha256": "181394e11b139ba26c05866e8493e927ad665059b181083298a5d1e0ed297e8d",
+      "modified": false
+    },
+    {
+      "path": "ChildLaunch.h",
+      "upstreamPath": "tools/windows-installer/native/ChildLaunch.h",
+      "upstreamBytes": 363,
+      "upstreamSha256": "e902a2986dc8d224bd460f7da8748b5fd76c6e6abaa49411f4b32ac7bd629dbe",
+      "bytes": 363,
+      "sha256": "e902a2986dc8d224bd460f7da8748b5fd76c6e6abaa49411f4b32ac7bd629dbe",
+      "modified": false
+    },
+    {
+      "path": "ProtectedStage.cpp",
+      "upstreamPath": "tools/windows-installer/native/ProtectedStage.cpp",
+      "upstreamBytes": 11192,
+      "upstreamSha256": "7c1564d7997c8976150bc8c5b3377f5a3c015940aab45ff9f6040eae0d8acd93",
+      "bytes": 11437,
+      "sha256": "66af9616d91f72beeb541a3721ce25045439b44e1460f1d7fb50aa739103eda3",
+      "modified": true
+    },
+    {
+      "path": "ProtectedStage.h",
+      "upstreamPath": "tools/windows-installer/native/ProtectedStage.h",
+      "upstreamBytes": 1057,
+      "upstreamSha256": "a178c560c907b5558d3f7df84b45ed8784669eb6d5ce5113882e854e27ba6ecf",
+      "bytes": 1057,
+      "sha256": "a178c560c907b5558d3f7df84b45ed8784669eb6d5ce5113882e854e27ba6ecf",
+      "modified": false
+    },
+    {
+      "path": "ResourceFile.cpp",
+      "upstreamPath": "tools/windows-installer/native/ResourceFile.cpp",
+      "upstreamBytes": 8457,
+      "upstreamSha256": "378bad4b59f9f9cfb2da6644a26641b1ec3254662036903ca2a3ebf934ec4f8f",
+      "bytes": 8457,
+      "sha256": "378bad4b59f9f9cfb2da6644a26641b1ec3254662036903ca2a3ebf934ec4f8f",
+      "modified": false
+    },
+    {
+      "path": "ResourceFile.h",
+      "upstreamPath": "tools/windows-installer/native/ResourceFile.h",
+      "upstreamBytes": 664,
+      "upstreamSha256": "2ba68d037717b63317e7fc9f2b0b5a48bc81520f290bbb333ff193389576ef26",
+      "bytes": 664,
+      "sha256": "2ba68d037717b63317e7fc9f2b0b5a48bc81520f290bbb333ff193389576ef26",
+      "modified": false
+    },
+    {
+      "path": "GuardFrame.cpp",
+      "upstreamPath": "tools/windows-installer/native/GuardFrame.cpp",
+      "upstreamBytes": 5705,
+      "upstreamSha256": "8fe00c14fb264d6f6241c47ca1f5674b895316896155765817085d47f1725755",
+      "bytes": 5705,
+      "sha256": "8fe00c14fb264d6f6241c47ca1f5674b895316896155765817085d47f1725755",
+      "modified": false
+    },
+    {
+      "path": "GuardFrame.h",
+      "upstreamPath": "tools/windows-installer/native/GuardFrame.h",
+      "upstreamBytes": 885,
+      "upstreamSha256": "0acc385486c993b3197b0113c76944732596ca38e8bcd8920f77f537cd1291ef",
+      "bytes": 885,
+      "sha256": "0acc385486c993b3197b0113c76944732596ca38e8bcd8920f77f537cd1291ef",
+      "modified": false
+    },
+    {
+      "path": "PegasusBootstrapGuard.cpp",
+      "upstreamPath": "tools/windows-installer/native/PegasusBootstrapGuard.cpp",
+      "upstreamBytes": 26685,
+      "upstreamSha256": "bccf0fdbfe531d8d00d8cd604155b36620e153589a957f9e540b1e80a976b6e3",
+      "bytes": 20665,
+      "sha256": "610b8f1d11a8e9b3f647dee1a76236da36226c0552969c01a0268d3b13eff2ec",
+      "modified": true
+    },
+    {
+      "path": "PegasusBootstrapGuard.def",
+      "upstreamPath": "tools/windows-installer/native/PegasusBootstrapGuard.def",
+      "upstreamBytes": 81,
+      "upstreamSha256": "5d583495294b4dc7a64d1f5b3e2b3df0011100da145bd983a5cc6ec0d1e0bd97",
+      "bytes": 43,
+      "sha256": "9ff7453a688cb279a76cfe6d826dddd845184b57faf77d584454936ab69fdafe",
+      "modified": true
+    },
+    {
+      "path": "PegasusInstallerBootstrap.vcxproj",
+      "upstreamPath": "tools/windows-installer/native/PegasusInstallerBootstrap.vcxproj",
+      "upstreamBytes": 3284,
+      "upstreamSha256": "1b7675896f97d5cd0bb73132846cc528d2f1f28613ae113a8399814bfc87cfe1",
+      "bytes": 3626,
+      "sha256": "05f54244fa249634dcadbc9bd11ee6891cd08d88d748764fceb72692d6ab20ff",
+      "modified": true
+    },
+    {
+      "path": "PegasusBootstrapGuard.vcxproj",
+      "upstreamPath": "tools/windows-installer/native/PegasusBootstrapGuard.vcxproj",
+      "upstreamBytes": 2731,
+      "upstreamSha256": "e51717261ce43944f9fc1ceac0faf5df08951447a518b5834a30b9a4b74d3a22",
+      "bytes": 2921,
+      "sha256": "a3b38ed504995855dcb6127766b02fa8b9c647a1e7b9713a5aa3240b2a2f00d4",
+      "modified": true
+    },
+    {
+      "path": "New-PegasusManagedGuardHeader.ps1",
+      "upstreamPath": "tools/windows-installer/New-PegasusManagedGuardHeader.ps1",
+      "upstreamBytes": 1857,
+      "upstreamSha256": "aebad3844b8a8882e5d7f933a1ad1a8edc4ddd0513e46c4d6d471c4b22084413",
+      "bytes": 2164,
+      "sha256": "72da50500bf7def73733ac3a815287a0f3751c1e31dd57721789d3f90da2354e",
+      "modified": true
+    },
+    {
+      "path": "New-PegasusBootstrapResources.ps1",
+      "upstreamPath": "tools/windows-installer/New-PegasusBootstrapResources.ps1",
+      "upstreamBytes": 4391,
+      "upstreamSha256": "2a832913ccd3cfbd66608fc905ebb7d2d9d7fff22e03d02fd8592e516f789379",
+      "bytes": 4676,
+      "sha256": "a00b5fdc8741bf800b3ea64cfa57fef92b48af62055fcfa8df0f453c7f46418b",
+      "modified": true
+    },
+    {
+      "path": "LICENSE",
+      "upstreamPath": "LICENSE",
+      "upstreamBytes": 7542,
+      "upstreamSha256": "76027215e58af369a72f8b6087caa732c3ae79032fce15468f4f23244d11f3b7",
+      "bytes": 7542,
+      "sha256": "76027215e58af369a72f8b6087caa732c3ae79032fce15468f4f23244d11f3b7",
+      "modified": false
+    },
+    {
+      "path": "PROVENANCE.md",
+      "upstreamPath": null,
+      "upstreamBytes": null,
+      "upstreamSha256": null,
+      "bytes": 9147,
+      "sha256": "5d3b2146725eb6875c5fe65bd97448e0cf3cdeaac6f7b1d16603948c610d3986",
+      "modified": true
+    },
+    {
+      "path": "OwnedBuildProcess.cs",
+      "upstreamPath": "tools/windows-installer/shared/OwnedBuildProcess.cs",
+      "upstreamBytes": 27282,
+      "upstreamSha256": "ea10d65499ca4b1bceea9803f6550de194bfe37e87611af4a7e1c0eb9c93af5b",
+      "bytes": 28047,
+      "sha256": "f2e7b9b8c00d5438c54faf25204f72fab20a8577630434495efb24e3e1088a41",
+      "modified": true
+    },
+    {
+      "path": "OwnedBuildJob.cs",
+      "upstreamPath": "tools/windows-installer/shared/OwnedBuildJob.cs",
+      "upstreamBytes": 9898,
+      "upstreamSha256": "2d274fc1774477c6262a9bd7810dd84ef9d7e239a328187237b03f7902492df3",
+      "bytes": 9832,
+      "sha256": "f0f5dffd63c30a3faa50b694c17141e27c542eabf1b00ff8b3abef5cf6de528d",
+      "modified": true
+    },
+    {
+      "path": "RetainedBuildInputs.cs",
+      "upstreamPath": "tools/windows-installer/shared/RetainedBuildInputs.cs",
+      "upstreamBytes": 7870,
+      "upstreamSha256": "0305db601d39dcb91d7abe9c873d52a187a6e043c8a0e0032ee73073cbc1527c",
+      "bytes": 7971,
+      "sha256": "34ea0d954c58386b39bd84be8957fdab3b6df2e483bbe32197bf7276b47cdb69",
+      "modified": true
+    },
+    {
+      "path": "RetainedWindowsPath.cs",
+      "upstreamPath": "tools/windows-installer/shared/RetainedWindowsPath.cs",
+      "upstreamBytes": 6383,
+      "upstreamSha256": "20b61d34dc895e87cec3b656f5ae34a3536045b97057debfd465a58c4d5478bd",
+      "bytes": 6450,
+      "sha256": "db8724b2cd416cb309b392fb51c96d8231c3142fbc6de57bd9def0571452941f",
+      "modified": true
+    }
+  ]
+}

@@ -11,7 +11,7 @@ namespace Cerebral.Worker.Tests;
 internal static class ProgrammingReadProjectionFixture
 {
     internal const string Sha256 = "d67a6caa85932acdb8a4dfc75d088ee9504245ae81c63f4d5ff84d3464956410";
-    private const string RecordedPath = @"C:\Development\Pegasus-Cerebral\build\Plugins\SettingsPresets\AutonomousTextMetrics\Service\GeneratedServicePlugin.cs";
+    private const string RecordedPath = @"C:\CodexProjects\Pegasus Cerebral\build\Plugins\SettingsPresets\AutonomousTextMetrics\Service\GeneratedServicePlugin.cs";
     internal const string Source = """
 using System;
 using System.Buffers;

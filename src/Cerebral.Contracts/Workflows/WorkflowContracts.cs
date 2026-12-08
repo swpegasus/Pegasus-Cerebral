@@ -19,7 +19,7 @@ public enum WorkflowStatus { Queued, Running, Waiting, Cancelling, Completed, Fa
 [JsonConverter(typeof(JsonStringEnumConverter<WorkflowEffectState>))]
 public enum WorkflowEffectState { Prepared, Dispatched, Succeeded, Failed, Cancelled, Unknown, RejectedBeforeDispatch }
 [JsonConverter(typeof(JsonStringEnumConverter<WorkflowSignalKind>))]
-public enum WorkflowSignalKind { Start, Answers, EffectResult, DependencyResults, PreparedRejected }
+public enum WorkflowSignalKind { Start, Answers, EffectResult, DependencyResults, PreparedRejected, OwnerMessage }
 [JsonConverter(typeof(JsonStringEnumConverter<WorkflowReplayPolicy>))]
 public enum WorkflowReplayPolicy { Never, Idempotent }
 
@@ -76,6 +76,9 @@ public sealed record WorkflowSubmission(string RequestId, string ConversationId,
 {
     /// <summary>Host-frozen project binding. Input project labels never grant project access.</summary>
     public string? ProjectId { get; init; }
+    /// <summary>Host-admitted exact assignment coordinates. Preset names and workflow Input cannot populate this binding.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Cerebral.Contracts.Collaboration.CerebralAgentTaskBinding? AgentTaskBinding { get; init; }
     /// <summary>Host-owned delegation lineage. Transport input cannot assign a parent or borrow its context.</summary>
     public string? ParentRunId { get; init; }
     /// <summary>Host-frozen owner policy only; arbitrary plugin settings and credentials are excluded.</summary>
@@ -106,6 +109,9 @@ public sealed record WorkflowSubmission(string RequestId, string ConversationId,
     /// from workflow input and must be consumed atomically with this run's admission.
     /// </summary>
     public string? ConversationCompactionRequestId { get; init; }
+    /// <summary>Engine-created first-effect identity. Ordinary submission may never supply it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkflowInitialHostOperationMarker? InitialHostOperation { get; init; }
 }
 
 /// <summary>Structural validation and ownership isolation only. This does not authorize reference access.</summary>
@@ -172,6 +178,10 @@ public sealed record WorkflowEffect(string Id, string CommandId, int CommandVers
 {
     public int ReservedExecutionMilliseconds { get; init; }
     public string? FailureBudgetKey { get; init; }
+    /// <summary>Original host-captured code and resume binding. Only an opted-in command's
+    /// first dispatch writes it; ordinary effect serialization stays unchanged.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkflowCommandOriginalBinding? ContinuationBinding { get; init; }
 }
 
 /// <summary>Immutable persisted snapshot. The store freezes nested collections/JSON on admission.</summary>
@@ -184,6 +194,26 @@ public sealed record WorkflowRun
     public JsonElement State { get; init; } = WorkflowContract.EmptyObject;
     public WorkflowSignal Signal { get; init; } = new(WorkflowSignalKind.Start, WorkflowContract.EmptyObject);
     public IReadOnlyList<WorkflowSteeringEntry> Steering { get; init; } = [];
+    /// <summary>Durable identities for bounded owner messages while an exact child barrier is active.</summary>
+    public IReadOnlyList<WorkflowOwnerMessageEntry> OwnerMessages { get; init; } = [];
+    /// <summary>Retained admission identities for this run's lifetime. Results remain in the
+    /// existing effect-result table; the entries never contain command arguments or output.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<WorkflowHostCommandEntry>? HostCommands { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkflowPendingHostCommand? PendingHostCommand { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkflowPendingPreparedCommand? PendingPreparedCommand { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<WorkflowCommandFrame>? ContinuationFrames { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkflowContinuationAccounting? ContinuationAccounting { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<WorkflowContinuationWaiter>? ContinuationWaiters { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ContinuationReviewRequested { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WorkflowPendingContinuationTarget? PendingContinuationTarget { get; init; }
     public WorkflowQuestionSet? Questions { get; init; }
     /// <summary>Only the engine may set this exact local-child answer binding.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -215,13 +245,21 @@ public sealed record WorkflowSignal(WorkflowSignalKind Kind, JsonElement Data);
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
 [JsonDerivedType(typeof(AskWorkflowQuestions), "questions")]
 [JsonDerivedType(typeof(InvokeWorkflowCommand), "command")]
+[JsonDerivedType(typeof(PrepareWorkflowCommand), "prepared-command")]
 [JsonDerivedType(typeof(CompleteWorkflow), "complete")]
 [JsonDerivedType(typeof(WaitForWorkflowRuns), "children")]
+[JsonDerivedType(typeof(ReplyWhileWaiting), "owner-reply")]
 public abstract record WorkflowAction;
 public sealed record AskWorkflowQuestions(IReadOnlyList<WorkflowQuestion> Fields) : WorkflowAction;
 public sealed record InvokeWorkflowCommand(string CommandId, int CommandVersion, JsonElement Arguments) : WorkflowAction;
+/// <summary>An untrusted request for a host-resolved registered command. The host derives
+/// the source identity, reviews the operation, and commits the actual target or refuses.</summary>
+public sealed record PrepareWorkflowCommand(string PreparationKind, int PreparationVersion,
+    JsonElement Request) : WorkflowAction;
 public sealed record CompleteWorkflow(JsonElement Result, bool Success = true, string? Error = null) : WorkflowAction;
 public sealed record WaitForWorkflowRuns(IReadOnlyList<string> RunIds) : WorkflowAction;
+/// <summary>One nonterminal owner reply; Error records a confirmed failure without claiming an answer.</summary>
+public sealed record ReplyWhileWaiting(string RequestId, string? Text, string? Error = null) : WorkflowAction;
 public sealed record WorkflowStep(JsonElement State, WorkflowAction Next);
 
 /// <summary>Pure transition; effects are performed only after the Engine commits an intent.</summary>

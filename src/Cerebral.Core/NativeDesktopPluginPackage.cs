@@ -8,6 +8,7 @@ using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Buffers.Binary;
 using System.Text;
+using Cerebral.Contracts.Plugins;
 
 namespace Cerebral.Core;
 
@@ -30,6 +31,7 @@ public static class NativeDesktopPluginPackage
     [.. Version1Fields, "dependencies"];
     private static readonly HashSet<string> Version3Fields =
     [.. Version2Fields, "defaultEnabled", "exclusiveGroup", "exclusivePriority"];
+    private static readonly HashSet<string> Version4Fields = [.. Version3Fields, "requiredHostFacets"];
     private const int MaximumConstructorMethods = 256;
     private const int MaximumMethodIlBytes = 1_048_576;
     private const int MaximumConstructorInstructions = 65_536;
@@ -40,7 +42,13 @@ public static class NativeDesktopPluginPackage
         .GroupBy(opcode => unchecked((ushort)opcode.Value))
         .ToDictionary(group => group.Key, group => group.First().OperandType);
 
-    public static NativeDesktopPluginIdentity Inspect(string manifestPath)
+    // Keep this ABI and ceiling: an old Desktop with a new Core must still reject schema four.
+    public static NativeDesktopPluginIdentity Inspect(string manifestPath) => InspectCore(manifestPath, 3);
+
+    /// <summary>Structural inspection only; the runtime must independently admit actual host facets before loading code.</summary>
+    public static NativeDesktopPluginIdentity InspectWithHostFacetRequirements(string manifestPath) => InspectCore(manifestPath, 4);
+
+    private static NativeDesktopPluginIdentity InspectCore(string manifestPath, int maximumSchema)
     {
         var path = Path.GetFullPath(manifestPath);
         if (!Path.GetFileName(path).Equals(ManifestFileName, StringComparison.OrdinalIgnoreCase))
@@ -54,15 +62,18 @@ public static class NativeDesktopPluginPackage
         var properties = root.EnumerateObject().ToArray();
         if (properties.Select(x => x.Name).Distinct(StringComparer.Ordinal).Count() != properties.Length ||
             !root.TryGetProperty("schemaVersion", out var schemaValue) || schemaValue.ValueKind != JsonValueKind.Number ||
-            !schemaValue.TryGetInt32(out var schema) || schema is not (1 or 2 or 3))
+            !schemaValue.TryGetInt32(out var schema) || schema < 1 || schema > maximumSchema)
             throw new InvalidDataException("The native plugin manifest requires a supported schemaVersion. Version 1 defines identity and entrypoint fields; version 2 adds dependencies; version 3 adds bundled default and exclusive-provider fields.");
-        var expectedFields = schema switch { 1 => Version1Fields, 2 => Version2Fields, _ => Version3Fields };
-        if (!properties.Select(x => x.Name).ToHashSet(StringComparer.Ordinal).SetEquals(expectedFields))
+        var expectedFields = schema switch { 1 => Version1Fields, 2 => Version2Fields, 3 => Version3Fields, _ => Version4Fields };
+        var fieldsWithoutFeatures = properties.Where(x => schema != 4 || x.Name != "featureRequirements")
+            .Select(x => x.Name).ToHashSet(StringComparer.Ordinal);
+        if (!fieldsWithoutFeatures.SetEquals(expectedFields))
             throw new InvalidDataException(schema switch
             {
                 1 => "The native plugin manifest must contain exactly these version 1 fields once each: schemaVersion, contract, apiVersion, id, name, version, description, assembly, entryType. Do not invent panel fields. Edit the source desktop-plugin.json and rebuild; do not edit bin or obj output directly.",
                 2 => "The native plugin manifest must contain exactly the version 1 fields plus dependencies for schema version 2. Do not invent package or panel fields.",
-                _ => "The native plugin manifest must contain exactly the version 2 fields plus defaultEnabled, exclusiveGroup, and exclusivePriority for schema version 3."
+                3 => "The native plugin manifest must contain exactly the version 2 fields plus defaultEnabled, exclusiveGroup, and exclusivePriority for schema version 3.",
+                _ => "The native plugin schema four manifest must contain the schema three fields plus requiredHostFacets."
             });
 
         var api = Integer(root, "apiVersion");
@@ -81,14 +92,33 @@ public static class NativeDesktopPluginPackage
             throw new InvalidDataException("The adjacent native plugin assembly is missing or is not a DLL. Present the desktop-plugin.json copied beside the built DLL.");
         RejectLinks(assemblyPath);
         var dependencies = schema >= 2 ? Dependencies(root.GetProperty("dependencies")) : [];
-        var defaultEnabled = schema == 3 ? Boolean(root, "defaultEnabled") : true;
-        var exclusiveGroup = schema == 3 ? Text(root, "exclusiveGroup") : null;
-        var exclusivePriority = schema == 3 ? Integer(root, "exclusivePriority") : 0;
+        var defaultEnabled = schema >= 3 ? Boolean(root, "defaultEnabled") : true;
+        var exclusiveGroup = schema >= 3 ? Text(root, "exclusiveGroup") : null;
+        var exclusivePriority = schema >= 3 ? Integer(root, "exclusivePriority") : 0;
         if (exclusiveGroup is not null) ValidateId(exclusiveGroup);
         if (exclusivePriority is < 0 or > 1000)
             throw new InvalidDataException("Native plugin exclusivePriority must be between 0 and 1000.");
+        var requiredFacets = schema == 4 ? ReadRequiredHostFacets(root.GetProperty("requiredHostFacets")) : null;
+        var features = schema == 4 && root.TryGetProperty("featureRequirements", out var rawFeatures)
+            ? PluginFeatureRequirementsPolicy.Read(rawFeatures) : null;
+        PluginFeatureRequirementsPolicy.RequireManifestFacet(schema, 4, features, requiredFacets);
         return new(schema, id, name, version, description, assembly, entryType, assemblyPath, dependencies,
-            defaultEnabled, exclusiveGroup, exclusivePriority);
+            defaultEnabled, exclusiveGroup, exclusivePriority)
+        { RequiredHostFacets = requiredFacets, FeatureRequirements = features };
+    }
+
+    private static IReadOnlyList<string> ReadRequiredHostFacets(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() is < 1 or > 8)
+            throw new InvalidDataException("requiredHostFacets must declare one to eight supported host facets.");
+        var facets = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in value.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String || item.GetString() is not (PluginDependencyAvailabilityContract.HostFacet or "cerebral.desktop.text-entry-submission-lifecycle/1" or PluginFeatureContractV1.RequiredHostFacet or "plugin-feature-input-snapshots/1") ||
+                !facets.Add(item.GetString()!))
+                throw new InvalidDataException("A required native host facet is unsupported or duplicated.");
+        }
+        return Array.AsReadOnly(facets.Order(StringComparer.Ordinal).ToArray());
     }
 
     public static void ValidateId(string id)
@@ -102,10 +132,15 @@ public static class NativeDesktopPluginPackage
 
     /// <summary>Content identity for the exact admitted package file set. Relative names and bytes
     /// participate; source/installation paths, timestamps, and executable plugin code do not.</summary>
-    public static string ComputeFingerprint(string manifestPath)
+    public static string ComputeFingerprint(string manifestPath) => ComputeFingerprint(manifestPath, CancellationToken.None);
+
+    /// <summary>Cooperative cancellation between bounded reads; it cannot hard-abort a blocked OS read.</summary>
+    public static string ComputeFingerprint(string manifestPath, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var path = Path.GetFullPath(manifestPath);
-        _ = Inspect(path);
+        // Hashing is metadata-only, never a host admission decision. The files-v1 domain is unchanged.
+        _ = InspectWithHostFacetRequirements(path);
         var root = Path.GetDirectoryName(path)!;
         using var fingerprint = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         fingerprint.AppendData("pegasus.cerebral.native-desktop-package\0files-v1\0"u8);
@@ -113,12 +148,15 @@ public static class NativeDesktopPluginPackage
         var files = EnumeratePackageFiles(root).Select(file =>
             (Path: file, Name: Path.GetRelativePath(root, file).Replace('\\', '/')))
             .OrderBy(file => file.Name, StringComparer.Ordinal).ToArray();
+        cancellationToken.ThrowIfCancellationRequested();
         if (files.Select(file => file.Name).Distinct(StringComparer.Ordinal).Count() != files.Length)
             throw new InvalidDataException("The native plugin package contains ambiguous normalized relative filenames.");
         BinaryPrimitives.WriteInt64LittleEndian(number, files.Length); fingerprint.AppendData(number);
         long bytes = 0;
+        var buffer = new byte[64 * 1024];
         foreach (var file in files)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             RejectLinks(file.Path);
             var name = Encoding.UTF8.GetBytes(file.Name);
             BinaryPrimitives.WriteInt64LittleEndian(number, name.Length); fingerprint.AppendData(number);
@@ -129,10 +167,23 @@ public static class NativeDesktopPluginPackage
             if (bytes > MaximumExpandedBytes)
                 throw new IOException("The native plugin package grew beyond its admitted byte limit while being fingerprinted.");
             BinaryPrimitives.WriteInt64LittleEndian(number, length); fingerprint.AppendData(number);
-            fingerprint.AppendData(SHA256.HashData(input));
-            if (input.Length != length)
+            using var fileHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            long copied = 0;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var count = input.Read(buffer, 0, buffer.Length);
+                if (count == 0) break;
+                copied = checked(copied + count);
+                if (copied > length) throw new IOException("The native plugin package grew during fingerprinting.");
+                fileHash.AppendData(buffer, 0, count);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            fingerprint.AppendData(fileHash.GetHashAndReset());
+            if (input.Length != length || copied != length)
                 throw new IOException("The native plugin package changed while being fingerprinted. Rebuild and review it again.");
         }
+        cancellationToken.ThrowIfCancellationRequested();
         return Convert.ToHexString(fingerprint.GetHashAndReset()).ToLowerInvariant();
     }
 
@@ -640,4 +691,10 @@ public static class NativeDesktopPluginPackage
 
 public sealed record NativeDesktopPluginIdentity(int SchemaVersion, string Id, string Name, string Version, string Description,
     string Assembly, string EntryType, string AssemblyPath, IReadOnlyList<PluginDependencyDeclaration> Dependencies,
-    bool DefaultEnabled, string? ExclusiveGroup, int ExclusivePriority);
+    bool DefaultEnabled, string? ExclusiveGroup, int ExclusivePriority)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? RequiredHostFacets { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<PluginFeatureRequirementV1>? FeatureRequirements { get; init; }
+}

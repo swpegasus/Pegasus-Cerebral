@@ -67,18 +67,23 @@ public sealed partial class ConversationAgentHarness
             throw new ArgumentException("Accepted local generation uses its explicit visible-token choice; response share must be absent.");
     }
 
-    private static int ConversationCommandVersion(HarnessState state, string command) =>
-        command == Compact && state.Phase == "compact" && state.TaskBudget is not null ? 2 :
-        command == Generate && state.Phase == "model" && state.TaskBudget is not null ? 4 :
-        command == Generate && state.Phase == "model" && state.LocalGenerationV2 is not null ? 2 :
-        command == Generate && state.Phase == "model" && state.ReasoningAdjustment is not null ? 3 :
-        command == Catalog && state.ToolCatalogPage is not null ? 2 : 1;
+    private static int ConversationCommandVersion(HarnessState state, string command)
+    {
+        if (command == Generate && state.Phase == "model" && state.StructuredRejectionRepair is not null &&
+            state.PendingOwnerReplyRequestId is null && state.TaskBudget is null)
+            throw new ArgumentException("Structured-rejection repair requires the accepted task budget policy.");
+        return command == Compact && state.Phase == "compact" && state.TaskBudget is not null ? 2 :
+            command == Generate && state.Phase == "model" && state.TaskBudget is not null ? TaskBudgetCommandVersion(state) :
+            command == Generate && state.Phase == "model" && state.LocalGenerationV2 is not null ? 2 :
+            command == Generate && state.Phase == "model" && state.ReasoningAdjustment is not null ? 3 :
+            command == Catalog && state.ToolCatalogPage is not null ? 2 : 1;
+    }
 
     private static bool ConversationEffectVersion(HarnessState state, WorkflowEffect effect) =>
         effect.CommandId == Compact && state.Phase == "compact"
             ? TaskBudgetCompactionEffectVersion(state, effect) :
         effect.CommandId == Generate && state.Phase == "model" && state.TaskBudget is not null
-            ? effect.CommandVersion == 4 :
+            ? effect.CommandVersion == TaskBudgetCommandVersion(state) :
         effect.CommandId == Generate && state.Phase == "model" && state.LocalGenerationV2 is not null
             ? effect.CommandVersion == 2 :
         effect.CommandId == Generate && state.Phase == "model" && state.ReasoningAdjustment is not null

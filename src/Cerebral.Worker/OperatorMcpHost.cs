@@ -18,12 +18,17 @@ public static class OperatorMcpHost
 
     public static async Task<int> RunInstalledAsync(string[] args, CancellationToken token = default,
         IEnumerable<OperatorMcpOperation>? additionalOperations = null)
+        => await RunInstalledWithAdmissionAsync(args, token, additionalOperations, beforeCapture: null).ConfigureAwait(false);
+
+    internal static async Task<int> RunInstalledWithAdmissionAsync(string[] args, CancellationToken token,
+        IEnumerable<OperatorMcpOperation>? additionalOperations, Action? beforeCapture)
     {
         try
         {
             var launch = ParseLaunch(args);
+            beforeCapture?.Invoke();
             OperatorMcpDesktopTransport? desktops = launch.Bindings.Count == 0 ? null : new(launch.Bindings);
-            using var registry = OperatorMcpRegistry.ForInstalledWorker(desktops is null ? null : desktops.CallAsync, additionalOperations);
+            using var registry = OperatorMcpRegistry.ForInstalledOwner(desktops is null ? null : desktops.CallAsync, additionalOperations);
             return await RunAsync(registry, Console.In, Console.Out, launch.MaximumConcurrent, token).ConfigureAwait(false);
         }
         catch (Exception error) when (error is ArgumentException or IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException or NotSupportedException)

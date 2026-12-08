@@ -3,6 +3,7 @@ using Cerebral.Client;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Collaboration;
 using Cerebral.Contracts.Workflows;
+using Cerebral.Conversation;
 using Cerebral.Core;
 using Cerebral.Engine.Persistence;
 using Cerebral.Tools;
@@ -40,6 +41,7 @@ public static class CollaborationTaskTests
                     "event journal initializes the collaboration schema before checkpoint source-map adoption");
             }
             CheckSchemaFiveUpgrade(root, Check);
+            CheckOwnedEditionAdmission(root, Check);
 
             var gateway = new FakeGateway(
                 new ConversationSummary("source-a", "Source", "lead", "project-a", "source-turn", WorkflowStatus.Completed, DateTimeOffset.UtcNow),
@@ -393,6 +395,108 @@ public static class CollaborationTaskTests
         {
             try { Directory.Delete(root, true); } catch { }
         }
+    }
+
+    private static void CheckOwnedEditionAdmission(string root, Action<bool, string> check)
+    {
+        static bool Refuses(Action action)
+        { try { action(); return false; } catch (UnauthorizedAccessException) { return true; } }
+        static JsonElement J<T>(T value) => JsonSerializer.SerializeToElement(value);
+        static WorkflowSubmission Main(string id, string version) => new(id, "source-" + id, "lead",
+            ConversationWorkflowContract.DefinitionId, version, "Coordinate one bounded task.",
+            null, J(new { }), J(new { }), Caller: new(EventActorKind.User, "owner"))
+            { ProjectId = "owned-project" };
+        static ConversationSummary Summary(WorkflowRun run) => new(run.Submission.ConversationId,
+            "Source", run.Submission.ProfileId, run.Submission.ProjectId, run.Id,
+            run.Status, DateTimeOffset.UtcNow);
+        static ConversationSummary Target(string id) => new(id, "Coordinator", "lead", "owned-project",
+            "", WorkflowStatus.Queued, DateTimeOffset.UtcNow);
+        static WorkflowSubmission Attempt(CollaborationTask task, string version) => new(task.AttemptId,
+            task.Request.TargetConversationId, task.TargetProfileId, ConversationWorkflowContract.DefinitionId,
+            version, task.Request.Instruction, null, J(new { }), J(new { }),
+            Caller: new(EventActorKind.Service, "cerebral.collaboration"))
+            { ProjectId = task.TargetProjectId };
+
+        var journal = new EventJournal(Path.Combine(root, "owned-edition-admission.db"));
+        var workflows = new WorkflowStore(journal);
+        var collaboration = new CollaborationStore(journal);
+        var communication = new ConversationCommunicationStore(journal);
+        var repair = ConversationAgentHarness.StructuredRejectionRepairVersion;
+        var builtIn = ConversationWorkflowContract.DefinitionVersion;
+
+        (WorkflowRun Source, CollaborationTask Task, ConversationSummary Target) Prepare(
+            string name, string sourceVersion, string? sourceRunId = null)
+        {
+            var source = workflows.Submit(Main(name, sourceVersion));
+            var target = Target("target-" + name);
+            collaboration.RegisterOwnedCoordinator(source.Id, target.Id, target.ProfileId);
+            var task = collaboration.Submit(new("request-" + name, source.Submission.ConversationId,
+                target.Id, "Return one bounded result.", [], []), Summary(source), target, null,
+                sourceRunId ?? source.Id);
+            return (source, task, target);
+        }
+
+        foreach (var (name, version) in new[] { ("builtin", builtIn),
+            ("generic", "1.0.2-generic-context.1"), ("tool-context", "1.0.3-tool-context.1"),
+            ("repair", repair) })
+        {
+            var (source, task, target) = Prepare(name, version);
+            var expected = version == repair ? repair : builtIn;
+            var run = workflows.Submit(Attempt(task, expected));
+            var attached = collaboration.AttachAttempt(task.Id, task.Revision, run);
+            check(run.Id == task.AttemptId && attached.TargetRunId == run.Id &&
+                run.Submission.DefinitionVersion == expected &&
+                !communication.Get(source.Submission.ConversationId, target.Id).Allowed,
+                "saved owner edition admits only its derived Coordinator version without an independent grant: " + name);
+            if (version == repair)
+                check(workflows.Submit(Attempt(task, expected)).Id == run.Id &&
+                    collaboration.Get(task.Id).TargetRunId == run.Id,
+                    "exact repair attempt retry reads the original admitted run and task attachment");
+        }
+
+        foreach (var (name, sourceVersion, wrongTarget) in new[] {
+            ("repair-to-builtin", repair, builtIn), ("builtin-to-repair", builtIn, repair) })
+        {
+            var (_, task, _) = Prepare(name, sourceVersion);
+            check(Refuses(() => workflows.Submit(Attempt(task, wrongTarget))) &&
+                workflows.TryGet(task.AttemptId) is null && collaboration.Get(task.Id).TargetRunId is null,
+                "cross-edition Coordinator attempt refuses before any run or attachment: " + name);
+        }
+
+        var (exactSource, exactTask, exactTarget) = Prepare("wrong-tuple", repair);
+        var exact = Attempt(exactTask, repair);
+        check(Refuses(() => workflows.Submit(exact with { DefinitionId = "fixture.foreign:workflow" })) &&
+            Refuses(() => workflows.Submit(exact with { Caller = new(EventActorKind.Agent, "lead") })) &&
+            Refuses(() => workflows.Submit(exact with { ProjectId = "foreign-project" })) &&
+            Refuses(() => workflows.Submit(exact with { ProfileId = "other-profile" })) &&
+            Refuses(() => workflows.Submit(exact with { RequestId = "other-attempt" })) &&
+            workflows.TryGet(exactTask.AttemptId) is null && collaboration.Get(exactTask.Id).TargetRunId is null,
+            "foreign definition, caller, project, profile and attempt cannot borrow a new owned target");
+        var foreign = workflows.Submit(Main("foreign-source", repair));
+        var wrongSourceTask = collaboration.Submit(new("request-wrong-source", exactSource.Submission.ConversationId,
+            exactTarget.Id, "Return one bounded result.", [], []), Summary(exactSource), exactTarget, null,
+            foreign.Id);
+        check(Refuses(() => workflows.Submit(Attempt(wrongSourceTask, repair))) &&
+            workflows.TryGet(wrongSourceTask.AttemptId) is null &&
+            collaboration.Get(wrongSourceTask.Id).TargetRunId is null,
+            "another saved Main run cannot replace the exact owned source and task tuple");
+
+        var foreignDefinition = workflows.Submit(Main("foreign-definition", repair) with
+            { DefinitionId = "fixture.foreign:workflow" });
+        var wrongCaller = workflows.Submit(Main("wrong-caller", repair) with
+            { Caller = new(EventActorKind.Agent, "lead") });
+        var wrongUser = workflows.Submit(Main("wrong-user", repair) with
+            { Caller = new(EventActorKind.User, "another-user") });
+        var absentCaller = workflows.Submit(Main("absent-caller", repair) with { Caller = null });
+        check(Refuses(() => collaboration.RegisterOwnedCoordinator(foreignDefinition.Id,
+                "target-foreign-definition", "lead")) &&
+            Refuses(() => collaboration.RegisterOwnedCoordinator(wrongCaller.Id,
+                "target-wrong-caller", "lead")) &&
+            Refuses(() => collaboration.RegisterOwnedCoordinator(wrongUser.Id,
+                "target-wrong-user", "lead")) &&
+            Refuses(() => collaboration.RegisterOwnedCoordinator(absentCaller.Id,
+                "target-absent-caller", "lead")),
+            "repair version alone cannot grant a foreign definition or nonowner source registration");
     }
 
     private static void CheckSchemaFiveUpgrade(string root, Action<bool, string> check)

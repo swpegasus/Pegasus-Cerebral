@@ -15,7 +15,15 @@ public sealed record OperatorMcpOperation(string Id, string Description, bool Mu
 }
 
 public sealed record OperatorMcpCallResult(string Operation, string State, JsonElement Data,
-    string? Error = null, bool ReconciliationRequired = false);
+    string? Error = null, bool ReconciliationRequired = false)
+{
+    // Sanitization can remove fields or rewrite ANY string, including a token-like ID.
+    // Nested owning-service load/review flags do not attest these presentation bytes.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.Never)]
+    public string Representation => "sanitized-presentation";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.Never)]
+    public bool ExactBodyProof => false;
+}
 
 /// <summary>
 /// Caller identity belongs to the captured owner transport. Neither an argument nor a returned
@@ -83,6 +91,34 @@ public sealed class OperatorMcpRegistry : IDisposable
         // This factory captures the protected enrollment/pipe transport once. Failure must not
         // choose loopback HTTP, a different Worker, or a caller-supplied profile as a fallback.
         var client = CerebralClient.ForInstalledWorker();
+        try
+        {
+            return new((operation, arguments, token) => client.CommandAsync(operation, arguments,
+                cancellationToken: token), desktop, additionalOperations, client);
+        }
+        catch { client.Dispose(); throw; }
+    }
+
+    /// <summary>Bind the enrolled desktop owner when present, otherwise the separately enrolled
+    /// headless service. A malformed, unavailable or changed desktop binding never falls through.</summary>
+    public static OperatorMcpRegistry ForInstalledOwner(
+        Func<string, string, string, JsonElement, CancellationToken, Task<OperatorMcpCallResult>>? desktop = null,
+        IEnumerable<OperatorMcpOperation>? additionalOperations = null)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Installed operator binding requires Windows.");
+        var caller = InstalledWorkerWindows.ReadCurrentProcessIdentity();
+        // A deliberate session-zero/headless deployment retains the separate service SDK.
+        // Interactive callers with a desktop enrollment must validate it; failure is not fallback.
+        if (caller.SessionId == 0 || InstalledWorkerBindingStore.ReadRegisteredUser() is null)
+            return ForInstalledWorker(desktop, additionalOperations);
+        return ForInstalledUserWorker(InstalledUserWorkerConnection.Capture(), desktop, additionalOperations);
+    }
+
+    public static OperatorMcpRegistry ForInstalledUserWorker(LocalWorkerExpectedOwner owner,
+        Func<string, string, string, JsonElement, CancellationToken, Task<OperatorMcpCallResult>>? desktop = null,
+        IEnumerable<OperatorMcpOperation>? additionalOperations = null)
+    {
+        var client = CerebralClient.ForInstalledUserWorker(owner);
         try
         {
             return new((operation, arguments, token) => client.CommandAsync(operation, arguments,

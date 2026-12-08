@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
@@ -12,23 +13,54 @@ public static class WindowPreferenceStore
     private static string DirectoryPath => DesktopPreferenceDiagnostics.UiDirectory;
 
     public static void Attach(Window window, string application, TabControl tabs)
+        => Attach(window, application, tabs, DirectoryPath, out _, restoreBounds: null);
+
+    /// <summary>Restores and saves local window geometry without owning page or tab selection.</summary>
+    public static bool AttachGeometry(Window window, string application)
+        => AttachGeometry(window, application, DirectoryPath, out _);
+
+    // Explicit scratch storage and restore bounds let unshown fixtures exercise the real writer.
+    internal static bool AttachGeometry(Window window, string application, string directory, out Action save, Func<Rect>? restoreBounds = null)
+        => Attach(window, application, tabs: null, directory, out save, restoreBounds);
+
+    private static bool Attach(Window window, string application, TabControl? tabs, string directory, out Action save, Func<Rect>? restoreBounds)
     {
-        var path = Path.Combine(DirectoryPath, SafeName(application) + ".window.json");
-        RestoreGeometry(window, Read<WindowState>(path), tabs);
+        ArgumentNullException.ThrowIfNull(window);
+        ArgumentException.ThrowIfNullOrWhiteSpace(application);
+        window.Dispatcher.VerifyAccess();
+        var path = Path.Combine(directory, SafeName(application) + ".window.json");
+        var saved = Read<WindowState>(path);
+        var restored = RestoreGeometry(window, saved, tabs);
+        var lastNonMinimizedState = window.WindowState == System.Windows.WindowState.Minimized
+            ? (saved?.Maximized == true ? System.Windows.WindowState.Maximized : System.Windows.WindowState.Normal)
+            : window.WindowState;
+        var stateProperty = DependencyPropertyDescriptor.FromProperty(Window.WindowStateProperty, typeof(Window))
+            ?? throw new InvalidOperationException("The window state property is unavailable.");
+        void RememberState(object? _, EventArgs __)
+        {
+            if (window.WindowState != System.Windows.WindowState.Minimized) lastNonMinimizedState = window.WindowState;
+        }
+        stateProperty.AddValueChanged(window, RememberState);
         var timer = new DispatcherTimer(DispatcherPriority.Background, window.Dispatcher) { Interval = TimeSpan.FromMilliseconds(450) };
         timer.Tick += (_, _) => { timer.Stop(); Save(); };
         void Changed(object? _, EventArgs __) { timer.Stop(); timer.Start(); }
         window.LocationChanged += Changed; window.SizeChanged += Changed; window.StateChanged += Changed;
-        tabs.SelectionChanged += (_, e) => { if (ReferenceEquals(e.OriginalSource, tabs)) Changed(null, EventArgs.Empty); };
+        if (tabs is not null)
+            tabs.SelectionChanged += (_, e) => { if (ReferenceEquals(e.OriginalSource, tabs)) Changed(null, EventArgs.Empty); };
         window.Closing += (_, _) => { timer.Stop(); Save(); };
+        window.Closed += (_, _) => { timer.Stop(); stateProperty.RemoveValueChanged(window, RememberState); };
         void Save()
         {
-            var bounds = window.WindowState == System.Windows.WindowState.Normal ? new Rect(window.Left, window.Top, window.Width, window.Height) : window.RestoreBounds;
+            var bounds = window.WindowState == System.Windows.WindowState.Normal
+                ? new Rect(window.Left, window.Top, window.Width, window.Height) : restoreBounds?.Invoke() ?? window.RestoreBounds;
             if (!double.IsFinite(bounds.Left) || !double.IsFinite(bounds.Top) ||
                 !double.IsFinite(bounds.Width) || bounds.Width < 400 || !double.IsFinite(bounds.Height) || bounds.Height < 300) return;
             Write(path, new WindowState(bounds.Left, bounds.Top, bounds.Width, bounds.Height,
-                window.WindowState == System.Windows.WindowState.Maximized, Math.Max(0, tabs.SelectedIndex)));
+                lastNonMinimizedState == System.Windows.WindowState.Maximized,
+                tabs is null ? saved?.TabIndex ?? 0 : Math.Max(0, tabs.SelectedIndex)));
         }
+        save = Save;
+        return restored;
     }
 
     /// <summary>Hydrates legacy geometry without attaching a writer or restoring the legacy tab index.</summary>

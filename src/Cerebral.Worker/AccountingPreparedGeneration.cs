@@ -4,16 +4,18 @@ namespace Cerebral.Worker;
 
 internal interface IModelReleaseObservation { bool ReleaseConfirmed { get; } }
 
-internal sealed class AccountingPreparedGeneration : IPreparedModelGeneration, IModelReleaseObservation, IProviderGenerationTelemetry, IBoundGenerationTelemetry
+internal sealed class AccountingPreparedGeneration : IPreparedModelGeneration, IModelReleaseObservation, IProviderGenerationTelemetry, IBoundGenerationTelemetry, INativeOutputRejectionSource
 {
     private readonly IPreparedModelGeneration inner;
     private readonly ModelExecutionAccounting.ModelOwnership ownership;
     private readonly bool releaseFromProvider;
+    private readonly CancellationToken preparationToken;
     private readonly CancellationTokenRegistration preparationCancellation;
     internal AccountingPreparedGeneration(IPreparedModelGeneration inner, ModelExecutionAccounting.ModelOwnership ownership,
         bool releaseFromProvider = false, CancellationToken cancellationToken = default)
     {
         this.inner = inner; this.ownership = ownership; this.releaseFromProvider = releaseFromProvider;
+        preparationToken = cancellationToken;
         ownership.Bind(instanceId: inner.Metadata.InstanceId);
         ownership.Phase(ModelOwnershipPhase.Ready);
         ownership.Prepared(inner.Metadata);
@@ -24,6 +26,9 @@ internal sealed class AccountingPreparedGeneration : IPreparedModelGeneration, I
         (inner as IBoundGenerationTelemetry)?.BindTelemetry(binding, observer);
     public PreparedModelMetadata Metadata => inner.Metadata;
     public bool ReleaseConfirmed => ownership.IsRetired;
+    public LlamaPreparedReasoningGeneration.OutputRejectionProof? ObserveOutputRejection() =>
+        ReleaseConfirmed && !preparationToken.IsCancellationRequested
+            ? (inner as INativeOutputRejectionSource)?.ObserveOutputRejection() : null;
     public void SetTelemetryObserver(Action<ProviderGenerationMeasurement>? observer) =>
         (inner as IProviderGenerationTelemetry)?.SetTelemetryObserver(observer is null ? null : value =>
         { ownership.Progress(value); observer(value); });

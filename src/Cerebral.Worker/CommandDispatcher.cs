@@ -11,7 +11,7 @@ using Cerebral.Contracts.Workflows;
 
 namespace Cerebral.Worker;
 
-public sealed partial class CommandDispatcher(StateStore store, Configuration configuration, ModelRuntime runtime, JobScheduler scheduler, ToolDispatcher tools, EventHub events, LocalRunControl? localRun = null, IToolDispatcher? recordedTools = null, ServicePluginRuntime? servicePlugins = null, WorkerWorkflows? workflows = null, WorkerAttachmentTransfers? attachments = null, PeerAccessControl? peerAccess = null, ServicePackageLifecycle? servicePackageLifecycle = null, SkillCatalog? skillCatalog = null, ProcessorPolicyState? processorPolicy = null, CollaborationService? collaboration = null, Func<WorkerRegistration, IRemoteWorkerOwnerClient>? remoteWorkerClientFactory = null, RemotePreparedInference? remotePreparedInference = null) : ICommandDispatcher
+public sealed partial class CommandDispatcher(StateStore store, Configuration configuration, ModelRuntime runtime, JobScheduler scheduler, ToolDispatcher tools, EventHub events, LocalRunControl? localRun = null, IToolDispatcher? recordedTools = null, ServicePluginRuntime? servicePlugins = null, WorkerWorkflows? workflows = null, WorkerAttachmentTransfers? attachments = null, PeerAccessControl? peerAccess = null, ServicePackageLifecycle? servicePackageLifecycle = null, SkillCatalog? skillCatalog = null, ProcessorPolicyState? processorPolicy = null, CollaborationService? collaboration = null, Func<WorkerRegistration, IRemoteWorkerOwnerClient>? remoteWorkerClientFactory = null, RemotePreparedInference? remotePreparedInference = null, Cerebral.Worker.ModelOperations.ModelOperationCommandService? modelOperations = null) : ICommandDispatcher
 {
     // Core owns these transport namespaces. Plugins contribute their own domain namespace, so a new
     // host operation cannot accidentally be shadowed by an older package loaded before the switch.
@@ -82,11 +82,15 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
                 };
             }
             object? data;
-            if (request.Operation.StartsWith("inference.isolated.", StringComparison.Ordinal))
+            if (Cerebral.Worker.ModelOperations.ModelOperationCommandService.Handles(request.Operation))
+                data = await ModelOperationCommandAsync(request.Operation, args, actor, ct);
+            else if (request.Operation.StartsWith("inference.isolated.", StringComparison.Ordinal))
                 data = await IsolatedTextCommandAsync(request.Operation, args, ct);
             else if (request.Operation.StartsWith(WorkerAttachmentTransfers.Prefix, StringComparison.Ordinal))
                 data = await (attachments ?? throw new InvalidOperationException("Attachment transfer service is unavailable. Reconnect to a current Worker."))
                     .ExecuteAsync(request.Operation, args, actor, ct);
+            else if (request.Operation.StartsWith("collaboration.workflow.", StringComparison.Ordinal))
+                data = await TaskWorkflowCommandAsync(request.Operation, args, actor, ct);
             else if (CollaborationService.Operations.Contains(request.Operation, StringComparer.Ordinal))
                 data = await (collaboration ?? throw new InvalidOperationException("Collaboration service is unavailable. Reconnect to a current Worker."))
                     .ExecuteAsync(request.Operation, args, actor, ct);
@@ -139,6 +143,8 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
                 "agents.instructions.save" => agentInstructions.Save(args),
                 "agents.list" => store.List<AgentProfile>("agent"),
                 "agents.save" => await SaveAgentAsync(CerebralJson.Read<AgentProfile>(args), ct),
+                "agents.capabilities.inspect" => InspectAgentCapabilities(args),
+                "agents.capabilities.patch" => await PatchAgentCapabilitiesAsync(args, ct),
                 "agents.task-budget-policy.save" => await SaveTaskBudgetPolicyAsync(args, ct),
                 "agents.bootstrap" => await BootstrapAgentsAsync(Text(args, "modelId"), Optional(args, "cortexServerId"), ct),
                 "models.default.switch" => await SwitchDefaultModelCommandAsync(args, false, ct),
@@ -153,7 +159,7 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
                 "models.verify-image" => await VerifyModelImageAsync(args, ct),
                 "models.scan" => await new ModelRepository(configuration.Get().ModelDirectory).ScanAsync(store.List<ModelRecord>("model"), ct),
                 "models.huggingface" => await ModelRepository.HuggingFaceAsync(Text(args, "repository"), Optional(args, "revision") ?? "main", ct),
-                "models.package.import" => await ImportPackageAsync(Text(args, "path"), ct),
+                "models.package.import" => await ImportPackageAsync(Text(args, "path"), ct, ModelPackageImportIntegrity.ReadExpectedSha256(args), ModelPackageImportIntegrity.ReadRepositoryPin(args)),
                 "models.package.export" => await ExportPackageAsync(Text(args, "id"), Text(args, "path"), Optional(args, "settingsMode") ?? "current", ct),
                 "models.import" => await ImportAsync(args, ct),
                 "models.download" => await DownloadAsync(args, ct),
@@ -223,6 +229,8 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
                 "projects.knowledge.list" => new ProjectKnowledge(store, configuration, events).List(),
                 "projects.knowledge.get" => new ProjectKnowledge(store, configuration, events).Get(Text(args, "projectId")),
                 "projects.knowledge.save" => new ProjectKnowledge(store, configuration, events).Save(CerebralJson.Read<ProjectKnowledgeSettings>(args)),
+                "projects.knowledge.write-namespace.inspect" => new ProjectKnowledge(store, configuration, events).InspectWriteNamespace(args),
+                "projects.knowledge.write-namespace.patch" => new ProjectKnowledge(store, configuration, events).PatchWriteNamespace(args),
                 "sessions.project" => new ProjectKnowledge(store, configuration, events).BindSession(Text(args, "id"), Optional(args, "projectId")),
                 "knowledge.retrieval.get" => new CortexContext(store, configuration, executionTools, events).Get(Text(args, "jobId")),
                 "knowledge.proposals.list" => new KnowledgeProposals(store, configuration, executionTools, events).List(Text(args, "sessionId")),
@@ -247,11 +255,16 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
                     Number(args, "expectedRevision", 0, 1, int.MaxValue)),
                 "skills.remove" => RemoveSkill(Text(args, "id"), Number(args, "expectedRevision", 0, 1, int.MaxValue)),
                 "service-packages.inspect" => Packages().Inspect(Text(args, "id"), store),
+                "service-packages.review" => Packages().Review(Text(args, "manifestPath"), Text(args, "expectedId")),
                 "service-packages.stage" => Packages().Stage(Text(args, "manifestPath"),
                     args.GetProperty("expectedRevision").GetInt64(),
                     args.TryGetProperty("expectedId", out var stageExpectedId) && stageExpectedId.ValueKind != JsonValueKind.Null
-                        ? Text(args, "expectedId") : null),
-                "service-packages.activate" => Packages().Activate(Text(args, "id"), args.GetProperty("expectedRevision").GetInt64()),
+                        ? Text(args, "expectedId") : null,
+                    args.TryGetProperty("expectedFingerprint", out var stageExpectedFingerprint) && stageExpectedFingerprint.ValueKind != JsonValueKind.Null
+                        ? Text(args, "expectedFingerprint") : null),
+                "service-packages.activate" => Packages().Activate(Text(args, "id"), args.GetProperty("expectedRevision").GetInt64(),
+                    args.TryGetProperty("expectedFingerprint", out var activateExpectedFingerprint) && activateExpectedFingerprint.ValueKind != JsonValueKind.Null
+                        ? Text(args, "expectedFingerprint") : null),
                 "service-packages.deactivate" => Packages().Deactivate(Text(args, "id"), args.GetProperty("expectedRevision").GetInt64()),
                 "service-packages.remove" => Packages().Remove(Text(args, "id"), args.GetProperty("expectedRevision").GetInt64()),
                 "service-packages.workflow-settings.approve" => Packages().ApproveWorkflowSettings(store,
@@ -387,6 +400,8 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
     private void Authorize(string operation, AgentProfile? actor, JsonElement args)
     {
         if (actor is null) return; // An authenticated installation owner uses the same handlers as both GUIs.
+        if (Cerebral.Worker.ModelOperations.ModelOperationCommandService.OwnerOnly(operation))
+            throw new UnauthorizedAccessException("Model residency inspection/reconciliation and package import require the installation owner interface.");
         if (operation.StartsWith("inference.isolated.", StringComparison.Ordinal))
             throw new UnauthorizedAccessException("Isolated suggestion generation requires the owner interface.");
         if (operation.StartsWith("cortex.assets.", StringComparison.Ordinal))
@@ -405,6 +420,8 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
             throw new UnauthorizedAccessException("Local GPU pause and resume require the owner interface.");
         if (operation.StartsWith("peer.grants.", StringComparison.Ordinal))
             throw new UnauthorizedAccessException("Peer grant management requires the owner interface.");
+        if (operation.StartsWith("collaboration.workflow.", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException("Agent task operations require the exact native host command.");
         if (CollaborationService.Operations.Contains(operation, StringComparer.Ordinal))
         {
             (collaboration ?? throw new InvalidOperationException("Collaboration service is unavailable."))
@@ -418,6 +435,10 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
         }
         if (operation is "agents.instructions.get" or "agents.instructions.save")
             throw new UnauthorizedAccessException("Agent prompt editing requires the owner interface.");
+        if (operation is "agents.capabilities.inspect" or "agents.capabilities.patch")
+            throw new UnauthorizedAccessException("Agent capability inspection and changes require the installation owner interface.");
+        if (operation is "projects.knowledge.write-namespace.inspect" or "projects.knowledge.write-namespace.patch")
+            throw new UnauthorizedAccessException("Project write-namespace comparisons and changes require the installation owner interface, including for administration agents.");
         if (operation == "agents.task-budget-policy.save")
             throw new UnauthorizedAccessException("Task budget policy changes require the installation owner interface.");
         if (operation.StartsWith("interface.native-plugins.", StringComparison.Ordinal))
@@ -460,7 +481,7 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
                 throw new UnauthorizedAccessException("Workflow abandonment requires the installation owner route.");
             if (operation is "jobs.workflow.receipt-lookup.inspect" or "jobs.workflow.receipt-lookup.confirm")
                 throw new UnauthorizedAccessException("Exact job receipt lookup requires the installation owner route.");
-            if (operation is "jobs.workflow.answer" or "jobs.workflow.steer" or
+            if (operation is "jobs.workflow.answer" or "jobs.workflow.steer" or "jobs.workflow.owner-message" or
                 "jobs.workflow.prepared.reject" or "jobs.workflow.prepared.permit-once" or
                 "conversations.rename" or "conversations.compact")
                 throw new UnauthorizedAccessException("Workflow answers, steering and conversation titles require the owner interface.");
@@ -703,6 +724,7 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
                 args.TryGetProperty("snapshotRow", out var recentSnapshot) ? recentSnapshot.GetInt64() : null);
             case "jobs.workflow.answer": return host.Answer(WorkerWorkflows.Read<WorkflowAnswerRequest>(args), actor);
             case "jobs.workflow.steer": return host.Steer(WorkerWorkflows.Read<WorkflowSteeringRequest>(args), actor);
+            case "jobs.workflow.owner-message": return host.OwnerMessage(WorkerWorkflows.ReadOwnerMessage(args), actor);
             case "conversations.rename": return host.RenameConversation(WorkerWorkflows.Read<ConversationRenameRequest>(args), actor);
             case "conversations.compact": return host.RequestConversationCompaction(WorkerWorkflows.Read<ConversationCompactionRequest>(args), actor);
             case "jobs.workflow.abandon.inspect":
@@ -803,10 +825,15 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
             ? [] : WorkerAttachmentOperationDescriptors.All;
         descriptors = descriptors.Append(RemoteModelRecoveryOperation).Append(GenerationTelemetryOperation).Append(OwnerSnapshotOperation)
             .Append(ExecutionMetricsOperation).Append(ManagedSlotMetricsOperation).Append(InferenceObservationOperation)
-            .Concat(ModelCapacityOperations).Concat(RuntimeSupportOperations);
+            .Concat(ModelCapacityOperations).Concat(RuntimeSupportOperations).Append(ModelPackageImportOperation)
+            .Append(AgentCapabilityInspectOperation).Append(AgentCapabilityPatchOperation);
+        descriptors = descriptors.Append(ProjectKnowledge.WriteNamespaceInspectOperation)
+            .Append(ProjectKnowledge.WriteNamespacePatchOperation);
+        if (modelOperations is not null) descriptors = descriptors.Concat(ModelOperationCommands);
         if (workflows?.Engine is not null) descriptors = descriptors.Concat(IntentionalWorkHoldOperations).Concat(IsolatedTextOperations);
         if (servicePackageLifecycle is not null) descriptors = descriptors.Concat(ServicePackageLifecycle.OperationDescriptors);
         if (collaboration is not null) descriptors = descriptors.Concat(CollaborationService.OperationDescriptors);
+        if (workflows?.TaskWorkflow is not null) descriptors = descriptors.Concat(TaskWorkflowOperations);
         return descriptors.Concat(InternetOperations).ToArray();
     }
 
@@ -955,14 +982,19 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
     }
 
     private AgentProfile CommitAgent(AgentProfile profile, bool requireImageVerification, ModelRecord? remoteModel = null,
-        Action? validatePlacement = null, bool noOpWhenUnchanged = false)
+        Action? validatePlacement = null, bool noOpWhenUnchanged = false,
+        AgentCapabilityPatchGuard? capabilityPatch = null)
     {
         Configuration.ValidateProfile(profile);
         var result = store.Locked(() =>
         {
             validatePlacement?.Invoke();
-            var defaults = configuration.Get();
+            var defaults = capabilityPatch is null ? configuration.Get() :
+                configuration.ReadExistingInitializedForCapabilityPatch();
             var current = store.Get<AgentProfile>("agent", profile.Id);
+            if (capabilityPatch is not null && current is not null)
+                CanonicalComparisonJson.RequireLosslessRow(store, "agent", profile.Id, current,
+                    6 * 1024 * 1024, 32, 65_536);
             if (profile.Revision != (current?.Revision ?? 0))
                 throw new InvalidOperationException("The agent changed while this copy was open. Refresh before saving; current settings were preserved.");
             // Generic settings forms predate this owner grant and can omit it. They may carry
@@ -999,6 +1031,10 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
             else ModelCapabilityPolicy.EnsureCompatible(profile, null);
             if (profile.Role == "lead" && store.List<AgentProfile>("agent").Any(x => x.Role == "lead" && x.Id != profile.Id))
                 throw new InvalidOperationException("One Cerebral lead is already configured. Change its role before selecting another.");
+            // A narrow owner capability patch uses normal model/budget admission, then refuses
+            // every normalization or concurrent change outside its exact approved delta.
+            if (capabilityPatch is not null)
+                RequireCapabilityOnlyCommit(current, profile, capabilityPatch);
             // An ordinary agents.save may be a repeated settings form submission. Compare only
             // after the same current-revision, model, budget and role admission as a real edit.
             // The input still carries the expected revision here; no metadata field is erased.
@@ -1205,10 +1241,11 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
         }
         finally { modelFiles.Release(); }
     }
-    private string ModelDestination(string fileName)
+    private string ModelDestination(string fileName) => ModelDestination(fileName, configuration.Get().ModelDirectory);
+    private static string ModelDestination(string fileName, string directory)
     {
         if (fileName != Path.GetFileName(fileName) || fileName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || !fileName.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Use a simple .gguf filename without directories.");
-        var directory = configuration.Get().ModelDirectory; Directory.CreateDirectory(directory); return Path.Combine(directory, fileName);
+        Directory.CreateDirectory(directory); return Path.Combine(directory, fileName);
     }
     private async Task<ModelRecord> DownloadAsync(JsonElement args, CancellationToken ct)
     {

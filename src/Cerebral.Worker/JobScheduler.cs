@@ -706,7 +706,10 @@ public sealed partial class JobScheduler(StateStore store, Configuration configu
     private bool StartWorkflowClass(bool sourceBoundMarkerPresent, CancellationToken stop)
     {
         if (workflows is null) return true;
-        long afterRow = 0;
+        ref long scanCursor = ref (sourceBoundMarkerPresent ? ref sourceBoundReadyAfterRow : ref foregroundReadyAfterRow);
+        var afterRow = scanCursor;
+        var ready = new List<WorkflowRun>();
+        var complete = false;
         for (var pageNumber = 0; pageNumber < 4; pageNumber++)
         {
             var page = workflows.Store.ListReadyPage(sourceBoundMarkerPresent, 100, afterRow);
@@ -725,14 +728,23 @@ public sealed partial class JobScheduler(StateStore store, Configuration configu
                         continue;
                     }
                 }
-                if (TryStartWorkflowCandidate(candidate, stop) == WorkflowCandidateStart.CapacityBlocked)
-                    return false;
-                if (ForegroundRunningCount >= configuration.Get().MaxConcurrentJobs) return false;
+                ready.Add(candidate);
             }
-            if (page.NextAfterRow is not { } next) return true;
-            afterRow = next;
+            if (page.NextAfterRow is not { } next) { scanCursor = 0; complete = true; break; }
+            scanCursor = afterRow = next;
         }
-        return false;
+        // Priority/FIFO apply to this considered cohort, not undiscovered rows. A cursor
+        // rotates bounded discovery across passes; accepted effects are never preempted or replayed.
+        while (ready.Count > 0)
+        {
+            var candidate = SelectReadyWorkflow(ready);
+            var outcome = TryStartWorkflowCandidate(candidate, stop);
+            if (outcome == WorkflowCandidateStart.CapacityBlocked) return false;
+            if (outcome == WorkflowCandidateStart.Started) ObserveReadyWorkflowGrant(candidate, ready);
+            ready.Remove(candidate);
+            if (ForegroundRunningCount >= configuration.Get().MaxConcurrentJobs) return false;
+        }
+        return complete;
     }
 
     private enum WorkflowCandidateStart { Started, ResourceIneligible, CapacityBlocked }
@@ -744,7 +756,7 @@ public sealed partial class JobScheduler(StateStore store, Configuration configu
             var admitted = WithResourceAdmission<(WorkflowCandidateStart Outcome, CancellationTokenSource? Token)>(
                 paused => store.Locked<(WorkflowCandidateStart Outcome, CancellationTokenSource? Token)>(() =>
             {
-                if (ForegroundRunningCount >= configuration.Get().MaxConcurrentJobs)
+                if (WorkerLogicalCapacity.ExecutionHeadroom(configuration.Get().MaxConcurrentJobs, ForegroundRunningCount) == 0)
                     return (WorkflowCandidateStart.CapacityBlocked, null);
                 if (IntentionalHoldBlocksAdmission() || workflows.Engine?.IsPaused == true ||
                     paused && WorkflowUsesLocalGpu(candidate) || running.ContainsKey(key))
@@ -827,6 +839,7 @@ public sealed partial class JobScheduler(StateStore store, Configuration configu
         if (workflows is null) throw new InvalidOperationException("Workflow engine is unavailable.");
         // Persist the decision before notifying a live handler. The handler owns the actual effect outcome.
         var run = workflows.Store.Cancel(id);
+        workflows.Runtime.NotifyContinuationSourceCancellation(id);
         foreach (var cancelledId in workflows.Store.ChildRunIds(id).Prepend(id))
         {
             var token = store.Locked(() => running.TryGetValue("workflow:" + cancelledId, out var cts) ? cts : null);

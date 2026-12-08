@@ -1,0 +1,36 @@
+{
+  "schema": "pegasus.agent-guidance.source-draft/1",
+  "state": "source-only-review-held",
+  "proposedDestination": "knowledge.shared",
+  "published": false,
+  "guides": [
+    {
+      "path": "docs/agent-guidance/windows-files-and-elevation.md",
+      "bytes": 4322,
+      "sha256": "94d77ca9e9d7bad36825b9cff76ddfbe01edab2bcaab1ac23e7a446f41a4480b",
+      "sourceReferences": [
+        "docs/cortex-agent-operations.md",
+        "tools/MaintenanceQueue/Queue.psm1",
+        "src/Cerebral.Worker/ModelRuntime.ImageCapabilities.cs",
+        "src/Cerebral.Desktop/Plugins/DesktopPluginPublicationLease.cs"
+      ]
+    },
+    {
+      "path": "docs/agent-guidance/forward-updates-and-receipts.md",
+      "bytes": 4559,
+      "sha256": "f527f7ab09afa2f0a77dafd2d5b0157f62ff2cb4db4fd427e121fb454fc2415e",
+      "sourceReferences": [
+        "tools/MaintenanceQueue/Queue.psm1",
+        "tools/MaintenanceQueue/Get-Receipt.ps1",
+        "tools/MaintenanceQueue/Collect-Receipt.ps1",
+        "src/Cerebral.Desktop/Plugins/DesktopPluginCatalog.ActivationUpdate.cs"
+      ]
+    }
+  ],
+  "verification": {
+    "tier": "source review",
+    "syntheticExamplesOnly": true,
+    "publicationAttempted": false,
+    "productEffects": 0
+  }
+}

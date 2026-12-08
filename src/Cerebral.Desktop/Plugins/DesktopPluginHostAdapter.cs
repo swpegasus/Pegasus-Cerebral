@@ -2,6 +2,8 @@ using System.IO;
 using System.Windows;
 using System.Windows.Threading;
 using Cerebral.Core;
+using System.Text.Json;
+using Cerebral.Contracts.Plugins;
 
 namespace Cerebral.Desktop.Plugins;
 
@@ -33,6 +35,43 @@ public sealed partial class DesktopPluginHostAdapter(
     private Func<string, string, string, CancellationToken, Task<DesktopOperationResult>>? openSettings;
     private Func<IDesktopTextEntry?>? defaultTextEntry;
     private bool supportsDraftPresentation;
+    private Func<IReadOnlyList<PluginFeatureRequirementV1>, CancellationToken, Task<IReadOnlyList<LocalWorkerFeatureRequirementStatus>>>? inspectFeatureRequirements;
+    private Func<LocalWorkerNativeFeatureOriginV1, string, JsonElement, Action<LocalWorkerFeatureDispatchAcknowledgment>?, CancellationToken, Task<PluginFeatureReceiptV1>>? featureRoute;
+    internal bool HasFeatureBridge => featureRoute is not null && inspectFeatureRequirements is not null;
+    private Func<DesktopHostedFeatureCapture, Action<LocalWorkerFeatureDispatchAcknowledgment>?, CancellationToken, Task<PluginFeatureReceiptV1>>? featureRecoveryRoute;
+    internal bool HasFeatureRecovery => featureRecoveryRoute is not null;
+    // Host implementation only. Capture DATA stops use the distinct deferred exception,
+    // never an invented SDK receipt. The ordinary bridge remains compatible.
+    public void ConfigureFeatureRecovery(Func<DesktopHostedFeatureCapture, Action<LocalWorkerFeatureDispatchAcknowledgment>?, CancellationToken, Task<PluginFeatureReceiptV1>> invoke)
+    {
+        dispatcher.VerifyAccess();
+        if (featureRecoveryRoute is not null) throw new InvalidOperationException("Feature recovery is already configured.");
+        featureRecoveryRoute = invoke ?? throw new ArgumentNullException(nameof(invoke));
+    }
+    internal Task<PluginFeatureReceiptV1> RouteCapturedFeatureAsync(DesktopHostedFeatureCapture capture,
+        Action<LocalWorkerFeatureDispatchAcknowledgment>? boundary, CancellationToken token)
+    {
+        capture.RequireCurrent();
+        return (featureRecoveryRoute ?? throw new NotSupportedException("This host has no attributed recovery route."))(capture, boundary, token);
+    }
+    // Host implementation only, deliberately outside the standalone SDK and generic service route.
+    public void ConfigureFeatureBridge(
+        Func<IReadOnlyList<PluginFeatureRequirementV1>, CancellationToken, Task<IReadOnlyList<LocalWorkerFeatureRequirementStatus>>> inspect,
+        Func<LocalWorkerNativeFeatureOriginV1, string, JsonElement, Action<LocalWorkerFeatureDispatchAcknowledgment>?, CancellationToken, Task<PluginFeatureReceiptV1>> invoke)
+    {
+        dispatcher.VerifyAccess();
+        if (HasFeatureBridge) throw new InvalidOperationException("Feature bridge is already configured.");
+        inspectFeatureRequirements = inspect ?? throw new ArgumentNullException(nameof(inspect));
+        featureRoute = invoke ?? throw new ArgumentNullException(nameof(invoke));
+    }
+    internal Task<IReadOnlyList<LocalWorkerFeatureRequirementStatus>> InspectFeatureRequirementsAsync(
+        IReadOnlyList<PluginFeatureRequirementV1> requirements, CancellationToken token) =>
+        inspectFeatureRequirements is null ? throw new NotSupportedException("This surface has no feature bridge.") :
+            inspectFeatureRequirements(requirements, token);
+    internal Task<PluginFeatureReceiptV1> RouteFeatureAsync(LocalWorkerNativeFeatureOriginV1 origin,
+        string action, JsonElement payload, Action<LocalWorkerFeatureDispatchAcknowledgment>? boundary, CancellationToken token) =>
+        featureRoute is null ? throw new NotSupportedException("This surface has no feature bridge.") :
+            featureRoute(origin, action, payload, boundary, token);
 
     /// <summary>Bind the Main composer resolver once; the resolver must return only its current owner target.</summary>
     public void ConfigureDefaultTextEntry(Func<IDesktopTextEntry?> current)
@@ -308,7 +347,7 @@ public sealed partial class DesktopPluginHostAdapter(
 }
 
 /// <summary>Releases host subscriptions and cancels host operations when an enabled plugin is disabled.</summary>
-internal partial class ScopedDesktopPluginHost : IDesktopPluginHost, IDesktopWorkspaceHost, IDesktopPluginEnvironment, IDesktopProductEnvironment, IDesktopServiceHost, IDesktopNativeWorkflowHost, IDesktopMountHost, IDesktopTextEntryFocusHost, IDesktopDefaultTextEntryHost, IDesktopClipboardHost, IDisposable
+internal partial class ScopedDesktopPluginHost : IDesktopPluginHost, IDesktopWorkspaceHost, IDesktopPluginEnvironment, IDesktopProductEnvironment, IDesktopServiceHost, IDesktopNativeWorkflowHost, IDesktopMountHost, IDesktopTextEntryFocusHost, IDesktopDefaultTextEntryHost, IDesktopClipboardHost, IDesktopPluginDependencyHostV1, IDesktopPluginFeatureHostV1, IDisposable
 {
     private readonly DesktopPluginHostAdapter source;
     private readonly string id;
@@ -316,6 +355,44 @@ internal partial class ScopedDesktopPluginHost : IDesktopPluginHost, IDesktopWor
     private readonly string packageDirectory;
     private readonly CancellationTokenSource lifetime = new();
     private bool disposed;
+    private Func<DesktopPluginFeatureIntentLookupV1, string, CancellationToken, Task<DesktopPluginFeatureReceiptV1>>? featureLookup;
+    internal void BindFeatureLookup(Func<DesktopPluginFeatureIntentLookupV1, string, CancellationToken, Task<DesktopPluginFeatureReceiptV1>> lookup)
+    {
+        Check();
+        if (featureLookup is not null) throw new InvalidOperationException("Feature lookup is already bound.");
+        featureLookup = lookup;
+    }
+    public Task<DesktopPluginFeatureReceiptV1> ProposeAsync(DesktopPluginFeatureProposalV1 proposal, CancellationToken cancellationToken = default)
+    {
+        Check(); cancellationToken.ThrowIfCancellationRequested();
+        _ = PluginFeatureContractV1.ReadProposal(DesktopPluginFeatureContractV1.Serialize(proposal));
+        // Only the separate host-owned immutable action mount can create a commitment.
+        return Task.FromResult(new DesktopPluginFeatureReceiptV1(1, proposal.IntentKey, proposal.ProposalSha256,
+            "unadmitted", "owner-action-required", "Use the displayed host-owned feature action to commit this exact operation."));
+    }
+    public Task<DesktopPluginFeatureReceiptV1> InspectIntentAsync(DesktopPluginFeatureIntentLookupV1 lookup,
+        CancellationToken cancellationToken = default) => FeatureLookup(lookup, "inspect", cancellationToken);
+    public Task<DesktopPluginFeatureReceiptV1> RequestCancellationAsync(DesktopPluginFeatureIntentLookupV1 lookup,
+        CancellationToken cancellationToken = default) => FeatureLookup(lookup, "cancel", cancellationToken);
+    private Task<DesktopPluginFeatureReceiptV1> FeatureLookup(DesktopPluginFeatureIntentLookupV1 lookup, string action, CancellationToken token)
+    {
+        Check();
+        _ = PluginFeatureContractV1.ReadIntentLookup(DesktopPluginFeatureContractV1.Serialize(lookup));
+        return (featureLookup ?? throw new NotSupportedException("Feature lookup is unavailable on this surface."))(lookup, action, token);
+    }
+    internal bool IsRetiredForDependencyObservation => disposed;
+    private Func<DesktopPluginDependencySnapshot>? dependencySnapshot;
+    internal void BindDependencySnapshot(Func<DesktopPluginDependencySnapshot> read)
+    {
+        Check();
+        if (dependencySnapshot is not null) throw new InvalidOperationException("Dependency observation is already bound.");
+        dependencySnapshot = read;
+    }
+    public DesktopPluginDependencySnapshot GetDependencySnapshot()
+    {
+        Check();
+        return (dependencySnapshot ?? throw new NotSupportedException("Dependency observation is not bound on this host."))();
+    }
     public event EventHandler<DesktopConversationChangedEventArgs>? ConversationChanged;
     public event EventHandler<DesktopLeadMessageEventArgs>? LeadMessageCommitted;
     public event EventHandler<DesktopTextEntryFocusChangedEventArgs>? FocusedTextEntryChanged;

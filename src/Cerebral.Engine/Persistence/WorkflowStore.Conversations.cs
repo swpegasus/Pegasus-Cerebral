@@ -103,11 +103,14 @@ public sealed partial class WorkflowStore
         if (protectedIds is not null) ValidatePinnedConversationIds(protectedIds);
         if (excludedDefinitionId is not null) Identifier(excludedDefinitionId, nameof(excludedDefinitionId), maximum: 256);
         using var connection = journal.Open();
-        using var snapshot = EventJournal.Command(connection, null, "SELECT COALESCE(MAX(rowid),0) FROM workflow_runs;");
+        using var transaction = UsesSlots ? connection.BeginTransaction(deferred: true) : null;
+        var slotBudget = new AdmissionReadBudget();
+        if (UsesSlots) RequireSlotPolicy(connection, transaction!, Admission, slotBudget);
+        using var snapshot = EventJournal.Command(connection, transaction, "SELECT COALESCE(MAX(rowid),0) FROM workflow_runs;");
         var current = (long)snapshot.ExecuteScalar()!;
         var bound = snapshotRow ?? current;
         if (bound > current) throw new ArgumentException("The requested conversation snapshot is unavailable.");
-        using var command = EventJournal.Command(connection, null, $$"""
+        using var command = EventJournal.Command(connection, transaction, $$"""
             WITH owner_turns AS (
                 SELECT rowid,conversation_id,
                     json_extract(submission,'$.definitionId') AS definition_id,
@@ -136,7 +139,7 @@ public sealed partial class WorkflowStore
             FROM turns JOIN workflow_runs latest ON latest.rowid=turns.last_row
                 JOIN workflow_runs first ON first.rowid=turns.first_row
                 JOIN workflow_conversations bindings ON bindings.conversation_id=turns.conversation_id
-                LEFT JOIN workflow_conversation_titles titles ON titles.conversation_id=turns.conversation_id
+                LEFT JOIN workflow_conversation_titles titles ON titles.conversation_id=turns.conversation_id{{(UsesSlots ? " AND 0" : "")}}
             WHERE ($before IS NULL OR turns.last_row < $before)
                 AND (turns.first_definition <> $chat OR turns.last_definition <> $chat)
                 AND ($excluded IS NULL OR turns.first_definition <> $excluded OR turns.last_definition <> $excluded)
@@ -167,6 +170,10 @@ public sealed partial class WorkflowStore
                 { TitleRevision = reader.GetInt64(8) };
             rows.Add(new(summary, reader.GetString(9), reader.GetString(11), summary.LatestRunId));
         }
+        reader.Dispose();
+        if (UsesSlots)
+            for (var i = 0; i < rows.Count; i++)
+                rows[i] = rows[i] with { Summary = SlotSummary(connection, transaction!, Admission.Snapshot!, rows[i].Summary, slotBudget) };
         return new(rows.AsReadOnly(), bound, more ? last : null);
     }
 
@@ -184,14 +191,17 @@ public sealed partial class WorkflowStore
         if (limit is < 1 or > 200 || beforeRow is < 1 || snapshotRow is < 0)
             throw new ArgumentOutOfRangeException(nameof(limit));
         using var connection = journal.Open();
-        using var snapshot = EventJournal.Command(connection, null, "SELECT COALESCE(MAX(rowid),0) FROM workflow_runs;");
+        using var transaction = UsesSlots ? connection.BeginTransaction(deferred: true) : null;
+        var slotBudget = new AdmissionReadBudget();
+        if (UsesSlots) RequireSlotPolicy(connection, transaction!, Admission, slotBudget);
+        using var snapshot = EventJournal.Command(connection, transaction, "SELECT COALESCE(MAX(rowid),0) FROM workflow_runs;");
         var current = (long)snapshot.ExecuteScalar()!;
         var bound = snapshotRow ?? current;
         if (bound > current) throw new ArgumentException("The requested conversation snapshot is unavailable.");
         // Filter discovery to root turns before MIN/MAX, so titles and latest-turn ordering use
         // the same owner rows. Exact reads intentionally retain child contexts for agent inspection.
         // The remaining JSON projections are small display fields; assignments/model state stay in SQL.
-        using var command = EventJournal.Command(connection, null, $$"""
+        using var command = EventJournal.Command(connection, transaction, $$"""
             WITH turns AS (
                 SELECT conversation_id,MIN(rowid) AS first_row,MAX(rowid) AS last_row
                 FROM workflow_runs WHERE rowid <= $snapshot AND json_extract(submission,'$.definitionId')=$definition
@@ -211,7 +221,7 @@ public sealed partial class WorkflowStore
                 FROM turns JOIN workflow_runs latest ON latest.rowid=turns.last_row
                     JOIN workflow_runs first ON first.rowid=turns.first_row
                     JOIN workflow_conversations bindings ON bindings.conversation_id=latest.conversation_id
-                    LEFT JOIN workflow_conversation_titles titles ON titles.conversation_id=latest.conversation_id
+                    LEFT JOIN workflow_conversation_titles titles ON titles.conversation_id=latest.conversation_id{{(UsesSlots ? " AND 0" : "")}}
             )
             SELECT * FROM summaries
             WHERE ($before IS NULL OR last_row < $before) {{(projectId is null ? "" : "AND project=$project")}}
@@ -237,6 +247,10 @@ public sealed partial class WorkflowStore
                 DateTimeOffset.Parse(reader.GetString(5), System.Globalization.CultureInfo.InvariantCulture))
                 { TitleRevision = reader.GetInt64(8) });
         }
+        reader.Dispose();
+        if (UsesSlots)
+            for (var i = 0; i < rows.Count; i++)
+                rows[i] = SlotSummary(connection, transaction!, Admission.Snapshot!, rows[i], slotBudget);
         return new(rows.AsReadOnly(), bound, more ? last : null);
     }
 }

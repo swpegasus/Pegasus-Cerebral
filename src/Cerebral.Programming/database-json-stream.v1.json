@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "packageId": "pegasus.programming",
+  "packageVersion": "1.7.0",
+  "minimumStreamImplementationVersion": "1.0.0",
+  "outerResultBudgetPolicyVersion": 1
+}

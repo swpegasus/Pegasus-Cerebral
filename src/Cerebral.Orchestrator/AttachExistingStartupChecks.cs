@@ -24,6 +24,91 @@ namespace Cerebral.Orchestrator;
 /// No Worker executable, model, provider, installed endpoint or Source dataset is used.</summary>
 public static class AttachExistingStartupChecks
 {
+    /// <summary>Argument and child-argv checks only. Caller supplies isolated, existing path inputs;
+    /// no pipe, process, window, SDK owner capture, or persistent write is performed here.
+    /// The legacy Run/OwnedPipeFixture below is retained unchanged and is not an original-owner integration test.
+    /// </summary>
+    public static int VerifyOriginalGenerationArguments(ExistingWorkerDesktopOptions selected,
+        string configurationState, string entry, string managedHost)
+    {
+        var checks = 0;
+        void Check(bool condition, string description)
+        {
+            if (!condition) throw new InvalidOperationException("Original attached generation: " + description);
+            checks++;
+        }
+        void Refuses(string[] args)
+        {
+            var refused = false;
+            try { _ = AttachExistingStartup.ParseOptions(args); }
+            catch (Exception error) when (error is ArgumentException or IOException) { refused = true; }
+            Check(refused, "malformed or ownerless attachment refuses before startup");
+        }
+        var original = ExistingWorkerDesktopOptions.FromArguments(selected.ToArguments())!;
+        var arguments = original.ToArguments();
+        Check(arguments.Length == 12 && arguments[6] == "--worker-pid" &&
+              arguments[8] == "--worker-start-utc-ticks" && arguments[10] == "--worker-executable",
+            "the shared attachment has exactly the required ordered generation suffix");
+        Check(arguments[9] == original.WorkerGeneration.ProcessStartUtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "UTC birth ticks remain exact decimal Int64 text");
+        var basic = AttachExistingStartup.ParseOptions(arguments);
+        Check(basic.Worker.SameWorker(original) && basic.Worker.WorkerGeneration == original.WorkerGeneration &&
+              basic.ConfigurationState is null && !basic.SemanticControl && !basic.LayoutObservation,
+            "the ordinary attached route preserves the original generation");
+        var child = original.WithDesktopState(configurationState);
+        Check(child.SameWorker(original) && child.WorkerGeneration == original.WorkerGeneration &&
+              child.DesktopDataDirectory != original.DesktopDataDirectory,
+            "a private child state clone retains the complete original Worker generation");
+        var mapped = new string[] { "--configuration-state", child.DesktopDataDirectory };
+        var complete = new string[] { "--configuration-state", child.DesktopDataDirectory,
+            "--configuration-entry", entry, "--configuration-entry-sha256", new string('a', 64) };
+        foreach (var suffix in new[] { Array.Empty<string>(), mapped, complete })
+        {
+            foreach (var control in new[] { "", "--main-semantic-control", "--input-guidance-layout-control" })
+            {
+                string[] args = control.Length == 0 ? [.. arguments, .. suffix] : [.. arguments, .. suffix, control];
+                var parsed = AttachExistingStartup.ParseOptions(args);
+                Check(parsed.Worker.SameWorker(original) && parsed.Worker.WorkerGeneration == original.WorkerGeneration &&
+                      parsed.SemanticControl == (control == "--main-semantic-control") &&
+                      parsed.LayoutObservation == (control == "--input-guidance-layout-control") &&
+                      parsed.ConfigurationState == (suffix.Length == 0 ? null : child.DesktopDataDirectory),
+                    "each closed Main suffix preserves the original Worker generation");
+            }
+        }
+        var start = ConfigurationLaunchEntry.BuildStartInfo(entry, child, managedHost);
+        Check(start.ArgumentList.Count == 13 && start.ArgumentList[0] == entry &&
+              start.ArgumentList.Skip(1).SequenceEqual(child.ToArguments(), StringComparer.Ordinal),
+            "Configuration launch emits all twelve exact shared arguments after its entry");
+        Check(!start.UseShellExecute && start.CreateNoWindow,
+            "the child launch preserves its existing explicit host and shell behavior");
+        Refuses(arguments[..6]);
+        Refuses(arguments[..11]);
+        Refuses([.. arguments, "unexpected"]);
+        Refuses([.. arguments, "--main-semantic-control", "--input-guidance-layout-control"]);
+        Refuses([.. arguments, "--configuration-entry", entry, "--configuration-entry-sha256", new string('a', 64)]);
+        foreach (var (position, value) in new (int, string)[]
+        {
+            (6, "--worker-start-utc-ticks"), (8, "--worker-pid"), (10, "--unknown-worker"),
+            (7, "0"), (7, "-1"), (7, "+1"), (7, "01"), (7, "2147483648"),
+            (9, "0"), (9, "-1"), (9, "1e18"), (9, "9223372036854775807"),
+            (9, " " + arguments[9]), (9, arguments[9] + ".0"), (11, "relative-worker.exe")
+        })
+        {
+            var malformed = (string[])arguments.Clone(); malformed[position] = value; Refuses(malformed);
+        }
+        var nextPid = original.WorkerGeneration.ProcessId == int.MaxValue ? 1 : original.WorkerGeneration.ProcessId + 1;
+        var different = original with { WorkerGeneration = new ExistingWorkerGeneration(nextPid,
+            original.WorkerGeneration.ProcessStartUtcTicks, original.WorkerGeneration.Executable) };
+        Check(!original.SameWorker(different) && original.ApplicationIdentity != different.ApplicationIdentity &&
+              original.GetApplicationId("Orchestrator") == different.GetApplicationId("Orchestrator"),
+            "a different generation changes binding identity without creating a second UI-root writer key");
+        var ownerlessRefused = false;
+        try { _ = AttachExistingStartup.CreateWindow(original); }
+        catch (InvalidOperationException) { ownerlessRefused = true; }
+        Check(ownerlessRefused, "the compatibility entry cannot create an ownerless attached window");
+        return checks;
+    }
+
     public static int Run(string? previewPath = null)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("These current-user pipe/WPF checks require Windows.");

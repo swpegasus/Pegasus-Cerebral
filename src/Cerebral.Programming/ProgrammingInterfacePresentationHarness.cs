@@ -22,7 +22,7 @@ public sealed class ProgrammingInterfacePresentationHarness : IAgentHarness
         ArgumentNullException.ThrowIfNull(snapshot);
         if (snapshot.Submission.DefinitionId != ProgrammingAgentHarness.Id ||
             snapshot.Submission.DefinitionVersion != Version)
-            return new(snapshot.State.Clone(), new CompleteWorkflow(CerebralJson.Element(new
+            return new(snapshot.State.Clone(), new CompleteWorkflow(ProgrammingJson.Element(new
                 { summary = "Interface presentation protection requires the exact Develop " + Version + " edition." }), false));
         return policy.Advance(snapshot);
     }

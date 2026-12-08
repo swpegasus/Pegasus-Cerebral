@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "contract": "pegasus.cerebral.service",
+  "apiVersion": 1,
+  "id": "pegasus.generative-ui",
+  "name": "Interactive Response Composer",
+  "version": "0.1.0",
+  "description": "Stateless local validation and composition of bounded native response documents; no automatic display or action dispatch.",
+  "assembly": "Cerebral.GenerativeUiPlugin.Service.dll",
+  "entryType": "Cerebral.GenerativeUiPlugin.GenerativeUiServicePlugin"
+}

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Cerebral.Core;
 using Cerebral.Desktop;
 
@@ -6,7 +7,8 @@ namespace Cerebral.Integrator;
 public sealed partial class IntegratorWindow
 {
     private sealed record RegistrationEditSession(long Connection,
-        Func<CommandRequest, CancellationToken, Task<CommandResult>> Dispatch, HostSettings Settings);
+        Func<CommandRequest, CancellationToken, Task<CommandResult>> Dispatch, HostSettings Settings,
+        bool OwnedContextAdmissionSupported);
 
     private Func<CommandRequest, CancellationToken, Task<CommandResult>>? registrationCommandOverride;
     private Func<FieldsDialog, bool?>? registrationDialogOverride;
@@ -31,7 +33,53 @@ public sealed partial class IntegratorWindow
         if (!result.Success) throw new InvalidOperationException(result.Error ?? "Could not read the service settings.");
         // Deserialize a private snapshot: other refreshes and modal callbacks must not replace the
         // values or revision whose credentials and command arguments the owner is reviewing.
-        return new(connection, dispatch, CerebralJson.Read<HostSettings>(result.Data));
+        var ownedContextAdmissionSupported = ReadOwnedContextAdmissionSupport(result.Data);
+        return new(connection, dispatch, CerebralJson.Read<HostSettings>(result.Data), ownedContextAdmissionSupported);
+    }
+
+    private static JsonElement? ExactSettingsProperty(JsonElement data, string name)
+    {
+        if (data.ValueKind != JsonValueKind.Object)
+            throw new InvalidOperationException("The Worker returned malformed settings; reopen on a valid settings snapshot.");
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        JsonElement? found = null;
+        foreach (var property in data.EnumerateObject())
+        {
+            if (!names.Add(property.Name))
+                throw new InvalidOperationException("The Worker returned duplicate or ambiguous settings properties.");
+            if (!property.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) continue;
+            if (property.Name != name)
+                throw new InvalidOperationException("The Worker returned a settings field with an unexpected name. Reopen settings on a compatible Worker.");
+            found = property.Value;
+        }
+        return found;
+    }
+
+    private static bool ReadOwnedContextAdmissionSupport(JsonElement data)
+    {
+        var reported = ExactSettingsProperty(data, OwnedContextAdmissionField);
+        if (reported is not { } value) return false;
+        if (value.ValueKind != JsonValueKind.Null &&
+            (value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var limit) || limit <= 0))
+            throw new InvalidOperationException("The Worker returned an invalid owned identity limit; it cannot be edited or repaired here.");
+        var revision = ExactSettingsProperty(data, "revision");
+        if (revision is not { } number || number.ValueKind != JsonValueKind.Number ||
+            !number.TryGetInt32(out var currentRevision) || currentRevision < 0)
+            throw new InvalidOperationException("The Worker did not report an exact current settings revision.");
+        return true;
+    }
+
+    private static void RequireOwnedContextAdmissionAcknowledgement(JsonElement data, int requested, int expectedRevision)
+    {
+        if (!ReadOwnedContextAdmissionSupport(data))
+            throw new InvalidOperationException("The Worker did not confirm support for the saved owned identity limit.");
+        var policy = ExactSettingsProperty(data, OwnedContextAdmissionField);
+        var revision = ExactSettingsProperty(data, "revision");
+        if (policy is not { } scalar || scalar.ValueKind != JsonValueKind.Number ||
+            !scalar.TryGetInt32(out var limit) || limit != requested ||
+            revision is not { } number || number.ValueKind != JsonValueKind.Number ||
+            !number.TryGetInt32(out var acknowledgedRevision) || acknowledgedRevision != expectedRevision)
+            throw new InvalidOperationException("The Worker did not confirm the requested owned identity limit and revision. Read saved settings and reopen this editor.");
     }
 
     private void RequireRegistrationConnection(RegistrationEditSession session)
@@ -60,6 +108,10 @@ public sealed partial class IntegratorWindow
         HostSettings candidate, CancellationToken cancellationToken)
     {
         RequireRegistrationConnection(session);
+        var requestedPolicy = candidate.OwnedContextAdmissionLimit;
+        if (requestedPolicy is not null && !session.OwnedContextAdmissionSupported)
+            throw new InvalidOperationException("This Worker has not reported support for the owned identity limit; no save was sent.");
+        var expectedRevision = requestedPolicy is null ? candidate.Revision : checked(candidate.Revision + 1);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token, cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         var result = await session.Dispatch(new("settings.save", CerebralJson.Element(candidate)), timeout.Token);
@@ -74,12 +126,17 @@ public sealed partial class IntegratorWindow
             if (IsSettingsValidationError(error)) throw new SettingsDraftInvalidException(error);
             throw new InvalidOperationException(error);
         }
+        // A successful transport reply alone cannot confirm a new scalar on an older Worker.
+        // Fail through the existing unconfirmed-save gate before adopting any unverified snapshot.
+        if (requestedPolicy is { } requested)
+            RequireOwnedContextAdmissionAcknowledgement(result.Data, requested, expectedRevision);
         var saved = CerebralJson.Read<HostSettings>(result.Data);
         AdoptRegistrationSettings(saved, session.Connection);
         return saved;
     }
 
     private static bool IsSettingsValidationError(string error) =>
+        error == "Owned-context admission limit must be positive." ||
         error.StartsWith("Invalid queue,", StringComparison.Ordinal) ||
         error.StartsWith("History limits must", StringComparison.Ordinal) ||
         error.StartsWith("Logical processor policy", StringComparison.Ordinal) ||

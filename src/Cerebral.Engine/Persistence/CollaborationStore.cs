@@ -96,6 +96,15 @@ public sealed partial class CollaborationStore(EventJournal journal)
         return ReadTask(connection, null, id);
     }
 
+    /// <summary>Read the original task by its accepted request identity after a lost
+    /// response. The caller must separately establish current owner and source scope.</summary>
+    public CollaborationTask? FindByRequestId(string requestId)
+    {
+        Identifier(requestId, nameof(requestId));
+        using var connection = journal.Open();
+        return ReadTaskByRequest(connection, null, requestId);
+    }
+
     public bool IsTargetConversation(string conversationId)
     {
         Identifier(conversationId, nameof(conversationId));
@@ -107,13 +116,47 @@ public sealed partial class CollaborationStore(EventJournal journal)
     }
 
     public CollaborationTask AttachAttempt(string taskId, long expectedRevision, WorkflowRun run) =>
-        Mutate(taskId, expectedRevision, "attempt.attached", current =>
+        Mutate(taskId, expectedRevision, "attempt.attached", current => AttachedAttempt(current, run));
+
+    // An initial child is already runnable at acceptance. Commit its real task attachment in
+    // that same journal transaction so neither the scheduler nor a direct runtime call can
+    // observe a queued child whose original attempt is still unattached.
+    internal static CollaborationTask AttachInitialAttemptInTransaction(SqliteConnection connection,
+        SqliteTransaction transaction, WorkflowRun run)
+    {
+        if (run.Submission.Caller is not { Kind: EventActorKind.Service, Id: "cerebral.collaboration" } ||
+            run.Submission.InitialHostOperation is null || run.Status != WorkflowStatus.Queued ||
+            run.Effect?.State != WorkflowEffectState.Prepared)
+            throw Conflict("Only a genuine prepared initial collaboration child can attach atomically.");
+        using var query = EventJournal.Command(connection, transaction,
+            "SELECT payload FROM collaboration_tasks WHERE attempt_id=$attempt;");
+        query.Parameters.AddWithValue("$attempt", run.Id);
+        var current = query.ExecuteScalar() is string json ? Deserialize<CollaborationTask>(json) :
+            throw Conflict("The original collaboration attempt is unavailable.");
+        if (current.Revision != 1 || current.AttemptNumber != 1 || current.IsTerminal ||
+            current.Status != CollaborationTaskStatus.Queued || current.CancelRequested ||
+            current.TargetRunId is not null || current.TargetProjectId != run.Submission.ProjectId ||
+            current.SourceRunId is null || run.Submission.ParentRunId is not null)
+            throw Conflict("The original collaboration attempt changed before initial attachment.");
+        var candidate = Freeze(AttachedAttempt(current, run));
+        var updated = candidate with
         {
-            if (run.Id != current.AttemptId || run.Submission.ConversationId != current.Request.TargetConversationId ||
-                run.Submission.ProfileId != current.TargetProfileId)
-                throw Conflict("Target workflow identity does not match the collaboration attempt.");
-            return Project(current, run) with { TargetRunId = run.Id };
-        });
+            Revision = checked(current.Revision + 1),
+            UpdatedAt = DateTimeOffset.UtcNow
+        };
+        ValidateTask(updated);
+        WriteTask(connection, transaction, updated);
+        AppendEvent(connection, transaction, updated, "attempt.attached", Element(new { }));
+        return Freeze(updated);
+    }
+
+    private static CollaborationTask AttachedAttempt(CollaborationTask current, WorkflowRun run)
+    {
+        if (run.Id != current.AttemptId || run.Submission.ConversationId != current.Request.TargetConversationId ||
+            run.Submission.ProfileId != current.TargetProfileId)
+            throw Conflict("Target workflow identity does not match the collaboration attempt.");
+        return Project(current, run) with { TargetRunId = run.Id };
+    }
 
     public CollaborationTask Synchronize(string taskId, long expectedRevision, WorkflowRun run) =>
         Mutate(taskId, expectedRevision, "attempt.synchronized", current =>

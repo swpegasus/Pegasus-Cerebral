@@ -2,7 +2,6 @@ using System.Text;
 using System.Text.Json;
 using Cerebral.Core;
 using Cerebral.Programming;
-using Microsoft.Data.Sqlite;
 
 namespace Cerebral.Worker.Tests;
 
@@ -10,11 +9,21 @@ public static class ProgrammingLibraryTests
 {
     public static void Run()
     {
-        var root = Path.Combine(Path.GetTempPath(), "cerebral-programming-" + Guid.NewGuid().ToString("N")); var checks = 0;
+        var root = ProgrammingOwnedDatabaseFixture.Current.CreateChild("library"); var checks = 0;
         void Check(bool condition, string message) { if (!condition) throw new Exception("FAIL: " + message); checks++; Console.WriteLine("PASS: " + message); }
         try
         {
-            var source = Path.Combine(root, "Source"); Directory.CreateDirectory(source); var library = new ProgrammingLibrary(Path.Combine(root, "Data"));
+            var source = Path.Combine(root, "Source"); Directory.CreateDirectory(source);
+            var runtimeData = Path.Combine(root, "RuntimeData"); Directory.CreateDirectory(runtimeData);
+            var libraryData = Path.Combine(runtimeData, "pegasus.programming"); var projectsDirectory = Path.Combine(libraryData, "Projects");
+            var absentBeforeConstruction = !Path.Exists(projectsDirectory);
+            var library = ProgrammingOwnedDatabaseFixture.Current.CreateLibrary(libraryData);
+            var absentAfterConstruction = !Path.Exists(projectsDirectory);
+            _ = library.Status(); var absentAfterStatus = !Path.Exists(projectsDirectory);
+            var emptyProjects = library.List();
+            Check(absentBeforeConstruction && absentAfterConstruction && absentAfterStatus && !Path.Exists(projectsDirectory) && emptyProjects.Count == 0,
+                "construction, status and complete empty observation do not create the Projects root before actual Create");
+            Check(!typeof(ProgrammingLibrary).Assembly.IsCollectible && !typeof(ProgrammingLibraryTests).Assembly.IsCollectible, "expected JSON calculation types are noncollectible");
             var project = library.Create("Fixture application", source, "Exercise durable development planning.");
             Check(project.Id.Length == 32 && project.RootPath == Path.GetFullPath(source) && library.List().Count == 1, "programming project creation stores one portable SQLite workspace");
             Check(library.Create("Duplicate", source, "Ignored duplicate").Id == project.Id && library.List().Count == 1, "the same source root resolves to its existing programming project");
@@ -28,20 +37,37 @@ public static class ProgrammingLibraryTests
             Check(replacementRejected, "an established programming plan cannot be silently replaced");
             var item = planned.Milestones[0].Items[0]; var updated = library.UpdateItem(project.Id, item.Id, "done", "Created and inspected.", [Path.Combine(source, "App.csproj")]);
             var decision = library.RecordDecision(project.Id, "UI framework", "Use WinForms for the fixture.", "The request names Windows Forms.");
-            var result = library.RecordCheck(project.Id, "build", "dotnet build App.csproj", "passed", "Fixture-recorded check, not compiler evidence.");
+            var recordedCheck = library.RecordCheck(project.Id, "build", "dotnet build App.csproj", "passed", "Fixture-recorded check, not compiler evidence.");
             var inspected = library.Inspect(project.Id);
-            Check(updated.Status == "done" && inspected.Project.OpenItemCount == 2 && decision.Id > 0 && result.Outcome == "passed", "work status, decisions, and recorded check summaries round-trip through SQLite");
+            Check(updated.Status == "done" && inspected.Project.OpenItemCount == 2 && decision.Id > 0 && recordedCheck.Outcome == "passed", "work status, decisions, and recorded check summaries round-trip through SQLite");
             var context = JsonSerializer.Serialize(library.Context(project.Id, "continue implementation", 4096));
             Check(context.Contains("continue implementation", StringComparison.Ordinal) && context.Contains("UI framework", StringComparison.Ordinal) && !context.Contains("Create project\",\"details", StringComparison.Ordinal), "bounded programming context selects current work and recent durable decisions without copying source files");
             RunContextBounds(library, root, Check);
+            var large = library.Create("Large stored cell", Path.Combine(root, "Large"), "");
+            // Legal SQLite TEXT, written through bounded owned parameters under one
+            // transaction. Its surrogate deliberately straddles a 4096-char read boundary.
+            var text = new string('x', 4095) + "\U0001F600" + new string('\u96ea', 360000);
+            ProgrammingOwnedDatabaseFixture.Current.SetLargePurpose(library, large.Id, text);
+            Check(library.Inspect(large.Id).Project.Purpose == text, "greater-than-1MiB TEXT write/read is lossless across bounded surrogate-safe segments");
+            var runtime = ProgrammingOwnedDatabaseFixture.Current.CreateRuntime(runtimeData);
+            var original = runtime.CommandFor("programming.inspect")!.ExecuteAsync("programming.inspect", CerebralJson.Element(new { projectId = large.Id }), CancellationToken.None);
+            var actual = original.GetAwaiter().GetResult();
+            Check(actual is JsonElement result && result.GetProperty("project").GetProperty("purpose").GetString() == text,
+                "actual admitted Runtime returns the same large stored TEXT through selected streamed SQL");
+            using (var frame = new MemoryStream())
+            {
+                var write = LocalWorkerProtocol.WriteAsync(frame, CommandResult.Ok(actual)); write.GetAwaiter().GetResult();
+                Check(frame.Length > 1024 * 1024 && frame.Length <= LocalWorkerProtocol.MaximumFrameBytes + 4,
+                    "legal greater-than-1MiB domain response retains the complete old public frame boundary");
+            }
             checks += ProgrammingCohesiveLibraryTests.Run();
             Console.WriteLine($"Programming library: {checks} local SQLite/filesystem fixture checks passed; no source commands or models invoked.");
         }
         finally
         {
-            SqliteConnection.ClearAllPools(); var temporary = Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (!Path.GetFullPath(root).StartsWith(temporary, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) throw new InvalidOperationException("Refusing cleanup outside the test workspace.");
-            if (Directory.Exists(root)) Directory.Delete(root, true);
+            // The enclosing cold scope joins actual owners and checks native exclusive closure.
+            // Retain the fixture tree on success and failure; never globally clear or force-delete.
+            Console.WriteLine("PROGRAMMING_LIBRARY_DATA_RETAINED " + Path.GetFileName(root));
         }
     }
 
@@ -65,8 +91,13 @@ public static class ProgrammingLibraryTests
                 kind + " omission preserves exact count and sparse ordered endpoint IDs");
         }
 
+        // Synthetic source metadata only: no filesystem access or tool grant.
+        // Actual database custody remains in the admitted fixture data directory.
+        var contextMetadataRoot = Path.GetFullPath(Path.DirectorySeparatorChar == '\\' ? @"C:\ctx" : "/ctx");
+        var unicodeSourceRoot = Path.GetFullPath(Path.Combine(contextMetadataRoot, "Unicode"));
+        var bulkSourceRoot = Path.GetFullPath(Path.Combine(contextMetadataRoot, "Bulk"));
         var unicode = string.Concat(Enumerable.Repeat("\u96ea\U0001F600\"\\\n", 300));
-        var project = library.Create("Unicode \"workspace\"", Path.Combine(root, "Unicode"), new string('\u96ea', 4000));
+        var project = library.Create("Unicode \"workspace\"", unicodeSourceRoot, new string('\u96ea', 4000));
         var plan = library.SavePlan(project.Id,
         [
             new("Repeated title", "", Enumerable.Range(1, 9).Select(i => new ProgrammingPlanItem("Large " + i, unicode, "code")).ToArray()),
@@ -85,7 +116,7 @@ public static class ProgrammingLibraryTests
         var json = Json(projection);
         check(json.GetProperty("project").GetProperty("id").GetString() == project.Id &&
             json.GetProperty("project").GetProperty("rootPath").GetString() == project.RootPath &&
-            json.GetProperty("focus").GetString() == acceptedFocus, "project/root/normalized focus anchors survive without clipping");
+            json.GetProperty("focus").GetString() == acceptedFocus && project.RootPath == unicodeSourceRoot, "project/root/normalized focus anchors survive without clipping");
         check(json.GetProperty("truncated").GetBoolean() &&
             json.GetProperty("omitted").GetProperty("projectFields").EnumerateArray().Any(value => value.GetString() == "purpose"),
             "reducible project fields and whole entries are explicitly omitted");
@@ -111,16 +142,27 @@ public static class ProgrammingLibraryTests
             "returned work is a complete original prefix, preserving item and milestone coordinates");
         Omission(prefix, "active", prefixPlan.Milestones[0].Items.Select(value => value.Id).ToArray(), first.Length);
 
-        var bulk = library.Create("Maximum plan", Path.Combine(root, "Bulk"), "");
+        var bulk = library.Create("Maximum plan", bulkSourceRoot, "");
         var bulkPlan = library.SavePlan(bulk.Id, Enumerable.Range(1, 50).Select(milestone =>
             new ProgrammingPlanMilestone("Milestone " + milestone, "", Enumerable.Range(1, 100)
                 .Select(index => new ProgrammingPlanItem("Item " + index, "", "code")).ToArray())).ToArray());
         var all = bulkPlan.Milestones.SelectMany(milestone => milestone.Items).ToArray();
+        using (var graph = JsonDocument.Parse(Serialize(bulkPlan)))
+        {
+            static long Nodes(JsonElement value) => 1 + (value.ValueKind == JsonValueKind.Object
+                ? value.EnumerateObject().Sum(p => Nodes(p.Value))
+                : value.ValueKind == JsonValueKind.Array ? value.EnumerateArray().Sum(Nodes) : 0);
+            check(all.Length == 5000 && Nodes(graph.RootElement) == 50363 &&
+                bulk.RootPath == bulkSourceRoot && bulkPlan.Project.RootPath == bulkSourceRoot,
+                "maximum 5000-item plan preserves all 50,363 nodes without a single-result SDK cap");
+        }
         var tiny = Json(library.Context(bulk.Id, "continue", 1024));
-        check(Serialize(tiny).Length <= 1024, "5,000 work items retain bounded omission metadata at 1 KiB");
+        check(Serialize(tiny).Length <= 1024 && tiny.GetProperty("project").GetProperty("rootPath").GetString() == bulkSourceRoot,
+            "5,000 work items retain bounded omission metadata at 1 KiB");
         Omission(tiny, "active", all.Select(value => value.Id).ToArray(), tiny.GetProperty("active").GetArrayLength());
         var large = Json(library.Context(bulk.Id, "continue", 24 * 1024));
-        check(Serialize(large).Length <= 24 * 1024 && large.GetProperty("active").GetArrayLength() == 40,
+        check(Serialize(large).Length <= 24 * 1024 && large.GetProperty("active").GetArrayLength() == 40 &&
+            large.GetProperty("project").GetProperty("rootPath").GetString() == bulkSourceRoot,
             "24 KiB context retains the existing 40-item selection limit");
         Omission(large, "active", all.Select(value => value.Id).ToArray(), 40);
 
@@ -143,16 +185,9 @@ public static class ProgrammingLibraryTests
             !historyDetails.Decisions.Any(value => value.Id == oldestDecisionId) && !historyDetails.Checks.Any(value => value.Id == oldestCheckId) &&
             historyContext.GetProperty("omitted").GetProperty("scope").GetString() == "ordered inspect suffixes; active=planned|active|blocked; history=latest100",
             "declared suffix scope covers current inspect's recent 100, not entire 101-row history or integer ID ranges");
-        using (var historyDatabase = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = Path.Combine(root, "Data", "Projects", history.Id, "ProgrammingProject.db"), Mode = SqliteOpenMode.ReadOnly
-        }.ToString()))
-        {
-            historyDatabase.Open(); using var command = historyDatabase.CreateCommand();
-            command.CommandText = "SELECT (SELECT COUNT(*) FROM decisions), (SELECT COUNT(*) FROM checks);";
-            using var reader = command.ExecuteReader(); reader.Read();
-            check(reader.GetInt64(0) == 101 && reader.GetInt64(1) == 101, "projection retains older SQLite history outside inspect's recent window");
-        }
+        var retainedHistory = ProgrammingOwnedDatabaseFixture.Current.HistoryCounts(library, history.Id);
+        check(retainedHistory.Decisions == 101 && retainedHistory.Checks == 101,
+            "projection retains older SQLite history outside inspect's recent window");
 
         var empty = library.Create("Empty", Path.Combine(root, "Empty"), "");
         var whole = library.Context(empty.Id, new string('f', 700), 24 * 1024);

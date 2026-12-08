@@ -111,7 +111,7 @@ public sealed partial class ModelRuntime
     }
 
     private sealed class UsageTrackingGeneration(ModelRuntime owner, IPreparedModelGeneration inner)
-        : IPreparedModelGeneration, IUsageTrackedGeneration, IBoundGenerationTelemetry, IModelReleaseObservation
+        : IPreparedModelGeneration, IUsageTrackedGeneration, IBoundGenerationTelemetry, IModelReleaseObservation, INativeOutputRejectionSource
     {
         private int used;
         private GenerationTelemetryBinding? telemetryBinding;
@@ -121,6 +121,8 @@ public sealed partial class ModelRuntime
         public ModelRuntime Owner => owner;
         public PreparedModelMetadata Metadata => inner.Metadata;
         public bool ReleaseConfirmed => inner is IModelReleaseObservation observed && observed.ReleaseConfirmed;
+        public LlamaPreparedReasoningGeneration.OutputRejectionProof? ObserveOutputRejection() =>
+            ReleaseConfirmed ? (inner as INativeOutputRejectionSource)?.ObserveOutputRejection() : null;
 
         public async Task<ModelGenerationResult> GenerateAsync(Action<string>? onText, CancellationToken cancellationToken)
         {

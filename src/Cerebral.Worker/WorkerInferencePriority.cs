@@ -4,7 +4,7 @@ using Cerebral.Contracts.Workflows;
 
 namespace Cerebral.Worker;
 
-internal enum InferencePriority { Normal, Interactive }
+internal enum InferencePriority { Normal, Interactive, Coordinator }
 
 /// <summary>Host-only admission provenance. Provider requests and plugin SDKs carry no priority value.</summary>
 internal static class WorkerInferencePriority
@@ -12,10 +12,19 @@ internal static class WorkerInferencePriority
     private static readonly AsyncLocal<InferencePriority?> current = new();
     internal static InferencePriority Current => current.Value ?? InferencePriority.Normal;
 
-    internal static InferencePriority ForSubmission(WorkflowSubmission submission) =>
-        submission.Caller?.Kind == EventActorKind.User && submission.ParentRunId is null &&
-        submission.DefinitionId == ConversationWorkflowModule.DefinitionId
-            ? InferencePriority.Interactive : InferencePriority.Normal;
+    internal static InferencePriority ForSubmission(WorkflowSubmission submission)
+    {
+        // Only the existing host-authored root submission provenance establishes a control
+        // role. Profile names, saved contexts and task participant labels never do.
+        if (submission.ParentRunId is not null || submission.DefinitionId != ConversationWorkflowModule.DefinitionId)
+            return InferencePriority.Normal;
+        return submission.Caller switch
+        {
+            { Kind: EventActorKind.User } => InferencePriority.Interactive,
+            { Kind: EventActorKind.Service, Id: "cerebral.collaboration" } => InferencePriority.Coordinator,
+            _ => InferencePriority.Normal
+        };
+    }
 
     internal static IDisposable Enter(InferencePriority priority) => new Scope(priority);
     internal static IModelRuntimeAdapter Apply(IModelRuntimeAdapter adapter, InferencePriority priority) =>

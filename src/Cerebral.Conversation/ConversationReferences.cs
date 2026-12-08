@@ -12,6 +12,23 @@ public sealed partial class ConversationAgentHarness
         MatchPending(state, effect);
         if (effect.State != WorkflowEffectState.Succeeded || effect.Result is not { } result)
             return Finish(state, false, effect.Error ?? "Accepted conversation history could not be read.");
+        var next = AdoptHistoryResult(input, state, result, runId, profileId);
+        if (!Fits(next)) return ContextFull(state);
+        if (!state.HistoryLoaded)
+        {
+            if (next.ContextContributions is not null) return ContinueInitialConversation(input, next);
+            if (input.ForceCompaction && CanCompact(Window(next)))
+                return RequestCompaction(input, next, "The owner requested one measured compaction before this turn.");
+            return ContinueInitialConversation(input, next);
+        }
+        return RequestModel(input, next);
+    }
+
+    // Both entry paths consume the actual confirmed History result. The initial host-operation
+    // path uses this only for an explicit human subturn, never to manufacture policy or history.
+    private static HarnessState AdoptHistoryResult(Input input, HarnessState state, JsonElement result,
+        string runId, string profileId)
+    {
         var admitted = state.ContextContributions is not null ? ReadContextContributionsAdmission(result, state) : state;
         admitted = ReadToolContextAdmissions(result, admitted);
         admitted = ReadReasoningAdjustmentAdmission(result, admitted, runId, profileId);
@@ -28,6 +45,9 @@ public sealed partial class ConversationAgentHarness
         var personality = state.ContextContributions is not null ? null : ReadPersonalityAdmission(result, state);
         var data = result.Deserialize<HistoryData>(Json);
         admitted = ReadMainHostActions(input, admitted, data?.MainHostActions, runId);
+        if (!state.HistoryLoaded) admitted = admitted with { ChildOutcomeAvailable = data?.ChildOutcomeAvailable == true, AgentDirectoryAvailable = data?.AgentDirectoryAvailable == true, TaskWorkflowAvailable = data?.TaskWorkflowAvailable == true,
+            TaskProgressAvailable = data?.TaskProgressAvailable == true && data?.TaskWorkflowAvailable == true,
+            TaskRetainedEvidenceAvailable = data?.TaskRetainedEvidenceAvailable == true && data?.TaskWorkflowAvailable == true };
         if (data?.Context is not { } window || data.SnapshotSequence < 0 ||
             data.HasOlder != (data.BeforeSequence is not null) || data.BeforeSequence is < 1 ||
             window.Contributions.Any(source => !source.BeforeCurrentInput) ||
@@ -60,14 +80,66 @@ public sealed partial class ConversationAgentHarness
         };
         ContextValidation.ValidateWindow(Window(next));
         ValidateToolContextProjectionState(next);
-        if (!Fits(next)) return ContextFull(state);
-        if (!state.HistoryLoaded)
+        return next;
+    }
+
+    private static ChildOutcomeRequest ReadChildAction(JsonElement action) =>
+        ChildOutcomeContract.ParseRequest(Element(new
         {
-            if (next.ContextContributions is not null) return ContinueInitialConversation(input, next);
-            if (input.ForceCompaction && CanCompact(Window(next)))
-                return RequestCompaction(input, next, "The owner requested one measured compaction before this turn.");
-            return ContinueInitialConversation(input, next);
+            runId = action.GetProperty("runId").Clone(), revision = action.GetProperty("revision").Clone(),
+            outcomeSha256 = action.GetProperty("outcomeSha256").Clone(), offset = action.GetProperty("offset").Clone(),
+            limit = action.GetProperty("limit").Clone()
+        }));
+
+    private static WorkflowStep RequestChildRead(Input input, HarnessState state, JsonElement action)
+    {
+        if (!state.ChildOutcomeAvailable) return Repair(input, state, "Child outcome reading is unavailable for this accepted state.");
+        var request = ReadChildAction(action);
+        var handle = new ChildOutcomeHandle(request.RunId, request.Revision, request.OutcomeSha256);
+        var fresh = state.StaleChild == handle;
+        if (state.StaleChild is { } stale && stale.RunId == handle.RunId && !fresh ||
+            (fresh ? request.Offset != 0 : !state.ChildHandles.Contains(handle)))
+            return Repair(input, state, "Use only the emitted handle or explicit stale restart at byte zero.");
+        var key = $"{handle.RunId}:{handle.Revision}:{handle.OutcomeSha256}:{request.Offset}:{request.Limit}";
+        if (state.ChildReads.Count >= MaximumLookups || state.ChildReads.Contains(key, StringComparer.Ordinal))
+            return Repair(input, state, "Child pages are bounded/repeated; no work was replayed.");
+        var next = state with
+        {
+            Phase = "child-read", PendingChildRead = request, PendingArguments = Element(request),
+            ChildReads = [.. state.ChildReads, key]
+        };
+        return Fits(next) ? Invoke(next, ChildOutcomeContract.CommandId, Element(request)) : ContextFull(state);
+    }
+
+    private static WorkflowStep ReceiveChildRead(Input input, HarnessState state, WorkflowEffect effect, string runId)
+    {
+        MatchPending(state, effect);
+        var request = state.PendingChildRead ?? throw new ArgumentException("No child page is pending.");
+        var next = state with { PendingChildRead = null, PendingArguments = null };
+        string content;
+        if (effect.State == WorkflowEffectState.Succeeded && effect.Result is { } value)
+        {
+            var read = ChildOutcomeContract.ParseRead(value);
+            var expected = new ChildOutcomeHandle(request.RunId, request.Revision, request.OutcomeSha256);
+            if (read.ParentRunId != runId || read.Requested != expected ||
+                read.Disposition == "page" && (read.Page!.Offset != request.Offset || read.Page.Limit != request.Limit))
+                throw new ArgumentException("Child page changed its request/parent.");
+            if (read.Disposition == "stale")
+                next = next with { StaleChild = read.Current };
+            else if (next.StaleChild == read.Current)
+                next = next with
+                {
+                    ChildHandles = next.ChildHandles.Where(handle => handle.RunId != read.Current!.RunId).Append(read.Current!).ToArray(),
+                    StaleChild = null
+                };
+            content = "Read-only child evidence; not execution/review success. Fragment, not complete JSON. " +
+                "Stale requires a new explicit offset0 request; no replay/history.\n" + Element(read).GetRawText();
         }
+        else if (effect.State == WorkflowEffectState.Failed)
+            content = "Child evidence unavailable; original statuses retained; no replay.\n" + effect.Error;
+        else return Finish(state, false, "Child read unconfirmed; no retry.");
+        next = Append(next, "child-read." + effect.Id, "child-reference", "user", content,
+            ContextRequirement.Required, effect.Id, alreadyBounded: true);
         return RequestModel(input, next);
     }
 
@@ -197,7 +269,7 @@ public sealed partial class ConversationAgentHarness
         // Keep fragments unparsed and unchanged so UTF-8 offsets still describe the source.
         json is null ? header : header + ReferencePageSeparator + json;
 
-    private static bool IsReadReferenceCategory(string category) => category is "history-reference" or "receipt-reference";
+    private static bool IsReadReferenceCategory(string category) => category is "history-reference" or "receipt-reference" or "child-reference";
 
     private static HarnessState ReleaseConsumedReadReferences(HarnessState state, IReadOnlySet<string>? sourceIds = null)
     {

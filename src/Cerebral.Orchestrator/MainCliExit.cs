@@ -1,10 +1,14 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Cerebral.Core;
 using Cerebral.Desktop;
+using Microsoft.Win32.SafeHandles;
 
 namespace Cerebral.Orchestrator;
 
@@ -158,4 +162,186 @@ internal static class MainExitCommand
 
     private static void Write(bool ok, string state, string? instanceId, string detail) =>
         Console.WriteLine(JsonSerializer.Serialize(new { ok, state, instanceId, detail }, CerebralJson.Options));
+}
+
+internal sealed record MainForceExitResult(bool Ok, string State, string? InstanceId, string Detail);
+
+// Force Exit is an exact-process fallback. It does not ask Main's dispatcher to
+// answer while that dispatcher or graceful cleanup may be stuck, and it never
+// treats termination as proof that drafts, plugins, or Worker work completed.
+internal static class MainForceExitCommand
+{
+    internal static async Task<int> RunAsync(string[] args)
+    {
+        if (!(args.Length == 1 && args[0] == "--force-exit") &&
+            !(args.Length == 3 && args[0] == "--force-exit" && args[1] == "--endpoint"))
+        {
+            Console.Error.WriteLine("Usage: --force-exit [--endpoint <absolute-control.json>]. Use this Cerebral payload as the signed-in owner.");
+            return 2;
+        }
+        MainForceExitResult result;
+        try
+        {
+            var descriptor = args.Length == 3 ? args[2] :
+                Path.Combine(InstallationPaths.CurrentUserDataDirectory, "Desktop", "control.json");
+            result = await ExecuteAsync(descriptor);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            result = new(false, "refused", null,
+                "No Main process was terminated. Selected owner-root admission failed: " + error.GetType().Name);
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = result.Ok, state = result.State, instanceId = result.InstanceId, detail = result.Detail
+        }, CerebralJson.Options));
+        return result.Ok ? 0 : result.State == "uncertain" ? 3 : 2;
+    }
+
+    internal static async Task<MainForceExitResult> ExecuteAsync(string descriptorPath)
+    {
+        SemanticControlEndpoint? endpoint = null;
+        MainRecoveryOwner? recoveryOwner = null;
+        var terminationAttempted = false;
+        try
+        {
+            using var admissionDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            try
+            {
+                endpoint = await SemanticControlIdentity.ReadEndpointAsync(descriptorPath, DesktopControlProtocol.Product,
+                    DesktopControlProtocol.PipePrefix, admissionDeadline.Token);
+            }
+            catch (FileNotFoundException)
+            {
+                // Startup can hang before the normal endpoint is published. Only an
+                // exactly absent descriptor may use the already-durable owner marker.
+            }
+            catch (DirectoryNotFoundException)
+            {
+                // A fresh isolated workspace may not have published Desktop yet.
+                // The existing dirty owner marker still has to admit the exact process.
+            }
+            recoveryOwner = MainProcessRecoveryMarker.ReadDirtyOwner(descriptorPath);
+            if (endpoint is not null) MainProcessRecoveryMarker.RequireDirtyGeneration(descriptorPath, endpoint);
+            using var pinned = OpenProcess(0x00101001 /* SYNCHRONIZE | QUERY_LIMITED_INFORMATION | TERMINATE */,
+                false, recoveryOwner.ProcessId);
+            if (pinned.IsInvalid)
+                throw new UnauthorizedAccessException("The exact Main process cannot be held for Force Exit.");
+            using var target = Process.GetProcessById(recoveryOwner.ProcessId);
+            // The kernel cannot recycle this PID while its exact process object is held.
+            using var caller = Process.GetCurrentProcess();
+            using var owner = WindowsIdentity.GetCurrent();
+            var callerSid = owner.User?.Value ?? throw new UnauthorizedAccessException("The signed-in account is unavailable.");
+            var started = target.StartTime.ToUniversalTime();
+            if (target.HasExited || target.SessionId != recoveryOwner.SessionId ||
+                caller.SessionId != recoveryOwner.SessionId ||
+                started.Ticks.ToString(CultureInfo.InvariantCulture) != recoveryOwner.ProcessStartUtcTicks)
+                throw new InvalidOperationException("The exact Main process generation is no longer present.");
+            if (!OpenProcessToken(pinned, 0x0008 /* TOKEN_QUERY */, out var token) || token.IsInvalid)
+                throw new UnauthorizedAccessException("The exact Main process owner cannot be inspected.");
+            using (token)
+            using (var targetOwner = new WindowsIdentity(token.DangerousGetHandle()))
+                if (targetOwner.User?.Value != callerSid)
+                    throw new UnauthorizedAccessException("The Main process belongs to another account.");
+            var image = target.MainModule?.FileName
+                ?? throw new InvalidOperationException("The exact Main process image is unavailable.");
+            var entry = typeof(Program).Assembly.Location;
+            if (string.IsNullOrEmpty(entry) || !Path.IsPathFullyQualified(entry))
+                throw new InvalidOperationException("This Cerebral payload has no pinnable managed entry.");
+            var appHost = Path.ChangeExtension(entry, ".exe");
+            var managedHost = image.Equals(appHost, StringComparison.OrdinalIgnoreCase)
+                ? null : SemanticControlIdentity.ResolveManagedHost();
+            var argv = WindowsProcessArguments.ReadNativeArgv(recoveryOwner.ProcessId);
+            var observed = new InstalledWorkerProcessObservation(recoveryOwner.ProcessId, callerSid, image,
+                target.SessionId, started.ToFileTimeUtc());
+            var imageAdmitted = endpoint is not null
+                ? SemanticControlIdentity.PeerMatches(endpoint, observed, argv, callerSid, caller.SessionId,
+                    appHost, managedHost, entry)
+                : MarkerOnlyImageMatches(image, argv, appHost, managedHost, entry);
+            if (!imageAdmitted ||
+                !WindowsProcessArguments.ReadNativeArgv(recoveryOwner.ProcessId).SequenceEqual(argv, StringComparer.Ordinal))
+                throw new UnauthorizedAccessException("The exact process is not this Cerebral Main payload.");
+            var payloadIndex = SameLocalFile(image, appHost) ? 1 : 2;
+            var launchHash = MainLaunchArguments.HashAndValidate(argv, payloadIndex,
+                recoveryOwner.Mode, recoveryOwner.UserDataDirectory);
+            if (launchHash != recoveryOwner.LaunchArgvSha256)
+                throw new UnauthorizedAccessException("The live Main launch differs from its durable owner coordinate.");
+            // Terminate the retained process handle only. This call cannot select a later
+            // process by name or PID and intentionally leaves the durable marker dirty.
+            terminationAttempted = true;
+            if (!TerminateProcess(pinned, 122))
+                throw new Win32Exception(Marshal.GetLastPInvokeError());
+            using var observation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await target.WaitForExitAsync(observation.Token);
+            return new(true, "forced-exit", endpoint?.InstanceId ?? recoveryOwner.Generation,
+                "The exact Main process exited forcibly. Draft, plugin, and Worker outcomes remain unconfirmed; review the unclean marker on next launch.");
+        }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            return new(false, terminationAttempted ? "uncertain" : "refused",
+                endpoint?.InstanceId ?? recoveryOwner?.Generation,
+                terminationAttempted
+                    ? "Termination was attempted on the retained Main process, but its exit was not confirmed. Inspect that exact generation; do not retry automatically. " + error.GetType().Name
+                    : "No Main process was terminated. Exact owner admission failed: " + error.GetType().Name);
+        }
+    }
+
+    private static bool MarkerOnlyImageMatches(string image, string[] argv, string appHost,
+        string? managedHost, string entry) =>
+        argv.Length > 0 && SameLocalFile(argv[0], image) &&
+        (SameLocalFile(image, appHost) || managedHost is not null &&
+            SameLocalFile(image, managedHost) && argv.Length > 1 && SameLocalFile(argv[1], entry));
+
+    private static bool SameLocalFile(string supplied, string expected)
+    {
+        if (string.IsNullOrWhiteSpace(supplied) || supplied.Length < 4 ||
+            !char.IsAsciiLetter(supplied[0]) || supplied[1] != ':' ||
+            supplied[2] is not ('\\' or '/') || !Path.IsPathFullyQualified(supplied) ||
+            supplied.StartsWith(@"\\", StringComparison.Ordinal) || supplied.AsSpan(2).Contains(':')) return false;
+        var path = Path.GetFullPath(supplied);
+        _ = ExistingWorkerDesktopOptions.NormalizeLocalDirectory(Path.GetDirectoryName(path)!);
+        return path.Equals(Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit,
+        int processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);
+}
+
+// This effect is available only inside the current Main process after an explicit choice.
+// It does not read the recovery marker or resolve a PID, so a failed marker write cannot
+// strand the user in a blocked Main. Native termination skips Closing/ProcessExit callbacks;
+// the marker and every unconfirmed receipt therefore remain dirty.
+internal sealed class MainNativeSelfExit(Func<bool> terminate)
+{
+    private int attempted;
+    internal bool Attempted => Volatile.Read(ref attempted) != 0;
+
+    internal static MainNativeSelfExit ForCurrentProcess() =>
+        new(() => TerminateProcess(GetCurrentProcess(), 122));
+
+    internal void TerminateOnce()
+    {
+        if (Interlocked.Exchange(ref attempted, 1) != 0)
+            throw new InvalidOperationException("Native Main termination was already attempted. Inspect this process.");
+        if (!terminate()) throw new Win32Exception(Marshal.GetLastPInvokeError(),
+            "Native termination of this Main process was not confirmed.");
+        // On Windows a successful termination of the current process does not return here.
+        throw new InvalidOperationException("Native Main termination returned without observed process exit. Do not retry automatically.");
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 }

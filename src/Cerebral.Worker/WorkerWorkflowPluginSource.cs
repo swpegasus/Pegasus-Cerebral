@@ -31,7 +31,7 @@ public sealed partial class WorkerWorkflowEffects
                   tests.Mode == InterfacePluginTestModes.RepairBeforeInstall && presentation.Status == "failed" &&
                     presentation.Plugin is null && presentation.ClaimId is not null && presentation.CompletedAt is not null))
                 throw new AdmissionException("The source coordinate has no exact owner-approved automatic QA receipt.");
-            var workflows = new WorkflowStore(new EventJournal(Path.Combine(store.DirectoryPath, "engine.db")));
+            var workflows = new WorkflowStore(new EventJournal(store.EngineDatabasePath));
             var source = workflows.Get(presentation.JobId).Submission;
             var original = workflows.Get(tests.OriginRunId).Submission;
             if (source.ConversationId != accepted.ConversationId || original.ConversationId != accepted.ConversationId ||

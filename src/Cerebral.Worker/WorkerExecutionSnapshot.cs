@@ -599,8 +599,24 @@ public static class WorkerExecutionSnapshot
             .Distinct(StringComparer.Ordinal).ToList();
         if (snapshot.ChatPermissions is null)
             effective.Capabilities = snapshot.Profile.Capabilities.Intersect(current.Capabilities, StringComparer.Ordinal).ToList();
-        effective.AllowedRoots = IntersectRoots(snapshot.Profile.AllowedRoots, current.AllowedRoots);
+        // Edition-eight native chats carry host-frozen owner authority. New admissions use
+        // current policy; existing runs retain their captured ceiling and cannot inherit growth.
+        effective.AllowedRoots = snapshot.SourceSettingsVersion == ChatPermissionsVersion &&
+            snapshot.ChatPermissions is not null
+            ? snapshot.Profile.AllowedRoots.ToList()
+            : IntersectRoots(snapshot.Profile.AllowedRoots, current.AllowedRoots);
         return effective;
+    }
+
+    internal static AgentProfile NewInstanceProfile(StateStore store, Snapshot snapshot, string profileId)
+    {
+        // Validate the accepted identity first. Only a new instance consults the latest owner
+        // tool policy; continuation/reconciliation keeps using EffectiveProfile.
+        var effective = EffectiveProfile(store, snapshot, profileId);
+        return snapshot.SourceSettingsVersion == ChatPermissionsVersion &&
+            snapshot.ChatPermissions is { } binding
+            ? ChatToolPermissions.ForNewInstance(store, snapshot.Profile, snapshot.Tools, binding)
+            : effective;
     }
 
     public static ModelBinding Bind(ModelRecord model, string modelWorkerId = "local", string? workerInstallationId = null) => new(model.Id, model.Path, model.ChatTemplate,

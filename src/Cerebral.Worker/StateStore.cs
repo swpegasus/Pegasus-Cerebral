@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
+using System.Buffers;
 using System.Text.Json;
+using System.Text;
+using System.Text.Json.Serialization;
 using Cerebral.Core;
 using Microsoft.Data.Sqlite;
 
@@ -56,7 +59,12 @@ public sealed partial class StateStore
     private readonly string connectionString;
     private SqliteConnection? transactionConnection;
     private SqliteTransaction? transaction;
+    /// <summary>Unchanged enrolled data identity; non-database files remain here.</summary>
     public string DirectoryPath { get; }
+    public string DatabaseDirectoryPath { get; }
+    public string DatabasePath { get; }
+    public string EngineDatabasePath { get; }
+    public bool UsesLegacyInstructionFiles { get; }
 
     public StateStore(string directory) : this(directory, deferDiagnosticPruning: false) { }
 
@@ -69,12 +77,23 @@ public sealed partial class StateStore
     // It cannot provide creation provenance or change the initial ownership payload.
     internal StateStore(string directory, bool deferDiagnosticPruning,
         Action<StateStoreInitializationPhase>? initializationObserver)
+        : this(DatabaseLocations.Resolve(Path.GetFullPath(directory), DatabaseLocationManagement.DataOwnerIdForComposition(Path.GetFullPath(directory))),
+            deferDiagnosticPruning, initializationObserver) { }
+
+    internal StateStore(DatabaseLocationSnapshot location, bool deferDiagnosticPruning = false,
+        Action<StateStoreInitializationPhase>? initializationObserver = null, bool locationAdmitted = false)
     {
-        DirectoryPath = Path.GetFullPath(directory);
+        DirectoryPath = location.DataDirectory;
+        DatabaseDirectoryPath = location.DatabaseDirectoryPath;
+        DatabasePath = location.DatabasePath;
+        EngineDatabasePath = location.EngineDatabasePath;
+        UsesLegacyInstructionFiles = location.IsLegacyRoot && (!location.ExplicitSelection || location.Admission == "existing");
+        if (location.ExplicitSelection && !locationAdmitted) DatabaseLocationAdmission.VerifyForStartup(location);
         Directory.CreateDirectory(DirectoryPath);
+        Directory.CreateDirectory(DatabaseDirectoryPath);
         connectionString = new SqliteConnectionStringBuilder
         {
-            DataSource = Path.Combine(DirectoryPath, "cerebral.db"),
+            DataSource = DatabasePath,
             Pooling = true
         }.ToString();
         // Provisioning can create the database before Main acquires service.lock. Serialize both
@@ -158,6 +177,218 @@ public sealed partial class StateStore
                 ? JsonSerializer.Deserialize<T>(body, CerebralJson.Options)
                 : default;
         });
+    }
+
+    // Selected ownership/configuration rows need a managed allocation bound before JSON
+    // materialization. The general Store API keeps its existing behavior.
+    internal (T? Value, int ByteCount) GetBoundedRecord<T>(string kind, string id, int maximumBytes)
+    {
+        if (maximumBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maximumBytes));
+        return WithConnection(connection =>
+        {
+            using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            // Inspect storage class and byte length in the selected row before asking the
+            // provider for a body. GetBytes(null) on a computed CAST may cache the whole BLOB.
+            command.CommandText = """
+                SELECT typeof(body), length(CAST(body AS BLOB)),
+                    CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB)) BETWEEN 1 AND $maximum
+                         THEN CAST(body AS BLOB) END
+                FROM records WHERE kind=$kind AND id=$id
+                """;
+            command.Parameters.AddWithValue("$kind", kind);
+            command.Parameters.AddWithValue("$id", id);
+            command.Parameters.AddWithValue("$maximum", maximumBytes);
+            using var reader = command.ExecuteReader();
+            if (!reader.Read()) return (default(T), 0);
+            if (reader.GetString(0) != "text")
+                throw new InvalidDataException("A selected saved record has the wrong storage type.");
+            var length = reader.IsDBNull(1) ? 0 : reader.GetInt64(1);
+            if (length <= 0 || length > maximumBytes)
+                throw new InvalidDataException("A selected saved record exceeds its bounded format.");
+            var bytes = reader.GetFieldValue<byte[]>(2);
+            if (bytes.Length != length)
+                throw new InvalidDataException("A selected saved record could not be read completely.");
+            try
+            {
+                ValidateBoundedJson(bytes);
+                var value = JsonSerializer.Deserialize<T>(bytes, BoundedRecordJson);
+                if (value is null) throw new InvalidDataException("A selected saved record is null.");
+                if (typeof(T) == typeof(MainContextSet) || typeof(T) == typeof(OwnedConversationContext))
+                {
+                    using var original = JsonDocument.Parse(bytes);
+                    var projected = JsonSerializer.SerializeToElement(value, BoundedRecordJson);
+                    if (!OwnershipProjectionMatches(original.RootElement, projected, typeof(T)))
+                        throw new InvalidDataException("A selected saved ownership record would lose stored fields.");
+                }
+                return (value, bytes.Length);
+            }
+            catch (JsonException error)
+            {
+                throw new InvalidDataException("A selected saved record has an incompatible shape.", error);
+            }
+        });
+    }
+
+    // Only the documented absent defaults of these saved records may be supplied by typed
+    // deserialization. A present field, even null or a divergent value, is compared exactly.
+    private static bool OwnershipProjectionMatches(JsonElement saved, JsonElement typed, Type type)
+    {
+        if (saved.ValueKind != JsonValueKind.Object || typed.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in saved.EnumerateObject())
+            if (!typed.TryGetProperty(property.Name, out _)) return false;
+        foreach (var property in typed.EnumerateObject())
+        {
+            if (!saved.TryGetProperty(property.Name, out var original))
+            {
+                if (type == typeof(OwnedConversationContext) &&
+                    (property.Name == "lifetime" && property.Value.ValueKind == JsonValueKind.String &&
+                         property.Value.GetString() == "persistent" ||
+                     property.Name == "retired" && property.Value.ValueKind == JsonValueKind.False ||
+                     property.Name == "pendingAdmissionRunId" && property.Value.ValueKind == JsonValueKind.Null)) continue;
+                if (type == typeof(MainContextSet) && property.Name == "retiredPages" &&
+                    property.Value.ValueKind == JsonValueKind.Number && property.Value.GetInt64() == 0) continue;
+                return false;
+            }
+            if (type == typeof(MainContextSet) && property.Name == "members")
+            {
+                if (original.ValueKind != JsonValueKind.Array || property.Value.ValueKind != JsonValueKind.Array ||
+                    original.GetArrayLength() != property.Value.GetArrayLength()) return false;
+                for (var index = 0; index < original.GetArrayLength(); index++)
+                    if (!OwnershipProjectionMatches(original[index], property.Value[index], typeof(OwnedConversationContext)))
+                        return false;
+            }
+            else if (!JsonElement.DeepEquals(original, property.Value)) return false;
+        }
+        return true;
+    }
+
+    internal sealed record PreparedBoundedRecord(string Kind, string Id, string Body, int ByteCount);
+
+    internal PreparedBoundedRecord PrepareBoundedRecord<T>(string kind, string id, T value, int maximumBytes)
+    {
+        if (maximumBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maximumBytes));
+        RequireBoundedSerializationInputs(value, maximumBytes);
+        var output = new BoundedJsonBuffer(maximumBytes);
+        using (var writer = new Utf8JsonWriter(output, new JsonWriterOptions
+               { MaxDepth = 32, Indented = BoundedRecordJson.WriteIndented, Encoder = BoundedRecordJson.Encoder }))
+        {
+            JsonSerializer.Serialize(writer, value, BoundedRecordJson);
+            writer.Flush();
+        }
+        var bytes = output.ToArray();
+        ValidateBoundedJson(bytes);
+        return new(kind, id, Encoding.UTF8.GetString(bytes), bytes.Length);
+    }
+
+    private static void RequireBoundedSerializationInputs<T>(T value, int maximumBytes)
+    {
+        void Text(string? text)
+        {
+            // A JSON string can expand to six ASCII bytes per UTF-16 code unit before
+            // Utf8JsonWriter requests its destination span. This also bounds its escape rent.
+            if (text is not null && text.Length > maximumBytes)
+                throw new InvalidDataException("A selected saved record exceeds its bounded format.");
+        }
+        void Owner(OwnedConversationContext owner)
+        {
+            Text(owner.MainConversationId); Text(owner.ContextId); Text(owner.ConversationId);
+            Text(owner.ProfileId); Text(owner.ProjectId); Text(owner.DefinitionId);
+            Text(owner.DefinitionVersion); Text(owner.Role); Text(owner.DisplayName);
+            Text(owner.Lifetime); Text(owner.PendingAdmissionRunId); Text(owner.DirectoryMetadata);
+        }
+        if (value is OwnedConversationContext owner) Owner(owner);
+        else if (value is MainContextSet root)
+        {
+            Text(root.MainConversationId); Text(root.ProfileId); Text(root.ProjectId);
+            if (root.Members is null || root.Members.Count > 262_144)
+                throw new InvalidDataException("A selected saved record exceeds its bounded format.");
+            foreach (var member in root.Members) Owner(member);
+            if (root.DirectoryPublications is { } publications)
+            {
+                if (publications.Count > 262_144)
+                    throw new InvalidDataException("A selected saved record exceeds its bounded format.");
+                foreach (var receipt in publications)
+                {
+                    Text(receipt.RequestId); Text(receipt.MainConversationId); Text(receipt.ContextId);
+                    Text(receipt.ProjectId);
+                }
+            }
+        }
+        else throw new InvalidOperationException("Only saved ownership records have bounded prepared writes.");
+    }
+
+    private sealed class BoundedJsonBuffer(int maximumBytes) : IBufferWriter<byte>
+    {
+        // The writer's conservative reservation can exceed its eventual output. The 8x
+        // working bound covers one <=maximumBytes string's sixfold escape plus prior output.
+        private readonly int workingLimit = checked(maximumBytes * 8 + 65_536);
+        private byte[] buffer = new byte[4096];
+        private int written;
+        public byte[] ToArray() => buffer.AsSpan(0, written).ToArray();
+        public void Advance(int count)
+        {
+            if (count < 0 || count > buffer.Length - written || count > maximumBytes - written)
+                throw new InvalidDataException("A selected saved record exceeds its bounded format.");
+            written += count;
+        }
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            if (sizeHint < 0) throw new ArgumentOutOfRangeException(nameof(sizeHint));
+            sizeHint = Math.Max(1, sizeHint);
+            var needed = (long)written + sizeHint;
+            if (needed > workingLimit)
+                throw new InvalidDataException("A selected saved record exceeds its bounded format.");
+            if (needed > buffer.Length)
+            {
+                var next = (int)Math.Min(workingLimit, Math.Max(needed, (long)buffer.Length * 2));
+                Array.Resize(ref buffer, next);
+            }
+            return buffer.AsMemory(written);
+        }
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+    }
+
+    internal void PutPreparedBounded(PreparedBoundedRecord prepared) => WithConnection(connection =>
+    {
+        using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = "INSERT INTO records(kind,id,body) VALUES($kind,$id,$body) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body";
+        command.Parameters.AddWithValue("$kind", prepared.Kind);
+        command.Parameters.AddWithValue("$id", prepared.Id);
+        command.Parameters.AddWithValue("$body", prepared.Body);
+        command.ExecuteNonQuery();
+        return true;
+    });
+
+    private static readonly JsonSerializerOptions BoundedRecordJson = new(CerebralJson.Options)
+    {
+        PropertyNameCaseInsensitive = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        MaxDepth = 32
+    };
+
+    private static void ValidateBoundedJson(byte[] bytes)
+    {
+        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
+        var nodes = 0;
+        Visit(document.RootElement, ref nodes);
+        static void Visit(JsonElement value, ref int nodes)
+        {
+            if (++nodes > 262_144) throw new InvalidDataException("A selected saved record exceeds its JSON node budget.");
+            if (value.ValueKind == JsonValueKind.Object)
+            {
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var property in value.EnumerateObject())
+                {
+                    if (!names.Add(property.Name))
+                        throw new InvalidDataException("A selected saved record has duplicate fields.");
+                    Visit(property.Value, ref nodes);
+                }
+            }
+            else if (value.ValueKind == JsonValueKind.Array)
+                foreach (var item in value.EnumerateArray()) Visit(item, ref nodes);
+        }
     }
 
     public TaskSession? GetSession(string id, int? beforeSequence = null, int messageLimit = 200)

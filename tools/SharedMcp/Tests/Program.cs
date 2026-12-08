@@ -49,7 +49,7 @@ var selfArgs = Path.GetFileNameWithoutExtension(process).Equals("dotnet", String
     ? new[] { Assembly.GetExecutingAssembly().Location } : Array.Empty<string>();
 StdioMcpDispatcher FixtureBackend(string product) => new(new(process, selfArgs.Concat(["--fixture", product]).ToArray(), Environment.CurrentDirectory)
     { CortexMultiplex = product == "cortex", RequestTimeout = TimeSpan.FromSeconds(10) });
-await using var cortex = live ? new StdioMcpDispatcher(new(@"C:\Program Files\Pegasus\Cortex\PegasusCortex.exe", ["stdio"], @"C:\Development\Pegasus-Cortex")
+await using var cortex = live ? new StdioMcpDispatcher(new(@"C:\Program Files\Pegasus\Cortex\PegasusCortex.exe", ["stdio"], @"C:\CodexProjects\Pegasus Cortex")
     { CortexMultiplex = true }) : FixtureBackend("cortex");
 await using var cerebral = FixtureBackend("cerebral");
 await using var cerebralOperator = live
@@ -119,7 +119,7 @@ if (live)
     var listed = await Send("cortex", a, Rpc(10, "tools/list"), token: testToken);
     Check(listed.Body?["result"]?["tools"] is JsonArray tools && tools.Any(t => t?["name"]?.GetValue<string>() == "cortex_status"), "LIVE Cortex tools from existing adapter");
     var status = await Send("cortex", b, Rpc(11, "tools/call", new() { ["name"] = "cortex_status", ["arguments"] = new JsonObject(),
-        ["_meta"] = new JsonObject { ["threadId"] = "10000000-0000-4000-8000-000000000005" } }), token: testToken);
+        ["_meta"] = new JsonObject { ["threadId"] = "01a1fd4f-d4ae-7511-aaa9-285b741ac293" } }), token: testToken);
     Check(status.Body?["result"] is JsonObject result && result["isError"]?.GetValue<bool>() != true, "LIVE Cortex status over shared HTTP to installed resident host");
     Console.WriteLine("Live status completed; response bodies intentionally omitted.");
     var operatorStart = await Send("cerebral-operator", null, Rpc(1, "initialize", new()
@@ -128,7 +128,7 @@ if (live)
     {
         await Send("cerebral-operator", operatorSession, Rpc(null, "notifications/initialized"));
         var discovery = await Send("cerebral-operator", operatorSession, Rpc(12, "tools/call", new()
-        { ["name"] = "cerebral_discover", ["arguments"] = new JsonObject(), ["_meta"] = new JsonObject { ["threadId"] = "10000000-0000-4000-8000-000000000005" } }));
+        { ["name"] = "cerebral_discover", ["arguments"] = new JsonObject(), ["_meta"] = new JsonObject { ["threadId"] = "01a1fd4f-d4ae-7511-aaa9-285b741ac293" } }));
         Check(discovery.Body?["result"]?["structuredContent"] is JsonObject && discovery.Body?["result"]?["isError"]?.GetValue<bool>() != true,
             "LIVE Cerebral compiled catalog through captured installed service route");
         if (args.Contains("--cerebral-health"))

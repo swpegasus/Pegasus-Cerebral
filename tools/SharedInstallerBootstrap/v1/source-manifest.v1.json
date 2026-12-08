@@ -1,0 +1,11 @@
+{
+  "schema": "pegasus.shared-installer-bootstrap.source-manifest/1",
+  "sourceVersion": "1.0.1-source",
+  "files": [
+    { "path": "BootstrapContracts.cs", "bytes": 833, "sha256": "524e2024fea7832f7be38284c00a5602ffb7f29dc9afe13e7643779cfddfdd5b" },
+    { "path": "BootstrapControlPipe.cs", "bytes": 15952, "sha256": "7b6fe7e582909b03104a0a7dfe867ad113592a442cfcffcbee84d6f8bca30bef" },
+    { "path": "EmbeddedBootstrapIdentity.cs", "bytes": 12543, "sha256": "ae3b9e6f02df4d002042f587470dba8145c3d060a88d3f3f5a86d9c29a5383ad" },
+    { "path": "NativeHandoff.cs", "bytes": 23063, "sha256": "3da622cbf63932ebf527c416165ed315d2f38c4b2856b428115bfbeb9e34939d" },
+    { "path": "OriginalChildLifetime.cs", "bytes": 1397, "sha256": "90e8bfe864940f09ac68524c2c6df247bd9926bed5641f39bc2a6f93348ffe54" }
+  ]
+}

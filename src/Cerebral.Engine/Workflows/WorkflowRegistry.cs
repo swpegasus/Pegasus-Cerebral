@@ -81,11 +81,19 @@ public sealed partial class WorkflowRegistry
             {
                 ArgumentNullException.ThrowIfNull(handler);
                 var descriptor = Freeze(handler.Descriptor, owner);
-                IWorkflowCommandHandler frozen = new FrozenCommand(handler, descriptor);
+                IWorkflowCommandHandler frozen = handler is IWorkflowResumablePhaseReconciliationHandler phase
+                    ? new FrozenPhaseResumableCommand(phase, descriptor)
+                    : handler is IWorkflowResumableCommandHandler resumable
+                        ? new FrozenResumableCommand(resumable, descriptor)
+                        : new FrozenCommand(handler, descriptor);
                 if (handler is IContextProviderCommandHandler provider)
                 {
                     var providerDescriptor = Freeze(provider.Provider, descriptor, owner);
-                    var contextProvider = new FrozenContextProviderCommand(handler, descriptor, providerDescriptor);
+                    IContextProviderCommandHandler contextProvider = handler is IWorkflowResumablePhaseReconciliationHandler phaseProvider
+                        ? new FrozenPhaseResumableContextProviderCommand(phaseProvider, descriptor, providerDescriptor)
+                        : handler is IWorkflowResumableCommandHandler resumableProvider
+                            ? new FrozenResumableContextProviderCommand(resumableProvider, descriptor, providerDescriptor)
+                            : new FrozenContextProviderCommand(handler, descriptor, providerDescriptor);
                     frozen = contextProvider;
                     providerBuilder.Add((providerDescriptor.Id, providerDescriptor.Version), contextProvider);
                 }
@@ -245,6 +253,36 @@ public sealed partial class WorkflowRegistry
         public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken cancellationToken) =>
             Inner.ReconcileAsync(context, cancellationToken);
     }
+    private sealed record FrozenResumableCommand(IWorkflowResumableCommandHandler Inner,
+        WorkflowCommandDescriptor Descriptor) : IWorkflowResumableCommandHandler
+    {
+        public string? GetFailureBudgetKey(WorkflowCommandContext context) => Inner.GetFailureBudgetKey(context);
+        public Task<WorkflowCommandResult> ExecuteAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.ExecuteAsync(context, token);
+        public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.ReconcileAsync(context, token);
+        public ValueTask<WorkflowCommandTurn> StartAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.StartAsync(context, token);
+        public ValueTask<WorkflowCommandTurn> ResumeAsync(WorkflowCommandResumeContext context, CancellationToken token) =>
+            Inner.ResumeAsync(context, token);
+    }
+    private sealed record FrozenPhaseResumableCommand(
+        IWorkflowResumablePhaseReconciliationHandler Inner,
+        WorkflowCommandDescriptor Descriptor) : IWorkflowResumablePhaseReconciliationHandler
+    {
+        public string? GetFailureBudgetKey(WorkflowCommandContext context) => Inner.GetFailureBudgetKey(context);
+        public Task<WorkflowCommandResult> ExecuteAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.ExecuteAsync(context, token);
+        public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.ReconcileAsync(context, token);
+        public ValueTask<WorkflowCommandTurn> StartAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.StartAsync(context, token);
+        public ValueTask<WorkflowCommandTurn> ResumeAsync(WorkflowCommandResumeContext context, CancellationToken token) =>
+            Inner.ResumeAsync(context, token);
+        public ValueTask<WorkflowCommandResult> ReconcilePhaseAsync(
+            WorkflowCommandPhaseReconciliationContext context, CancellationToken token) =>
+            Inner.ReconcilePhaseAsync(context, token);
+    }
     private sealed record FrozenContextProviderCommand(IWorkflowCommandHandler Inner,
         WorkflowCommandDescriptor Descriptor, ContextProviderDescriptor Provider) : IContextProviderCommandHandler
     {
@@ -253,6 +291,38 @@ public sealed partial class WorkflowRegistry
             Inner.ExecuteAsync(context, cancellationToken);
         public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken cancellationToken) =>
             Inner.ReconcileAsync(context, cancellationToken);
+    }
+    private sealed record FrozenResumableContextProviderCommand(IWorkflowResumableCommandHandler Inner,
+        WorkflowCommandDescriptor Descriptor, ContextProviderDescriptor Provider)
+        : IContextProviderCommandHandler, IWorkflowResumableCommandHandler
+    {
+        public string? GetFailureBudgetKey(WorkflowCommandContext context) => Inner.GetFailureBudgetKey(context);
+        public Task<WorkflowCommandResult> ExecuteAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.ExecuteAsync(context, token);
+        public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.ReconcileAsync(context, token);
+        public ValueTask<WorkflowCommandTurn> StartAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.StartAsync(context, token);
+        public ValueTask<WorkflowCommandTurn> ResumeAsync(WorkflowCommandResumeContext context, CancellationToken token) =>
+            Inner.ResumeAsync(context, token);
+    }
+    private sealed record FrozenPhaseResumableContextProviderCommand(
+        IWorkflowResumablePhaseReconciliationHandler Inner,
+        WorkflowCommandDescriptor Descriptor, ContextProviderDescriptor Provider)
+        : IContextProviderCommandHandler, IWorkflowResumablePhaseReconciliationHandler
+    {
+        public string? GetFailureBudgetKey(WorkflowCommandContext context) => Inner.GetFailureBudgetKey(context);
+        public Task<WorkflowCommandResult> ExecuteAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.ExecuteAsync(context, token);
+        public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.ReconcileAsync(context, token);
+        public ValueTask<WorkflowCommandTurn> StartAsync(WorkflowCommandContext context, CancellationToken token) =>
+            Inner.StartAsync(context, token);
+        public ValueTask<WorkflowCommandTurn> ResumeAsync(WorkflowCommandResumeContext context, CancellationToken token) =>
+            Inner.ResumeAsync(context, token);
+        public ValueTask<WorkflowCommandResult> ReconcilePhaseAsync(
+            WorkflowCommandPhaseReconciliationContext context, CancellationToken token) =>
+            Inner.ReconcilePhaseAsync(context, token);
     }
 
     [GeneratedRegex("^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*$", RegexOptions.CultureInvariant)]

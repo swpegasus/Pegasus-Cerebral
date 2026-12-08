@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Workflows;
 using Cerebral.Core;
@@ -63,6 +64,8 @@ internal static class SourceBoundAdmissionReviewChecks
             File.WriteAllText(Path.Combine(package, ServicePluginRuntime.ManifestFileName),
                 JsonSerializer.Serialize(new ServicePluginManifest
                 {
+                    SchemaVersion = 2,
+                    RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
                     Id = packageId, Name = "Source-bound admission fixture", Version = "1.0.0",
                     Assembly = Path.GetFileName(assembly),
                     EntryType = typeof(SourceBoundAdmissionFixturePlugin).FullName!

@@ -75,6 +75,9 @@ public sealed class WorkflowConversationClient
     private WorkflowConversationSnapshot snapshot;
     private WorkflowConversationSubmission? lastSubmission;
     private WorkflowSubmission? acceptedSubmission;
+    private sealed record InitialHostOriginalJoin(string RunId, string RequestId, string EffectId,
+        string ClientIntentSha256, string IntentSha256, string Summary);
+    private InitialHostOriginalJoin? acceptedInitialHostOriginal;
     private string? lastSubmissionJson;
     private string? lastAnswerJson;
     private string? lastAnswerRequestId;
@@ -486,6 +489,9 @@ public sealed class WorkflowConversationClient
             run.Revision < 1 || !Enum.IsDefined(run.Status) ||
             run.Effect is { } effect && !Enum.IsDefined(effect.State))
             throw new InvalidDataException("The service returned a foreign or invalid workflow identity.");
+        var initial = ReadInitialHostOriginalJoin(run);
+        if (acceptedInitialHostOriginal is { } retained && retained.RunId == run.Id && initial != retained)
+            throw new InvalidDataException("The original host-operation identity changed.");
         WorkflowAcceptedContent.Validate(run.Submission.AcceptedContent);
         if (lastSubmission is { } submitted && submitted.RequestId == expectedId &&
             (submitted.ProfileId != run.Submission.ProfileId || submitted.DefinitionId != run.Submission.DefinitionId ||
@@ -517,8 +523,27 @@ public sealed class WorkflowConversationClient
             ReservedExecutionMilliseconds = run.Effect?.ReservedExecutionMilliseconds ?? 0,
             EffectSha256 = run.Effect is { } effect ? WorkflowPreparedEffectIdentity.Sha256(effect) : null
         };
+        acceptedInitialHostOriginal = ReadInitialHostOriginalJoin(run);
         acceptedSubmission = run.Submission;
         Publish(snapshot with { RunId = run.Id, Run = view, MutationUncertain = false });
+    }
+
+    private static InitialHostOriginalJoin? ReadInitialHostOriginalJoin(WorkflowRun run)
+    {
+        if (run.Submission.InitialHostOperation is not { } marker) return null;
+        static bool Hex(string value) => value is { Length: 64 } && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+        if (run.HostCommands is null || run.HostCommands.Count > WorkflowContract.MaximumSteps || run.HostCommands.Any(item => item is null))
+            throw new InvalidDataException("The initial host operation has no bounded retained identity list.");
+        var rows = (run.HostCommands ?? []).Where(item => item.RequestId == marker.HostRequestId).ToArray();
+        if (marker.SchemaVersion != WorkflowInitialHostOperationContract.SchemaVersion || rows.Length != 1 ||
+            string.IsNullOrWhiteSpace(marker.HostRequestId) || marker.HostRequestId.Length > 160 || marker.HostRequestId.Any(char.IsControl) ||
+            string.IsNullOrWhiteSpace(marker.EffectId) || marker.EffectId.Length > 160 || marker.EffectId.Any(char.IsControl) ||
+            run.HostCommands.Count(item => item.EffectId == marker.EffectId) != 1 ||
+            rows[0].EffectId != marker.EffectId || !Hex(rows[0].ClientIntentSha256) || !Hex(rows[0].IntentSha256) ||
+            string.IsNullOrWhiteSpace(marker.ActionSummary) || marker.ActionSummary.Length > WorkflowInitialHostOperationContract.MaximumActionSummaryCharacters ||
+            marker.ActionSummary.Any(char.IsControl) || System.Text.Encoding.UTF8.GetByteCount(marker.ActionSummary) > WorkflowInitialHostOperationContract.MaximumActionSummaryBytes)
+            throw new InvalidDataException("The initial host operation has no exact retained original entry.");
+        return new(run.Id, marker.HostRequestId, marker.EffectId, rows[0].ClientIntentSha256, rows[0].IntentSha256, marker.ActionSummary);
     }
 
     private async Task RetainOriginalMessage(CancellationToken token)
@@ -544,6 +569,27 @@ public sealed class WorkflowConversationClient
         }
         original.Validate();
         var caller = accepted.Caller ?? new EventActor(EventActorKind.User);
+        if (accepted.InitialHostOperation is { } marker)
+        {
+            var joined = acceptedInitialHostOriginal;
+            bool Text(string name, string expected) => original.Data is { ValueKind: JsonValueKind.Object } data &&
+                data.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String && value.GetString() == expected;
+            if (joined is null || joined.RunId != SelectedRun() || marker.HostRequestId != joined.RequestId || marker.EffectId != joined.EffectId ||
+                original.ConversationId != snapshot.ConversationId || original.TurnId != SelectedRun() || original.Sequence != firstSequence ||
+                original.Type != CerebralEventTypes.WorkflowHostOperation || original.Actor != caller ||
+                original.Projection.Human != HumanVisibility.Activity || original.Projection.Model != ModelInclusion.OnDemand ||
+                original.Content is not [TextContentPart { Text: var summary }] || summary != joined.Summary ||
+                original.Data is not { ValueKind: JsonValueKind.Object } fields ||
+                fields.EnumerateObject().Count() != 6 ||
+                fields.EnumerateObject().Select(item => item.Name).Distinct(StringComparer.Ordinal).Count() != fields.EnumerateObject().Count() ||
+                !Text("hostRequestId", joined.RequestId) || !Text("effectId", joined.EffectId) ||
+                !Text("clientIntentSha256", joined.ClientIntentSha256) || !Text("intentSha256", joined.IntentSha256) ||
+                !Text("actionSummary", joined.Summary) || !Text("kind", caller.Kind.ToString()))
+                throw new InvalidDataException("The recorded original host operation does not match its accepted entry.");
+            Publish(snapshot with { OriginalMessage = original with
+            { Content = Array.AsReadOnly(original.Content.ToArray()), Data = original.Data?.Clone() } });
+            return;
+        }
         ContentPart[] expectedContent = [new TextContentPart(accepted.UserText), .. accepted.AcceptedContent];
         if (original.ConversationId != snapshot.ConversationId || original.TurnId != SelectedRun() ||
             original.Sequence != firstSequence || original.Type != CerebralEventTypes.Message ||
@@ -688,7 +734,11 @@ public sealed class WorkflowConversationClient
     }
 
     private string SelectedRun() => snapshot.RunId ?? throw new InvalidOperationException("Open or submit a workflow first.");
-    private void Publish(WorkflowConversationSnapshot value) => Volatile.Write(ref snapshot, value);
+    private void Publish(WorkflowConversationSnapshot value)
+    {
+        if (acceptedInitialHostOriginal?.RunId != value.RunId) acceptedInitialHostOriginal = null;
+        Volatile.Write(ref snapshot, value);
+    }
     private static void Identifier(string value, string name)
     {
         if (string.IsNullOrEmpty(value) || value.Length > 100 || value.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_' or '.')))

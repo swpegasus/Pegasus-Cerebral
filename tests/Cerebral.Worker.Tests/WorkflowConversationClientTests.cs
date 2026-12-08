@@ -238,6 +238,66 @@ public static class WorkflowConversationClientTests
             anchorScript.AssertConsumed();
         }
 
+        // Client units with deterministic command transport: recorded host originals are not
+        // synthetic human messages, and these cases do not prove real Engine/pipe admission.
+        var clientIntentSha = new string('a', 64); var hostIntentSha = new string('b', 64);
+        const string hostSummary = "Inspect the task workflow.";
+        var hostEntry = new WorkflowHostCommandEntry("host-rid", "fixture-scope", "fixture-origin", "fixture-intent",
+            clientIntentSha, hostIntentSha, "host-effect", 1, DateTimeOffset.UnixEpoch);
+        var hostRun = accepted with { Submission = accepted.Submission with { UserText = "", AcceptedContent = [],
+            InitialHostOperation = new(1, hostEntry.RequestId, hostEntry.EffectId, "fixture-stamp", hostSummary)
+                { HostContext = CerebralJson.Element(new { privateValue = "HOST-CONTEXT-MUST-NOT-RENDER" }) } }, HostCommands = [hostEntry] };
+        JsonElement HostData(string? request = null, string? effect = null, string? client = null, string? intent = null) =>
+            CerebralJson.Element(new { hostRequestId = request ?? hostEntry.RequestId, effectId = effect ?? hostEntry.EffectId,
+                clientIntentSha256 = client ?? clientIntentSha, intentSha256 = intent ?? hostIntentSha,
+                actionSummary = hostSummary, kind = (hostRun.Submission.Caller ?? new EventActor(EventActorKind.User)).Kind.ToString() });
+        var hostOriginal = Event(1, HumanVisibility.Activity, ModelInclusion.OnDemand, hostSummary) with {
+            Type = CerebralEventTypes.WorkflowHostOperation, Actor = hostRun.Submission.Caller ?? new EventActor(EventActorKind.User), Data = HostData() };
+        var hostScript = new Commands(); var hostClient = new WorkflowConversationClient("conversation", hostScript.Execute, pageSize: 2);
+        hostScript.Reply("jobs.workflow.get", hostRun); hostScript.Previous([hostOriginal], 1);
+        await hostClient.OpenAsync("run"); await hostClient.ExpandRecentTranscriptAsync();
+        Check(hostClient.Snapshot.OriginalMessage?.Type == CerebralEventTypes.WorkflowHostOperation &&
+            !hostClient.Snapshot.Transcript.Any() && !CerebralJson.Element(hostClient.Snapshot.OriginalMessage).GetRawText().Contains("HOST-CONTEXT-MUST-NOT-RENDER", StringComparison.Ordinal),
+            "An exact recorded activity-only host original is retained without a fake human message or private context projection");
+        hostScript.AssertConsumed();
+        foreach (var invalidHost in new[]
+        {
+            hostOriginal with { Type = CerebralEventTypes.Message }, hostOriginal with { Actor = new(EventActorKind.Agent) },
+            hostOriginal with { Content = [new TextContentPart("changed summary")] }, hostOriginal with { Sequence = 2 },
+            hostOriginal with { ConversationId = "foreign" }, hostOriginal with { TurnId = "foreign" },
+            hostOriginal with { Data = HostData(request: "different") }, hostOriginal with { Data = HostData(effect: "different") },
+            hostOriginal with { Data = HostData(client: new string('c', 64)) }, hostOriginal with { Data = HostData(intent: new string('d', 64)) },
+            hostOriginal with { Data = CerebralJson.Element(new { hostRequestId = hostEntry.RequestId, effectId = hostEntry.EffectId,
+                clientIntentSha256 = clientIntentSha, intentSha256 = hostIntentSha, actionSummary = hostSummary,
+                kind = "User", summary = "PRIVATE-SUMMARY-MUST-NOT-RENDER" }) },
+            hostOriginal with { Data = CerebralJson.Element(new { hostRequestId = hostEntry.RequestId, effectId = hostEntry.EffectId,
+                clientIntentSha256 = clientIntentSha, intentSha256 = hostIntentSha, actionSummary = hostSummary,
+                kind = "User", hostContext = new { privateValue = "PRIVATE-CONTEXT-MUST-NOT-RETAIN" } }) },
+            hostOriginal with { Projection = new(ModelInclusion.Required, HumanVisibility.Activity) },
+            hostOriginal with { Projection = new(ModelInclusion.OnDemand, HumanVisibility.Transcript) },
+            hostOriginal with { Data = CerebralJson.Element(new { hostRequestId = hostEntry.RequestId, effectId = hostEntry.EffectId, intentSha256 = hostIntentSha }) }
+        })
+        {
+            var forgedScript = new Commands(); var forgedClient = new WorkflowConversationClient("conversation", forgedScript.Execute, pageSize: 2);
+            forgedScript.Reply("jobs.workflow.get", hostRun); forgedScript.Previous([Event(100, HumanVisibility.Activity)], 100, 100);
+            await forgedClient.OpenAsync("run"); var beforeHost = forgedClient.Snapshot;
+            forgedScript.Reply("jobs.workflow.events", new { events = new[] { invalidHost }, snapshotSequence = 100, nextAfterSequence = (long?)1 });
+            await Reject(() => forgedClient.ExpandRecentTranscriptAsync(), "a foreign or changed recorded host original refuses");
+            Check(ReferenceEquals(beforeHost, forgedClient.Snapshot) && forgedClient.Snapshot.OriginalMessage is null,
+                "A forged host event cannot mutate the retained original presentation");
+            forgedScript.AssertConsumed();
+        }
+        foreach (var invalidRows in new IReadOnlyList<WorkflowHostCommandEntry>?[] { null, [], [hostEntry, hostEntry],
+            [hostEntry with { EffectId = "different" }], [hostEntry with { ClientIntentSha256 = new string('A', 64) }] })
+        {
+            var corruptScript = new Commands(); var corruptClient = new WorkflowConversationClient("conversation", corruptScript.Execute, pageSize: 2);
+            var beforeRows = corruptClient.Snapshot;
+            corruptScript.Reply("jobs.workflow.get", hostRun with { HostCommands = invalidRows });
+            await Reject(() => corruptClient.OpenAsync("run"), "missing, duplicate or corrupted host identity rows refuse before adoption");
+            Check(ReferenceEquals(beforeRows, corruptClient.Snapshot), "Invalid original host rows leave the selected snapshot unchanged");
+            corruptScript.AssertConsumed();
+        }
+
         var pages = new Commands(); var browser = new WorkflowConversationClient("conversation", pages.Execute, pageSize: 2);
         pages.Reply("jobs.workflow.get", accepted);
         pages.Previous([Event(9), Event(10)], 10, 9);

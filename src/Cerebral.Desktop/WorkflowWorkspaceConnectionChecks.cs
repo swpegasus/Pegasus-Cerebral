@@ -209,25 +209,36 @@ public static class WorkflowWorkspaceConnectionChecks
                 _ => throw new InvalidOperationException("Unexpected inspection fixture command: " + input.Operation)
             });
         }
-        using (var inspected = new WorkflowWorkspace(InspectionRead, () => [], (_, _) => { }, embedded: true))
-        using (var reopened = new WorkflowWorkspace(InspectionRead, () => [], (_, _) => { }, embedded: true))
+        static void LayoutInspection(WorkflowWorkspace presenter)
+        {
+            presenter.Measure(new Size(680, 480));
+            presenter.Arrange(new Rect(0, 0, 680, 480));
+            presenter.UpdateLayout();
+        }
+        using (var inspected = new WorkflowWorkspace(InspectionRead, () => [], (_, _) => { }))
+        using (var reopened = new WorkflowWorkspace(InspectionRead, () => [], (_, _) => { }))
         {
             inspected.UseMonitoringOnly(); reopened.UseMonitoringOnly();
             inspected.BeginConversation("inspection-chat"); reopened.BeginConversation("inspection-chat");
             await inspected.OpenRunSnapshotAsync("inspection-run", deadline.Token);
+            LayoutInspection(inspected);
             var initial = inspected.CaptureInspectionState() ?? throw new InvalidOperationException("The inspected run has no view state.");
-            Check(initial.Activities.Count == 1 && initial.Activities[0].Expanded,
-                "An exact monitored run exposes one visible activity section for local inspection.");
+            Check(initial.Activities.Count == 1 && initial.Activities[0].Expanded &&
+                  Find<Expander>(inspected, "WorkflowActivity") is { IsExpanded: true },
+                "A standalone monitored run exposes one genuinely expanded activity section for local inspection.");
             var collapsed = initial with
             {
                 CollapsedActivityIds = [initial.Activities[0].Key],
                 Activities = [initial.Activities[0] with { Expanded = false }]
             };
             await reopened.OpenRunSnapshotAsync("inspection-run", deadline.Token);
+            LayoutInspection(reopened);
             Check(await reopened.RestoreInspectionStateAsync(collapsed, deadline.Token),
                 "A reopened exact run restores bounded local inspection state.");
+            LayoutInspection(reopened);
             var restored = reopened.CaptureInspectionState();
             Check(restored is { Activities.Count: 1 } && !restored.Activities[0].Expanded &&
+                  Find<Expander>(reopened, "WorkflowActivity") is { IsExpanded: false } &&
                   restored.CollapsedActivityIds.Contains(initial.Activities[0].Key),
                 "Activity expansion remains collapsed after presenter eviction and rehydration.");
             try
@@ -239,6 +250,20 @@ public static class WorkflowWorkspaceConnectionChecks
             { checks++; }
             Check(inspectionReads == 6,
                 "State capture and restoration add no reads beyond each presenter's exact-run open and event page.");
+        }
+        using (var compact = new WorkflowWorkspace(InspectionRead, () => [], (_, _) => { }, embedded: true))
+        {
+            compact.UseMonitoringOnly();
+            compact.BeginConversation("inspection-chat");
+            await compact.OpenRunSnapshotAsync("inspection-run", deadline.Token);
+            LayoutInspection(compact);
+            var compactState = compact.CaptureInspectionState();
+            Check(compactState is { Activities.Count: 1 } && !compactState.Activities[0].Expanded &&
+                  Find<Button>(compact, "WorkflowActivity") is { Visibility: Visibility.Visible } &&
+                  Find<Expander>(compact, "WorkflowActivity") is null,
+                "The actual embedded team presenter offers a compact activity summary while retaining a collapsed internal activity state.");
+            Check(inspectionReads == 9,
+                "The separate embedded exact-run open adds only its three admitted reads; state capture adds none.");
         }
         Console.WriteLine(JsonSerializer.Serialize(new
         {

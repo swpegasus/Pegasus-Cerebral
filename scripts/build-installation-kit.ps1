@@ -3,24 +3,410 @@ param(
     [Parameter(Mandatory)][string]$DestinationRoot,
     [string]$DeployRoot = (Join-Path $PSScriptRoot '..\deploy'),
     [string]$PrerequisiteRoot = (Join-Path $PSScriptRoot '..\.runtime\prerequisites'),
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+    [string]$SigningModule,
+    [string]$SigningTrustBundleRoot,
+    [string]$PublisherThumbprint,
+    [string]$SigningProvider = 'Microsoft Software Key Storage Provider'
 )
 
 $ErrorActionPreference = 'Stop'
+function Copy-CerebralComponentInbox {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Packages, [Parameter(Mandatory)][string]$Inbox)
+    if ($Packages.Count -gt 64) { throw 'A component inbox batch accepts at most 64 archives.' }
+    [long]$maximumFileBytes = 4GB
+    [long]$maximumTotalBytes = 64GB
+    [long]$totalBytes = 0
+    $inboxPath = [IO.Path]::GetFullPath($Inbox)
+    # The caller derives this sibling outside the signed root. It is data only.
+    $chain = [Collections.Generic.Stack[string]]::new()
+    $current = $inboxPath
+    while ($current) { $chain.Push($current); $current = [IO.Path]::GetDirectoryName($current) }
+    foreach ($path in $chain) {
+        if (Test-Path -LiteralPath $path) {
+            $item = Get-Item -LiteralPath $path -Force
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "The component inbox ancestor must be a plain directory: $path"
+            }
+        }
+    }
+    [IO.Directory]::CreateDirectory($inboxPath) | Out-Null
+    $created = Get-Item -LiteralPath $inboxPath -Force
+    if (-not $created.PSIsContainer -or ($created.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'The component inbox is not a plain directory.' }
+    foreach ($package in $Packages) {
+        if ($package.Extension.ToLowerInvariant() -notin @('.cerebralplugin','.cerebralfeature')) { throw 'Unsupported component archive extension.' }
+        $item = Get-Item -LiteralPath $package.FullName -Force
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Component archive must be a plain file: $($package.FullName)" }
+        $input = [IO.File]::Open($package.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            # Length comes from the actual retained stream, never FileInfo metadata.
+            [long]$length = $input.Length
+            if ($length -gt $maximumFileBytes) { throw 'A component archive exceeds the 4 GiB transport limit.' }
+            # Check the remaining budget before addition so the aggregate cannot overflow.
+            if ($length -gt $maximumTotalBytes - $totalBytes) { throw 'The component archive batch exceeds the 64 GiB transport limit.' }
+            $totalBytes += $length
+            $target = Join-Path $inboxPath $package.Name
+            if (Test-Path -LiteralPath $target) {
+                $targetItem = Get-Item -LiteralPath $target -Force
+                if ($targetItem.PSIsContainer -or ($targetItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "An inbox collision is not a plain archive: $target" }
+                $existing = [IO.File]::Open($target, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+                try {
+                    if ($existing.Length -ne $input.Length -or
+                        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($existing)) -cne
+                        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($input))) {
+                        throw "The external inbox contains different bytes; preserve both and choose an explicit version/name: $target"
+                    }
+                } finally { $existing.Dispose() }
+            } else {
+                $partial = $target + '.' + [Guid]::NewGuid().ToString('N') + '.partial'
+                try {
+                    $output = [IO.File]::Open($partial, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                    try { $input.CopyTo($output) } finally { $output.Dispose() }
+                    [IO.File]::Move($partial, $target)
+                } catch {
+                    throw [IO.IOException]::new("Component transport failed; existing archives are preserved. Inspect any unfinished file at $partial", $_.Exception)
+                }
+            }
+        } finally { $input.Dispose() }
+    }
+}
+
+function Initialize-HostSqlitePackagingGate([string]$ProjectRoot) {
+    if ('Cerebral.Worker.HostSqlitePackagingCohort' -as [type]) { throw 'A packaging cohort type was loaded before its fixed source admission.' }
+    $sourceRows = @(
+        @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Worker\HostSqliteProfileAdmission.cs'); Bytes=7997; Sha='8f51ddfb8c3d90b1522f2b3342be9b2ef5c171cd65f206e0a3fa943b56c58cbc' },
+        @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Worker\HostPhysicalResourceCustody.cs'); Bytes=29454; Sha='b2755ae43081b207578837efc75ded1bb974383ae050d3355ca9c337ee6ad312' },
+        @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Core\CanonicalLocalPathValidation.cs'); Bytes=1844; Sha='fa30535bc4779dba8e0ef4323df18e154a0695ef4f5e168c50429f00c7dbcdc1' }
+    )
+    $sourceStreams = [Collections.Generic.List[IO.FileStream]]::new()
+    $primary = $null
+    $cleanup = [Collections.Generic.List[Exception]]::new()
+    try {
+        foreach ($row in $sourceRows) {
+            $item = Get-Item -LiteralPath $row.Path -Force -ErrorAction Stop
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                -not [string]::IsNullOrEmpty([string]$item.LinkType)) { throw 'A packaging admission source is not an ordinary file.' }
+            $sourceInput = [IO.FileStream]::new($row.Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+            $sourceStreams.Add($sourceInput)
+            if ($sourceInput.Length -ne $row.Bytes -or
+                [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($sourceInput)) -cne $row.Sha) {
+                throw 'A shared packaging admission source differs from its fixed bytes.'
+            }
+            $sourceInput.Position = 0
+        }
+        $usingLines = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+        $compilerBodies = [Collections.Generic.List[string]]::new()
+        $expectedNamespaces = @('Cerebral.Worker','Cerebral.Worker','Cerebral.Core')
+        $strictUtf8 = [Text.UTF8Encoding]::new($false,$true)
+        foreach ($index in 0..2) {
+            $sourceInput = $sourceStreams[$index]
+            $sourceInput.Position = 0
+            $originalBytes = [byte[]]::new([int]$sourceInput.Length)
+            $sourceInput.ReadExactly($originalBytes)
+            $sourceInput.Position = 0
+            $sourceText = $strictUtf8.GetString($originalBytes)
+            if ([Convert]::ToHexString($originalBytes) -cne [Convert]::ToHexString($strictUtf8.GetBytes($sourceText))) {
+                throw 'A held packaging source failed strict UTF-8 roundtrip.'
+            }
+            $header = [regex]::Match($sourceText,
+                '\A(?<imports>(?:using [A-Za-z][A-Za-z0-9_.]*;\n)+)\nnamespace (?<space>Cerebral.Worker|Cerebral.Core);\n\n(?<body>[\s\S]*)\z')
+            if (-not $header.Success -or $header.Groups['space'].Value -cne $expectedNamespaces[$index] -or
+                -not $header.Groups['body'].Value.EndsWith("`n",[StringComparison]::Ordinal)) {
+                throw 'A fixed file-scoped source header differs from its checked form.'
+            }
+            foreach ($line in $header.Groups['imports'].Value.Split([char]10)) {
+                if ($line.Length) { $null = $usingLines.Add($line) }
+            }
+            $compilerBodies.Add(('namespace ' + $expectedNamespaces[$index] + " {`n" + $header.Groups['body'].Value + "}`n"))
+        }
+        $wrapperSource = @'
+namespace Cerebral.Worker {
+public sealed class HostSqlitePackagingCohort : IDisposable {
+    private static readonly object FailureGate = new();
+    private static readonly List<IDisposable> Unresolved = new();
+    private readonly List<IDisposable> acquired;
+    private readonly List<HostPhysicalResourceCustody> custody;
+    private readonly List<FileStream> streams;
+    private readonly HostSqliteProfileAdmission.ProfileRows profile;
+    private readonly byte[] manifestBytes;
+    private bool disposed;
+    private HostSqlitePackagingCohort(List<IDisposable> acquired, List<HostPhysicalResourceCustody> custody,
+        List<FileStream> streams, HostSqliteProfileAdmission.ProfileRows profile, byte[] manifestBytes)
+    { this.acquired=acquired; this.custody=custody; this.streams=streams; this.profile=profile; this.manifestBytes=manifestBytes; }
+    public static HostSqlitePackagingCohort Open(string root, string targetRid) {
+        if (targetRid != "win-x64" || string.IsNullOrWhiteSpace(root) ||
+            !Path.IsPathFullyQualified(root) || Path.GetFullPath(root) != root)
+            throw new InvalidDataException("A fixed canonical x64 Worker payload root is required.");
+        var acquired=new List<IDisposable>(); var custody=new List<HostPhysicalResourceCustody>();
+        var streams=new List<FileStream>();
+        try {
+            FileStream Hold(string path) {
+                var native=HostPhysicalResourceCustody.OpenExistingFile(path);
+                acquired.Add(native); custody.Add(native);
+                var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+                acquired.Add(stream); streams.Add(stream);
+                native.RequireHeld(); return stream;
+            }
+            var manifest=Hold(Path.Combine(root,HostSqliteProfileAdmission.FileName));
+            if (manifest.Length is < 1 or > 16384) throw new InvalidDataException("Profile length differs.");
+            var bytes=new byte[checked((int)manifest.Length)]; manifest.ReadExactly(bytes); manifest.Position=0;
+            var profile=HostSqliteProfileAdmission.Parse(bytes,targetRid);
+            foreach(var row in profile.Managed.Append(profile.Native)) {
+                var path=Path.Combine(root,row.RelativePath.Replace('/',Path.DirectorySeparatorChar));
+                var file=Hold(path); HostSqliteProfileAdmission.Verify(row,file);
+            }
+            var result=new HostSqlitePackagingCohort(acquired,custody,streams,profile,bytes);
+            result.RequireCurrent(); return result;
+        } catch(Exception primary) {
+            var errors=new List<Exception>{primary};
+            for(int i=acquired.Count-1;i>=0;i--) try { acquired[i].Dispose(); }
+                catch(Exception error) { errors.Add(error); lock(FailureGate) Unresolved.Add(acquired[i]); }
+            if(errors.Count>1) throw new AggregateException("Packaging cohort admission and release failed.",errors);
+            throw;
+        }
+    }
+    public void RequireCurrent() {
+        if(disposed || streams.Count!=6 || custody.Count!=6) throw new InvalidOperationException("Packaging cohort custody is unavailable.");
+        for(int i=0;i<6;i++) custody[i].RequireHeld();
+        var manifest=streams[0]; manifest.Position=0;
+        if(manifest.Length!=manifestBytes.Length ||
+            !SHA256.HashData(manifest).SequenceEqual(SHA256.HashData(manifestBytes)))
+            throw new InvalidDataException("The held SQLite profile changed.");
+        manifest.Position=0;
+        int index=1;
+        foreach(var row in profile.Managed.Append(profile.Native))
+            HostSqliteProfileAdmission.Verify(row,streams[index++]);
+    }
+    public void Dispose() {
+        if(disposed) return;
+        var errors=new List<Exception>();
+        for(int i=acquired.Count-1;i>=0;i--) try { acquired[i].Dispose(); }
+            catch(Exception error) { errors.Add(error); lock(FailureGate) Unresolved.Add(acquired[i]); }
+        disposed=true;
+        if(errors.Count>0) throw new AggregateException("Packaging cohort release failed.",errors);
+    }
+}
+}
+'@
+        $imports = [Collections.Generic.List[string]]::new()
+        foreach ($line in $usingLines) { $imports.Add($line) }
+        $compilerText = "#nullable enable`n" + [string]::Join("`n",$imports.ToArray()) + "`n`n" +
+            [string]::Join("`n",$compilerBodies.ToArray()) + "`n" + $wrapperSource
+        Add-Type -TypeDefinition $compilerText -ErrorAction Stop
+        foreach ($index in 0..2) {
+            $sourceInput = $sourceStreams[$index];$sourceInput.Position=0
+            if ($sourceInput.Length -ne $sourceRows[$index].Bytes -or
+                [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($sourceInput)) -cne $sourceRows[$index].Sha) {
+                throw 'A shared packaging admission source changed during compilation.'
+            }
+        }
+    } catch { $primary=$_.Exception }
+    finally {
+        foreach ($sourceInput in $sourceStreams) { try { $sourceInput.Dispose() } catch { $cleanup.Add($_.Exception) } }
+    }
+    if ($null -ne $primary -or $cleanup.Count) {
+        $errors=[Collections.Generic.List[Exception]]::new()
+        if ($null -ne $primary) { $errors.Add($primary) }
+        foreach ($error in $cleanup) { $errors.Add($error) }
+        throw [AggregateException]::new('Packaging admission compilation or cleanup failed.',$errors)
+    }
+}
+function Assert-HostSqlitePackagingRoot([string]$Root) {
+    $cohort=$null;$primary=$null;$cleanup=$null
+    try {
+        $cohort=[Cerebral.Worker.HostSqlitePackagingCohort]::Open($Root,'win-x64')
+        $cohort.RequireCurrent()
+    } catch { $primary=$_.Exception }
+    finally { if ($null -ne $cohort) { try { $cohort.Dispose() } catch { $cleanup=$_.Exception } } }
+    if ($null -ne $primary -or $null -ne $cleanup) {
+        $errors=[Collections.Generic.List[Exception]]::new()
+        if ($null -ne $primary) { $errors.Add($primary) }
+        if ($null -ne $cleanup) { $errors.Add($cleanup) }
+        throw [AggregateException]::new('A fixed x64 SQLite payload or its release differs.',$errors)
+    }
+}
+function Invoke-HostSqlitePackagingCopy([string]$Source,[string]$Destination,[scriptblock]$Copy) {
+    $sourceCohort=$null;$destinationCohort=$null;$primary=$null
+    $cleanup=[Collections.Generic.List[Exception]]::new();$result=$null
+    try {
+        $sourceCohort=[Cerebral.Worker.HostSqlitePackagingCohort]::Open($Source,'win-x64')
+        $sourceCohort.RequireCurrent()
+        $result=& $Copy
+        $destinationCohort=[Cerebral.Worker.HostSqlitePackagingCohort]::Open($Destination,'win-x64')
+        $sourceCohort.RequireCurrent();$destinationCohort.RequireCurrent()
+    } catch { $primary=$_.Exception }
+    finally {
+        if ($null -ne $destinationCohort) { try { $destinationCohort.Dispose() } catch { $cleanup.Add($_.Exception) } }
+        if ($null -ne $sourceCohort) { try { $sourceCohort.Dispose() } catch { $cleanup.Add($_.Exception) } }
+    }
+    if ($null -ne $primary -or $cleanup.Count) {
+        $errors=[Collections.Generic.List[Exception]]::new()
+        if ($null -ne $primary) { $errors.Add($primary) }
+        foreach ($error in $cleanup) { $errors.Add($error) }
+        throw [AggregateException]::new('Fixed x64 SQLite payload copying or release failed.',$errors)
+    }
+    return $result
+}
+# Review-only final-byte boundary. The normal non-ValidateOnly path remains
+# held below. A reviewed caller must load the exact native Inputs and directory
+# identity sources before invoking this function; it never compiles a helper.
+function Assert-CerebralFinalNativeOuterPair {
+    param(
+        [Parameter(Mandatory)][string]$FinalWorkspace,
+        [Parameter(Mandatory)][string]$MainManagedVerifier,
+        [Parameter(Mandatory)][long]$MainVerifierLength,
+        [Parameter(Mandatory)][string]$MainVerifierSha256,
+        [Parameter(Mandatory)][string]$WorkerManagedVerifier,
+        [Parameter(Mandatory)][long]$WorkerVerifierLength,
+        [Parameter(Mandatory)][string]$WorkerVerifierSha256,
+        [Parameter(Mandatory)][string]$ReleaseVersion,
+        [Parameter(Mandatory)][string]$DeployDirectory,
+        [Parameter(Mandatory)][string]$StagingDirectory,
+        [Parameter(Mandatory)][scriptblock]$WithinHeldPair
+    )
+    if (-not ('Cerebral.NativeBootstrap.V1.NativeBootstrapInputs' -as [type]) -or
+        -not ('Pegasus.SharedInstallerPublication.V1.DirectoryIdentityLease' -as [type]) -or
+        $ReleaseVersion -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') {
+        throw 'The fixed native inspection types and release must be admitted by the reviewed caller.'
+    }
+    foreach ($value in @($MainVerifierSha256,$WorkerVerifierSha256)) {
+        if ($value -cnotmatch '^[0-9a-f]{64}$') { throw 'Both exact managed verifier digests are required.' }
+    }
+    foreach ($path in @($FinalWorkspace,$MainManagedVerifier,$WorkerManagedVerifier,$DeployDirectory,$StagingDirectory)) {
+        if (-not [IO.Path]::IsPathFullyQualified($path) -or [IO.Path]::GetFullPath($path) -cne $path) {
+            throw 'Native pair inspection requires canonical absolute paths.'
+        }
+    }
+    if ($DeployDirectory.Equals($StagingDirectory,[StringComparison]::OrdinalIgnoreCase) -or
+        $FinalWorkspace.Equals($DeployDirectory,[StringComparison]::OrdinalIgnoreCase) -or
+        $FinalWorkspace.Equals($StagingDirectory,[StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The final workspace, deploy source and stage must be distinct.'
+    }
+    $names = @('Cerebral-Setup.exe','Cerebral-Worker-Setup.exe')
+    $leases = [Collections.Generic.List[IDisposable]]::new()
+    $leasePaths = [Collections.Generic.List[string]]::new()
+    $streams = [Collections.Generic.List[IO.FileStream]]::new()
+    $primary = $null; $cleanup = [Collections.Generic.List[Exception]]::new()
+    function Hold-NativePairChain([string]$path) {
+        $stack = [Collections.Generic.Stack[string]]::new()
+        for ($cursor=$path; $null -ne $cursor; $cursor=[IO.Path]::GetDirectoryName($cursor)) { $stack.Push($cursor) }
+        foreach ($part in $stack) {
+            $leases.Add([Pegasus.SharedInstallerPublication.V1.DirectoryIdentityLease]::Open($part,$true))
+            $leasePaths.Add($part)
+        }
+    }
+    function Hold-NativePairFile([string]$path) {
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'A native pair input is not an ordinary file.'
+        }
+        $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+        $streams.Add($stream)
+        $afterOpen = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+        if ($afterOpen.PSIsContainer -or ($afterOpen.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'A native pair input changed to a link during admission.'
+        }
+        if ($stream.Length -lt 1 -or $stream.Length -gt 512MB) { throw 'A native pair input exceeds its bound.' }
+        return $stream
+    }
+    function NativePairSha([IO.FileStream]$stream) {
+        $stream.Position=0
+        return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
+    }
+    try {
+        Hold-NativePairChain $DeployDirectory
+        Hold-NativePairChain ([IO.Path]::GetDirectoryName($StagingDirectory))
+        $deploy = @(
+            (Hold-NativePairFile (Join-Path $DeployDirectory $names[0])),
+            (Hold-NativePairFile (Join-Path $DeployDirectory $names[1]))
+        )
+        $deployLength = @($deploy[0].Length,$deploy[1].Length)
+        $deploySha = @((NativePairSha $deploy[0]),(NativePairSha $deploy[1]))
+        [Cerebral.NativeBootstrap.V1.NativeBootstrapInputs]::WithPassiveCurrentOuterInspection(
+            'Main',$FinalWorkspace,$MainManagedVerifier,$ReleaseVersion,$MainVerifierLength,$MainVerifierSha256,
+            [Action[Cerebral.NativeBootstrap.V1.NativeBootstrapInputs+PassiveCurrentOuterObservation]]{
+                param($main)
+                $main.RequireCurrent()
+                if ($main.Profile -cne 'Main' -or $main.Machine -cne 'AMD64' -or
+                    $main.Length -ne $deployLength[0] -or $main.Sha256 -cne $deploySha[0]) {
+                    throw 'The held Main final outer differs from the deploy source.'
+                }
+                [Cerebral.NativeBootstrap.V1.NativeBootstrapInputs]::WithPassiveCurrentOuterInspection(
+                    'Worker',$FinalWorkspace,$WorkerManagedVerifier,$ReleaseVersion,$WorkerVerifierLength,$WorkerVerifierSha256,
+                    [Action[Cerebral.NativeBootstrap.V1.NativeBootstrapInputs+PassiveCurrentOuterObservation]]{
+                        param($worker)
+                        $main.RequireCurrent(); $worker.RequireCurrent()
+                        if ($worker.Profile -cne 'Worker' -or $worker.Machine -cne 'I386' -or
+                            $worker.Length -ne $deployLength[1] -or $worker.Sha256 -cne $deploySha[1]) {
+                            throw 'The held Worker final outer differs from the deploy source.'
+                        }
+                        # Only this synchronous callback may stage the pair.
+                        # It is not a signer or a saved-record admission path.
+                        $null = & $WithinHeldPair $main $worker
+                        $main.RequireCurrent(); $worker.RequireCurrent()
+                        Hold-NativePairChain $StagingDirectory
+                        for ($index=0;$index -lt 2;$index++) {
+                            $staged = Hold-NativePairFile (Join-Path $StagingDirectory $names[$index])
+                            if ($staged.Length -ne $deployLength[$index] -or
+                                (NativePairSha $staged) -cne $deploySha[$index]) {
+                                throw 'A staged final outer differs from the held deploy source.'
+                            }
+                        }
+                        $main.RequireCurrent(); $worker.RequireCurrent()
+                    })
+                $main.RequireCurrent()
+            })
+        for ($index=0;$index -lt 2;$index++) {
+            if ($deploy[$index].Length -ne $deployLength[$index] -or
+                (NativePairSha $deploy[$index]) -cne $deploySha[$index]) {
+                throw 'The held final outer changed after pair inspection.'
+            }
+        }
+        for ($index=0;$index -lt $leases.Count;$index++) { $leases[$index].AssertAt($leasePaths[$index]) }
+    } catch { $primary = $_.Exception }
+    finally {
+        foreach ($stream in $streams) { try { $stream.Dispose() } catch { $cleanup.Add($_.Exception) } }
+        for ($index=$leases.Count-1;$index -ge 0;$index--) {
+            try { $leases[$index].Dispose() } catch { $cleanup.Add($_.Exception) }
+        }
+    }
+    if ($null -ne $primary -or $cleanup.Count -ne 0) {
+        $failures = [Collections.Generic.List[Exception]]::new()
+        if ($null -ne $primary) { $failures.Add($primary) }
+        foreach ($failure in $cleanup) { $failures.Add($failure) }
+        throw [AggregateException]::new('Final native pair inspection or release failed.', $failures)
+    }
+}
+
+$signingInputs = @($SigningModule, $SigningTrustBundleRoot, $PublisherThumbprint)
+if (-not $ValidateOnly -and @($signingInputs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count -ne 3) {
+    throw 'Publishing an installation kit requires the signing module, trust bundle and publisher thumbprint together.'
+}
+if (-not $ValidateOnly) {
+    # A v2 manifest grants both public entrypoints. The current source has no
+    # qualified native-outer inspection yet, so it must not sign authority for
+    # an older direct NSIS executable with the same public filename.
+    throw 'The two native outer entrypoints and their embedded bootstrap resources must be qualified before a version 2 installation kit can be staged or signed.'
+}
 $kitModule = Join-Path $PSScriptRoot 'Cerebral.InstallationKit.psm1'
 $behaviorPackModule = Join-Path $PSScriptRoot 'Cerebral.CortexBehaviorPacks.psm1'
 $payloadReuseModule = Join-Path $PSScriptRoot '..\setup\Cerebral.PayloadReuse.psm1'
 Import-Module $kitModule -Force
 Import-Module $behaviorPackModule -Force
 Import-Module $payloadReuseModule -Force
+Import-Module ([IO.Path]::GetFullPath([IO.Path]::Combine($PSScriptRoot, '..', 'setup', 'Cerebral.DesktopPluginPackage.psm1'))) -Force
+Import-Module (Join-Path $PSScriptRoot 'Cerebral.InstallationManifest.psm1') -Force
 $DeployRoot = [IO.Path]::GetFullPath($DeployRoot)
 $DestinationRoot = [IO.Path]::GetFullPath($DestinationRoot)
 $destinationParent = [IO.Path]::GetDirectoryName($DestinationRoot)
+$componentInbox = [IO.Path]::GetFullPath((Join-Path $destinationParent 'Plugins'))
+if ($DestinationRoot.Equals($componentInbox, [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'DestinationRoot must be the immutable core kit, separate from its sibling Plugins inbox.'
+}
 if ([string]::IsNullOrWhiteSpace($destinationParent) -or $DestinationRoot -eq [IO.Path]::GetPathRoot($DestinationRoot)) {
     throw 'DestinationRoot must be a named kit folder, not a drive root.'
 }
-[IO.Directory]::CreateDirectory($destinationParent) | Out-Null
-
 $installer = Join-Path $DeployRoot 'Cerebral-Setup.exe'
 $workerInstaller = Join-Path $DeployRoot 'Cerebral-Worker-Setup.exe'
 $workerRoot = Join-Path $DeployRoot 'Workers'
@@ -29,6 +415,9 @@ $pluginRoot = Join-Path $DeployRoot 'Plugins'
 $featureRoot = Join-Path $DeployRoot 'Features'
 $coreRoot = Join-Path $DeployRoot 'win-x64'
 $cortexRoot = Join-Path $DeployRoot 'Pegasus-Cortex-Setup'
+Initialize-HostSqlitePackagingGate ([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')))
+Assert-HostSqlitePackagingRoot (Join-Path $coreRoot 'Applications\Worker')
+Assert-HostSqlitePackagingRoot (Join-Path $workerRoot 'win-x64')
 $behaviorPackRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\BehaviorPacks'))
 $PrerequisiteRoot = [IO.Path]::GetFullPath($PrerequisiteRoot)
 $supportScripts = @(
@@ -38,15 +427,20 @@ $supportScripts = @(
     [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Install-CerebralCore.ps1'))
     [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Install-CerebralWorker.ps1'))
     [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Register-CerebralOwnerPipe.ps1'))
+    [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Register-CerebralUserWorker.ps1'))
     [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Get-CerebralInstallerState.ps1'))
     [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Cerebral.PayloadReuse.psm1'))
+    [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Cerebral.DesktopPluginPackage.psm1'))
 )
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Missing Cerebral installer: $installer" }
 if (-not (Test-Path -LiteralPath $workerInstaller -PathType Leaf)) { throw "Missing standalone Worker installer: $workerInstaller" }
 if (-not (Test-Path -LiteralPath (Join-Path $cortexRoot 'PegasusCortexInstaller.exe') -PathType Leaf)) {
     throw "Missing canonical Cortex prerequisite companion: $cortexRoot"
 }
-foreach ($runtime in @('win-x64','win-arm64','win-x86')) {
+if (Test-Path -LiteralPath (Join-Path $workerRoot 'win-x86')) {
+    throw 'Windows x86 standalone Worker payload is unsupported. Prepare a new deployment source containing only supported Worker runtimes.'
+}
+foreach ($runtime in @('win-x64','win-arm64')) {
     foreach ($required in @('Cerebral.Worker.exe','Cerebral.Worker.dll','Cerebral.Core.dll')) {
         $path = Join-Path $workerRoot "$runtime\$required"
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $runtime standalone Worker payload: $path" }
@@ -56,25 +450,41 @@ foreach ($required in @('linux-arm64\Worker\Cerebral.Worker','linux-arm64\instal
     $path = Join-Path $workerRoot $required
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing optional Linux ARM64 Worker payload: $path" }
 }
-foreach ($application in @{
-    Worker = 'Applications\Worker\Cerebral.Worker.exe'
-    Integrator = 'Applications\Desktop\Cerebral.Integrator.exe'
-    Orchestrator = 'Applications\Desktop\Cerebral.Orchestrator.exe'
-}.GetEnumerator()) {
-    if (-not (Test-Path -LiteralPath (Join-Path $coreRoot $application.Value) -PathType Leaf)) {
-        throw "Missing Cerebral core application payload: $($application.Key)"
+foreach ($application in @(
+    'Applications\Worker\Cerebral.Worker',
+    'Applications\Desktop\Cerebral.Integrator',
+    'Applications\Desktop\Cerebral.Orchestrator'
+)) {
+    foreach ($extension in @('.exe', '.dll')) {
+        $relative = $application + $extension
+        if (-not (Test-Path -LiteralPath (Join-Path $coreRoot $relative) -PathType Leaf)) {
+            throw "Missing Cerebral core application payload: $relative"
+        }
     }
 }
 $corePayloadFiles = @(Get-ChildItem -LiteralPath $coreRoot -File -Recurse | Where-Object {
     $relative = [IO.Path]::GetRelativePath($coreRoot, $_.FullName).Replace('\','/')
     $relative -notmatch '^Plugins/(Service|Desktop)/[^/]+/'
 })
+# Refuse stale bundled code instead of stripping it from a core payload.
+foreach ($relative in @('Plugins\Service','Plugins\Desktop')) {
+    if (Test-Path -LiteralPath (Join-Path $coreRoot $relative)) {
+        throw "The core source contains component generations: $relative. Rebuild the core without bundled plugins."
+    }
+}
 $models = @(Get-ChildItem -LiteralPath $modelRoot -File -Filter '*.CerebralLLM' -ErrorAction Stop | Sort-Object Name)
-$plugins = @(Get-ChildItem -LiteralPath $pluginRoot -File -Filter '*.CerebralPlugin' -ErrorAction Stop | Sort-Object Name)
-$features = @(Get-ChildItem -LiteralPath $featureRoot -File -Filter '*.CerebralFeature' -ErrorAction Stop | Sort-Object Name)
+# Prebuilt archives are data inputs, never produced or pruned by a core build.
+$plugins = @()
+$features = @()
+if (Test-Path -LiteralPath $pluginRoot -PathType Container) {
+    $plugins = @(Get-ChildItem -LiteralPath $pluginRoot -File -Filter '*.CerebralPlugin' | Sort-Object Name)
+    $features += @(Get-ChildItem -LiteralPath $pluginRoot -File -Filter '*.CerebralFeature' | Sort-Object Name)
+}
+# Preserve compatibility with the old separate producer output; do not move it.
+if (Test-Path -LiteralPath $featureRoot -PathType Container) {
+    $features += @(Get-ChildItem -LiteralPath $featureRoot -File -Filter '*.CerebralFeature' | Sort-Object Name)
+}
 if ($models.Count -eq 0) { throw 'The kit requires at least one .CerebralLLM package.' }
-if ($plugins.Count -eq 0) { throw 'No independently importable .CerebralPlugin packages were found.' }
-if ($features.Count -eq 0) { throw 'No independently selectable .CerebralFeature payloads were found.' }
 Add-Type -AssemblyName System.IO.Compression
 function Assert-ModelPackage([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
@@ -94,69 +504,14 @@ function Assert-ModelPackage([string]$Path) {
     } finally { $stream.Dispose() }
 }
 foreach ($model in $models) { Assert-ModelPackage $model.FullName }
-function Read-PluginPackage([string]$Path) {
-    $stream = [IO.File]::OpenRead($Path)
-    try {
-        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $false)
-        try {
-            $manifestEntry = $archive.GetEntry('cerebral-plugin.json')
-            if ($null -eq $manifestEntry -or $manifestEntry.Length -gt 64KB) { throw "Plugin package manifest is missing or oversized: $Path" }
-            $reader = [IO.StreamReader]::new($manifestEntry.Open())
-            try { $package = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-            if ($package.contract -cne 'pegasus.cerebral.plugin' -or $package.schemaVersion -notin @(1, 2) -or
-                $package.kind -cne 'desktop' -or $null -eq $archive.GetEntry('plugin/desktop-plugin.json')) {
-                throw "Unsupported desktop plugin package: $Path"
-            }
-            $resources = if ($null -ne $package.PSObject.Properties['resources']) { @($package.resources) } else { @() }
-            if ($package.schemaVersion -eq 2 -and $resources.Count -eq 0) { throw "Schema 2 plugin package has no resources: $Path" }
-            foreach ($resource in $resources) {
-                $prefix = 'plugin/' + ([string]$resource.source).Replace('\','/').TrimEnd('/') + '/'
-                if (-not $archive.Entries.Where({ -not $_.FullName.EndsWith('/') -and $_.FullName.StartsWith($prefix, [StringComparison]::Ordinal) }, 'First')) {
-                    throw "Plugin resource $($resource.id) is missing from $Path"
-                }
-            }
-            $uncompressedBytes = [long](($archive.Entries | Where-Object { -not $_.FullName.EndsWith('/') } | Measure-Object Length -Sum).Sum)
-            return [pscustomobject]@{
-                Path=[IO.Path]::GetFullPath($Path); Id=[string]$package.id; Name=[string]$package.name;
-                Version=[string]$package.version; Description=[string]$package.description;
-                SchemaVersion=[int]$package.schemaVersion; Resources=$resources.Count; UncompressedBytes=$uncompressedBytes
-            }
-        } finally { $archive.Dispose() }
-    } finally { $stream.Dispose() }
-}
-$pluginMetadata = @($plugins | ForEach-Object { Read-PluginPackage $_.FullName })
-function Read-FeaturePackage([string]$Path) {
-    $stream = [IO.File]::OpenRead($Path)
-    try {
-        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $false)
-        try {
-            $manifestEntry = $archive.GetEntry('feature.json')
-            if ($null -eq $manifestEntry -or $manifestEntry.Length -gt 64KB) { throw "Feature package manifest is missing or oversized: $Path" }
-            $reader = [IO.StreamReader]::new($manifestEntry.Open())
-            try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-            if ($manifest.contract -cne 'pegasus.cerebral.installer-feature' -or $manifest.schemaVersion -ne 1 -or [string]::IsNullOrWhiteSpace([string]$manifest.id)) {
-                throw "Unsupported installer feature package: $Path"
-            }
-            $description = ''
-            $described = $archive.Entries | Where-Object { $_.FullName -match '/(desktop|service)-plugin\.json$' } | Select-Object -First 1
-            if ($null -ne $described -and $described.Length -le 64KB) {
-                $reader = [IO.StreamReader]::new($described.Open())
-                try { $description = [string](($reader.ReadToEnd() | ConvertFrom-Json).description) } finally { $reader.Dispose() }
-            }
-            return [pscustomobject]@{
-                Path=[IO.Path]::GetFullPath($Path); Id=[string]$manifest.id; Name=[string]$manifest.name;
-                Version=[string]$manifest.version; Description=$description;
-                UncompressedBytes=[long](($archive.Entries | Where-Object { -not $_.FullName.EndsWith('/') } | Measure-Object Length -Sum).Sum)
-            }
-        } finally { $archive.Dispose() }
-    } finally { $stream.Dispose() }
-}
-$featureMetadata = @($features | ForEach-Object { Read-FeaturePackage $_.FullName })
-$duplicateFeatures = @($featureMetadata | Group-Object Id | Where-Object Count -ne 1)
-if ($duplicateFeatures.Count -gt 0) { throw "Installer feature IDs must be unique: $($duplicateFeatures.Name -join ', ')" }
-$aiDictationPackage = @($pluginMetadata | Where-Object Id -CEQ 'pegasus.ai-dictation')
-if ($aiDictationPackage.Count -ne 1 -or $aiDictationPackage[0].SchemaVersion -ne 2 -or $aiDictationPackage[0].Resources -lt 2) {
-    throw 'The installation kit requires one self-contained AI Dictation plugin with runtime and model resources.'
+# Package files are transport data only. Ordinary Configuration admits selected bytes.
+# Never choose an installed generation from an inventory or an outer filename.
+$componentPackages = @($plugins) + @($features)
+$packageNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($package in $componentPackages) {
+    if (($package.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $packageNames.Add($package.Name)) {
+        throw "Component package names must be ordinary and unique across inputs: $($package.Name)"
+    }
 }
 $behaviorPacks = @(Get-CerebralBehaviorPackInventory -Root $behaviorPackRoot)
 foreach ($required in $supportScripts) {
@@ -205,8 +560,6 @@ $payload = @(
     Get-ChildItem -LiteralPath $cortexRoot -File -Recurse
     $behaviorPacks | ForEach-Object { Get-ChildItem -LiteralPath $_.Root -File -Recurse }
     $models
-    $plugins
-    $features
     $supportScripts | ForEach-Object { Get-Item -LiteralPath $_ }
     Get-ChildItem -LiteralPath $workerRoot -File -Recurse
     Get-ChildItem -LiteralPath $PrerequisiteRoot -File -Recurse
@@ -228,10 +581,11 @@ if ($drive.AvailableFreeSpace -lt $stagingBytes + 512MB) {
     throw "The destination needs at least $([Math]::Ceiling(($stagingBytes + 512MB) / 1GB)) GiB free for a safe staged update."
 }
 if ($ValidateOnly) {
-    [pscustomobject]@{ Valid = $true; SourceBytes = $requiredBytes; StagingBytes = $stagingBytes; ReusedBytes = $reusedBytes; Models = $models.Count; Plugins = $plugins.Count; Features = $features.Count; BehaviorPacks = $behaviorPacks.Count; Prerequisites = @($prerequisiteMetadata.components).Count }
+    [pscustomobject]@{ Valid = $true; NativeOuterQualified = $false; SqliteCohortSourceAdmitted = $true; SourceBytes = $requiredBytes; StagingBytes = $stagingBytes; ReusedBytes = $reusedBytes; Models = $models.Count; Plugins = $plugins.Count; Features = $features.Count; ComponentPackagesInspected = $false; BehaviorPacks = $behaviorPacks.Count; Prerequisites = @($prerequisiteMetadata.components).Count }
     return
 }
 
+[IO.Directory]::CreateDirectory($destinationParent) | Out-Null
 $staging = Join-Path $destinationParent ('.' + [IO.Path]::GetFileName($DestinationRoot) + '.staging-' + [Guid]::NewGuid().ToString('N'))
 function Test-DirectChild([string]$Parent, [string]$Child) {
     $relative = [IO.Path]::GetRelativePath($Parent, $Child)
@@ -251,23 +605,21 @@ foreach ($behaviorPack in $behaviorPacks) {
     $copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $behaviorPack.Root -Destination (Join-Path $staging ('BehaviorPacks\' + $behaviorPack.Directory)) -Label ('stage/behavior-pack/' + $behaviorPack.PackId)))
 }
 [IO.Directory]::CreateDirectory((Join-Path $staging 'Core')) | Out-Null
-$copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $coreRoot -Destination (Join-Path $staging 'Core\win-x64') -Label 'stage/core'))
-    # Feature code is independently selectable. The released core contains only
-    # the host applications; selected plugin generations are published from Features.
-    foreach ($relative in @('Plugins\Service','Plugins\Desktop')) {
-        $bundledPlugins = Join-Path $staging (Join-Path 'Core\win-x64' $relative)
-        if (Test-Path -LiteralPath $bundledPlugins) {
-            Get-ChildItem -LiteralPath $bundledPlugins -Directory | Remove-Item -Recurse -Force
-        }
-    }
-$copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $featureRoot -Destination (Join-Path $staging 'Features') -Label 'stage/features'))
+$copyReceipts.Add((Invoke-HostSqlitePackagingCopy -Source (Join-Path $coreRoot 'Applications\Worker') `
+    -Destination (Join-Path $staging 'Core\win-x64\Applications\Worker') -Copy {
+        Copy-CerebralInstallationKitDirectory -Source $coreRoot -Destination (Join-Path $staging 'Core\win-x64') -Label 'stage/core'
+    }))
 if ($reusablePayloads.Models -and (New-CerebralHardLinkPayloadClone -Existing (Join-Path $DestinationRoot 'Models') -Destination (Join-Path $staging 'Models'))) {
     $copyReceipts.Add([pscustomobject]@{ Label='stage/models'; Mode='HardLinkReuse'; Files=$models.Count; Bytes=0; ReusedBytes=[long](($models | Measure-Object Length -Sum).Sum) })
 } else {
     $copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $modelRoot -Destination (Join-Path $staging 'Models') -Label 'stage/models'))
 }
-$copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $pluginRoot -Destination (Join-Path $staging 'Plugins') -Label 'stage/plugins'))
-$copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $workerRoot -Destination (Join-Path $staging 'Workers') -Label 'stage/workers'))
+$copyReceipts.Add((Invoke-HostSqlitePackagingCopy -Source (Join-Path $workerRoot 'win-x64') `
+    -Destination (Join-Path $staging 'Workers\win-x64') -Copy {
+        Copy-CerebralInstallationKitDirectory -Source $workerRoot -Destination (Join-Path $staging 'Workers') -Label 'stage/workers'
+    }))
+Assert-HostSqlitePackagingRoot (Join-Path $staging 'Core\win-x64\Applications\Worker')
+Assert-HostSqlitePackagingRoot (Join-Path $staging 'Workers\win-x64')
 $copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $cortexRoot -Destination (Join-Path $staging 'Pegasus-Cortex-Setup') -Label 'stage/cortex'))
     [IO.Directory]::CreateDirectory((Join-Path $staging 'Support')) | Out-Null
     foreach ($support in $supportScripts) { Copy-Item -LiteralPath $support -Destination (Join-Path $staging 'Support') }
@@ -278,138 +630,97 @@ if ($reusablePayloads.Prerequisites -and (New-CerebralHardLinkPayloadClone -Exis
     $copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $PrerequisiteRoot -Destination (Join-Path $staging 'Prerequisites') -Label 'stage/prerequisites'))
 }
 
-$version = [Diagnostics.FileVersionInfo]::GetVersionInfo($installer).FileVersion
+$installerVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($installer)
+if ($installerVersion.FileDescription -cne 'Pegasus Cerebral offline installer') {
+    throw 'The Cerebral installer does not have the generic core installer identity.'
+}
+$version = $installerVersion.FileVersion
 if ([string]::IsNullOrWhiteSpace($version)) { throw 'The Cerebral installer does not contain a file version.' }
-function Assert-IniValue([string]$Value, [string]$Name) {
-    if ($Value.Contains("`r") -or $Value.Contains("`n") -or $Value.Contains([char]0)) {
-        throw "Installation-kit INI value must be single-line text: $Name"
-    }
-}
-$ini = [Collections.Generic.List[string]]::new()
-$ini.Add('[kit]')
-$ini.Add('contract=pegasus.cerebral.installation-kit')
-$ini.Add('schemaVersion=2')
-$ini.Add("cerebralVersion=$version")
-$ini.Add("createdAt=$([DateTimeOffset]::UtcNow.ToString('O'))")
-$ini.Add("payloadBytes=$requiredBytes")
-$ini.Add('checksums=omitted-by-design')
-$ini.Add('')
-$ini.Add('[installer]')
-$ini.Add('path=Cerebral-Setup.exe')
-$ini.Add("bytes=$((Get-Item -LiteralPath $installer).Length)")
-$ini.Add('')
-$ini.Add('[workerInstaller]')
-$ini.Add('path=Cerebral-Worker-Setup.exe')
-$ini.Add("bytes=$((Get-Item -LiteralPath $workerInstaller).Length)")
-$ini.Add('desktopArchitecture=x64')
-$ini.Add('windowsRuntimes=win-x64,win-arm64,win-x86')
-$ini.Add('optionalRuntimes=linux-arm64')
-$ini.Add('')
-$ini.Add('[core]')
-$ini.Add('path=Core/win-x64')
-$ini.Add("bytes=$([long](($corePayloadFiles | Measure-Object Length -Sum).Sum))")
-$ini.Add('compressed=false')
-$ini.Add('')
-$ini.Add('[cortex]')
-$ini.Add('path=Pegasus-Cortex-Setup/PegasusCortexInstaller.exe')
-$ini.Add('bundledCompanion=true')
-
-function Add-ComponentMetadata([string]$Id, [string]$Name, [string]$Version, [long]$Bytes, [string]$Description) {
-    foreach ($entry in @($Id, $Name, $Version, $Description)) { Assert-IniValue ([string]$entry) "component.$Id" }
-    $ini.Add('')
-    $ini.Add("[component.$Id]")
-    $ini.Add("name=$Name")
-    $ini.Add("version=$Version")
-    $ini.Add("bytes=$Bytes")
-    $ini.Add("sizeKib=$([Math]::Ceiling($Bytes / 1KB))")
-    $ini.Add("description=$Description")
-}
-
 $coreBytes = [long](($corePayloadFiles | Measure-Object Length -Sum).Sum)
-Add-ComponentMetadata 'cerebral-core' 'Pegasus Cerebral application' $version $coreBytes 'Required Cerebral desktop, local worker, shared contracts and default configuration. Updates replace program files while preserving projects, models, conversations and settings.'
 $cortexManifest = Get-Content -LiteralPath (Join-Path $cortexRoot 'package-manifest.json') -Raw | ConvertFrom-Json
 $cortexBytes = [long]((Get-ChildItem -LiteralPath $cortexRoot -File -Recurse | Measure-Object Length -Sum).Sum)
-Add-ComponentMetadata 'cortex-core' 'Pegasus Cortex continuity service' ([string]$cortexManifest.releaseVersion) $cortexBytes 'Required local continuity and AgentOps service for retained project knowledge and bounded system operations.'
-Add-ComponentMetadata 'cortex-trust' 'Windows trust certificate' ([string]$cortexManifest.releaseVersion) 0 'Recommended trust registration for Pegasus-signed binaries. The private Cerebral-to-Cortex pipe also authenticates the signed application identity.'
+$modelIniRows = @($models | ForEach-Object { @{ Name=[string]$_.Name; Bytes=[long]$_.Length } })
+$behaviorPackIniRows = @($behaviorPacks | ForEach-Object {
+    @{ PackId=[string]$_.PackId; PackRevision=[string]$_.PackRevision; Bytes=[long]$_.Bytes
+       Directory=[string]$_.Directory; Records=$_.Records; Namespace=[string]$_.Namespace
+       SelectedByDefault=[bool]$_.SelectedByDefault }
+})
+$supportIniRows = @($supportScripts | ForEach-Object {
+    @{ Name=[IO.Path]::GetFileName($_); Bytes=[long](Get-Item -LiteralPath $_).Length }
+})
+$prerequisiteIniRows = @($prerequisiteMetadata.components | ForEach-Object {
+    $source = Join-Path $PrerequisiteRoot ([string]$_.file)
+    @{ Id=[string]$_.id; Name=[string]$_.name; Version=[string]$_.version
+       Bytes=[long](Get-Item -LiteralPath $source).Length; File=[string]$_.file
+       Required=[bool]$_.required; Default=[bool]$_.default }
+})
+$iniContent = New-CerebralInstallationKitIniContent -ReleaseVersion $version -CreatedAt ([DateTimeOffset]::UtcNow.ToString('O')) `
+    -PayloadBytes $requiredBytes -InstallerBytes ([long](Get-Item -LiteralPath $installer).Length) `
+    -WorkerInstallerBytes ([long](Get-Item -LiteralPath $workerInstaller).Length) -CoreBytes $coreBytes `
+    -CortexReleaseVersion ([string]$cortexManifest.releaseVersion) -CortexBytes $cortexBytes `
+    -Models $modelIniRows -BehaviorPacks $behaviorPackIniRows -Support $supportIniRows -Prerequisites $prerequisiteIniRows
+$iniContent | Set-Content -LiteralPath (Join-Path $staging 'kit.ini') -Encoding utf8NoBOM
 
-foreach ($feature in $featureMetadata) {
-    $plugin = @($pluginMetadata | Where-Object Id -CEQ $feature.Id | Select-Object -First 1)
-    $description = if ($plugin.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($plugin[0].Description)) { $plugin[0].Description } else { $feature.Description }
-    $bytes = $feature.UncompressedBytes + $(if ($plugin.Count -gt 0) { $plugin[0].UncompressedBytes } else { 0 })
-    Add-ComponentMetadata $feature.Id $feature.Name $feature.Version $bytes $description
-}
-
-foreach ($pack in $behaviorPacks) {
-    $description = if ($pack.PackId -eq 'pegasus-cerebral-guides-v1') { 'Current Cerebral contracts and operating guidance for bounded agent retrieval.' } else { 'Curated Windows operations knowledge for bounded agent retrieval.' }
-    Add-ComponentMetadata $pack.PackId $pack.PackId ([string]$pack.PackRevision) ([long]$pack.Bytes) $description
-}
-
-$prerequisiteDescriptions = @{
-    'dotnet-sdk'='Required shared .NET desktop runtime and SDK used to run Cerebral and build, test and package .NET projects and extensions without duplicating the framework under each application.'
-    'powershell'='PowerShell 7 runtime for registered scripts and developer automation.'
-    'git'='Source control, snapshots and project history.'
-    'node'='Node.js long-term-support runtime and package tools.'
-    'python'='Python runtime for local tools, model helpers and plugin development.'
-    'sevenzip'='7-Zip archive inspection and extraction support.'
-    'vc-redist'='Required Microsoft Visual C++ x64 runtime for local model inference.'
-    'nsis'='NSIS compiler used to build Windows installers.'
-    'vs-buildtools'='MSVC, MSBuild, CMake, Ninja, vcpkg and Windows SDK tools for native and desktop builds.'
-    'wsl'='Windows Subsystem for Linux for workflows that require a Linux environment; a restart may be required.'
-}
-foreach ($item in $prerequisiteMetadata.components) {
-    $source = Join-Path $PrerequisiteRoot ([string]$item.file)
-    Add-ComponentMetadata ([string]$item.id) ([string]$item.name) ([string]$item.version) ([long](Get-Item -LiteralPath $source).Length) ([string]$prerequisiteDescriptions[[string]$item.id])
-}
-Add-ComponentMetadata 'cortex-codex-registration' 'Register Cortex with Codex' $version 0 'Registers the installed Cortex MCP and PAO tools with Codex on this computer.'
-Add-ComponentMetadata 'cortex-codex-guidance' 'Add Cortex guidance to Codex' $version 0 'Adds the managed Cortex guidance block to the user Codex AGENTS.md file.'
-Add-ComponentMetadata 'installation-source-cache' 'Offline repair source' $version $requiredBytes 'Keeps a local copy of this installation source for repair or reinstall without the original USB drive or download.'
-foreach ($collection in @(
-    [pscustomobject]@{ Section='models'; Items=@($models | ForEach-Object { [pscustomobject]@{ Path='Models/' + $_.Name; Bytes=$_.Length; Extra=$null } }) },
-    [pscustomobject]@{ Section='plugins'; Items=@($plugins | ForEach-Object { $metadata=@($pluginMetadata | Where-Object Path -CEQ $_.FullName)[0]; [pscustomobject]@{ Path='Plugins/' + $_.Name; Bytes=$_.Length; Extra="resources=$($metadata.Resources)" } }) },
-    [pscustomobject]@{ Section='features'; Items=@($features | ForEach-Object { [pscustomobject]@{ Path='Features/' + $_.Name; Bytes=$_.Length; Extra=$null } }) },
-    [pscustomobject]@{ Section='behaviorPacks'; Items=@($behaviorPacks | ForEach-Object { [pscustomobject]@{ Path='BehaviorPacks/' + $_.Directory; Bytes=$_.Bytes; Extra="id=$($_.PackId)|revision=$($_.PackRevision)|records=$($_.Records)|namespace=$($_.Namespace)|selectedByDefault=$([bool]$_.SelectedByDefault)" } }) },
-    [pscustomobject]@{ Section='support'; Items=@($supportScripts | ForEach-Object { [pscustomobject]@{ Path='Support/' + [IO.Path]::GetFileName($_); Bytes=(Get-Item -LiteralPath $_).Length; Extra=$null } }) },
-    [pscustomobject]@{ Section='prerequisites'; Items=@($prerequisiteMetadata.components | ForEach-Object { $source=Join-Path $PrerequisiteRoot ([string]$_.file); [pscustomobject]@{ Path='Prerequisites/' + ([string]$_.file).Replace('\','/'); Bytes=(Get-Item -LiteralPath $source).Length; Extra="id=$($_.id)|version=$($_.version)|required=$([bool]$_.required)|selectedByDefault=$([bool]$_.default)" } }) }
-)) {
-    $ini.Add('')
-    $ini.Add("[$($collection.Section)]")
-    $ini.Add("count=$($collection.Items.Count)")
-    for ($index = 0; $index -lt $collection.Items.Count; $index++) {
-        $item = $collection.Items[$index]
-        Assert-IniValue $item.Path "$($collection.Section)[$index].path"
-        Assert-IniValue ([string]$item.Extra) "$($collection.Section)[$index].metadata"
-        $ini.Add("item$index.path=$($item.Path)")
-        $ini.Add("item$index.bytes=$($item.Bytes)")
-        if (-not [string]::IsNullOrWhiteSpace($item.Extra)) { $ini.Add("item$index.metadata=$($item.Extra)") }
-    }
-}
-$ini | Set-Content -LiteralPath (Join-Path $staging 'kit.ini') -Encoding utf8NoBOM
+# External archives are never part of the signed core inventory.
+Copy-CerebralComponentInbox -Packages $componentPackages -Inbox $componentInbox
 
     $readme = @"
 PEGASUS CEREBRAL INSTALLATION KIT
 Version: $version
 
-1. Keep the adjacent BehaviorPacks, Core, Models, Plugins, Prerequisites, Support, Workers, and Pegasus-Cortex-Setup folders together. Run Cerebral-Setup.exe for the Windows x64 desktop and its local x64 Worker. Run Cerebral-Worker-Setup.exe on a Worker-only Windows machine; it selects the native x64, ARM64, or x86 payload automatically. Core application files remain uncompressed; setup stages and atomically publishes them without unpacking one large executable.
+1. Keep the adjacent BehaviorPacks, Core, Models, Prerequisites, Support, Workers, and Pegasus-Cortex-Setup folders together. Run Cerebral-Setup.exe for the Windows x64 desktop and its local x64 Worker. Run Cerebral-Worker-Setup.exe on a Worker-only Windows machine; it selects the native x64 or ARM64 payload automatically. Core application files remain uncompressed; setup stages and atomically publishes them without unpacking one large executable.
 2. Setup silently installs or upgrades the required Pegasus Cortex core from Pegasus-Cortex-Setup. The optional Windows trust certificate is selected by default when absent; the secure Cerebral pipe itself authenticates signed service identity without requiring that certificate. Codex registration and guidance are separate optional components.
 3. Review prerequisites on the Components page. The machine-wide .NET 10 desktop runtime/SDK and Visual C++ x64 runtime are required and stay selected. Other developer tools are optional, selected by default for the complete workstation profile, and may be deselected. A version-pinned portable build environment belongs in an independently versioned plugin rather than being duplicated by core. WSL may require a restart after its Windows features are enabled. Offline installation-source caching is optional and unchecked by default.
 4. Choose one or more model packages on the Model packages page. The starter package includes Qwen text weights and its matching vision projector. Setup automatically fits context and GPU layers to the detected memory at model load.
-5. AI Dictation is self-contained: its .CerebralPlugin package carries the CPU NeMo-Speech runtime, NVIDIA Parakeet model, licenses, and provenance metadata. Setup publishes those resources into the configured Tools and Models roots only when that plugin is selected.
+5. Components are installed and updated independently. Put prepackaged .CerebralPlugin and .CerebralFeature archives in the sibling Plugins inbox, then review them in ordinary Cerebral Configuration. Setup only records that inbox; it does not activate component code or publish plugin resources.
 6. Choose independent local roots for replaceable program files, writable data, and agent workspaces. Defaults are C:\Program Files\Pegasus\Cerebral, C:\ProgramData\Pegasus\Cerebral, and C:\CerebralProjects. Models, portable plugin tools, shared files, user profiles, and plugin data derive from the writable-data root by default and can be changed in Configuration later.
 
-The BehaviorPacks folder contains only the independently selectable Cerebral guide and Windows operational-knowledge modules admitted by Cortex's behavior-pack v2 contract. The Features folder contains the install-time native plugin generations; setup extracts only selected features. The Plugins folder contains independent .CerebralPlugin packages for double-click import, updates, or sharing, including self-contained resource payloads when declared. Models, prerequisites, and browser/runtime assets remain separate so unselected components are not materialized on the computer.
+The BehaviorPacks folder contains only the independently selectable Cerebral guide and Windows operational-knowledge modules admitted by Cortex's behavior-pack v2 contract. The sibling Plugins folder is outside this signed core kit. It contains independently reviewed .CerebralPlugin desktop packages and .CerebralFeature native component packages; ordinary Configuration reviews selected archives before installation or update. Setup never activates or removes these components. Models, prerequisites, and browser/runtime assets remain separate so unselected components are not materialized on the computer.
 
-Keep BehaviorPacks, Models, Plugins, Prerequisites, Support, Workers, and Pegasus-Cortex-Setup beside both setup executables. The Linux ARM64 Worker and its explicit systemd deployment helper are in Workers\linux-arm64; WSL is optional and is not used to build or run the Windows desktop. Selecting the offline-source option saves one replaceable Current copy under the configured Shared root for later repair or reinstall; normal use and uninstall do not require that copy.
+Keep BehaviorPacks, Models, Prerequisites, Support, Workers, and Pegasus-Cortex-Setup beside both setup executables. Keep the independent Plugins inbox one directory above this core kit; it may be empty. The Linux ARM64 Worker and its explicit systemd deployment helper are in Workers\linux-arm64; WSL is optional and is not used to build or run the Windows desktop. Selecting the offline-source option saves one replaceable Current copy under the configured Shared root for later repair or reinstall; normal use and uninstall do not require that copy.
 
 The bundled Visual Studio Build Tools payload remains subject to Microsoft's Visual Studio license terms. Upstream 7-Zip and NSIS installers are preserved from their named official distribution sources; the kit records provenance rather than inventing a Cerebral signature for third-party binaries.
 "@
 Set-Content -LiteralPath (Join-Path $staging 'README.txt') -Value $readme -Encoding utf8NoBOM
 
+$manifest = New-CerebralInstallationManifest -Root $staging -ReleaseVersion $version `
+    -SigningModule $SigningModule -SigningTrustBundleRoot $SigningTrustBundleRoot `
+    -PublisherThumbprint $PublisherThumbprint -Provider $SigningProvider
+if ($manifest.Signed -isnot [bool] -or -not $manifest.Signed -or
+    $manifest.DetachedSignatureSigned -isnot [bool] -or -not $manifest.DetachedSignatureSigned) {
+    throw 'Refusing to publish a kit without both signed manifest envelopes.'
+}
+$signaturePath = Join-Path $staging 'installation-manifest.p7s'
+if ([string]::IsNullOrWhiteSpace([string]$manifest.SignaturePath) -or
+    [IO.Path]::GetFullPath([string]$manifest.SignaturePath) -cne $signaturePath -or
+    [string]$manifest.SignatureSha256 -cnotmatch '^[0-9a-f]{64}$') {
+    throw 'Detached installation signature identity is missing or does not match the staged kit.'
+}
+Assert-CerebralInstallationManifestInventory -Manifest $manifest
+$signatureItem = Get-Item -LiteralPath $signaturePath -Force -ErrorAction Stop
+if ($signatureItem.PSIsContainer -or ($signatureItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+    $signatureItem.Length -le 0 -or $signatureItem.Length -gt 1MB) {
+    throw 'Detached installation signature is not an ordinary bounded file.'
+}
+$signatureStream = [IO.File]::Open($signaturePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+    $signatureLength = $signatureStream.Length
+    $signatureSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($signatureStream)).ToLowerInvariant()
+    if ($signatureStream.Length -ne $signatureLength -or $signatureLength -ne $signatureItem.Length -or
+        $signatureSha256 -cne [string]$manifest.SignatureSha256) {
+        throw 'Detached installation signature changed before publication.'
+    }
+} finally { $signatureStream.Dispose() }
+Assert-HostSqlitePackagingRoot (Join-Path $staging 'Core\win-x64\Applications\Worker')
+Assert-HostSqlitePackagingRoot (Join-Path $staging 'Workers\win-x64')
 $publish = Invoke-CerebralInstallationKitPublish -StagingRoot $staging -DestinationRoot $DestinationRoot
 
 $installed = Get-ChildItem -LiteralPath $DestinationRoot -File -Recurse
 [pscustomobject]@{
     Destination = $DestinationRoot
     Version = $version
+    ManifestSigned = $manifest.Signed
+    DetachedSignatureSigned = $manifest.DetachedSignatureSigned
     Files = $installed.Count
     Bytes = [long](($installed | Measure-Object Length -Sum).Sum)
     Models = $models.Count

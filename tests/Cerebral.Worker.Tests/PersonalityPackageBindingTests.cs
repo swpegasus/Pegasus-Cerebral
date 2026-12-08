@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Contracts.Workflows;
 using Cerebral.Core;
 using Cerebral.Engine.Persistence;
@@ -295,6 +296,8 @@ public static class PersonalityPackageBindingTests
             File.Copy(typeof(PersonalityPackageBindingFixturePlugin).Assembly.Location, Path.Combine(directory, assembly));
             var manifest = new ServicePluginManifest
             {
+                SchemaVersion = 2,
+                RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
                 Id = id, Name = "Passive package binding fixture", Version = version, Assembly = assembly,
                 EntryType = typeof(PersonalityPackageBindingFixturePlugin).FullName!, Dependencies = dependencies
             };

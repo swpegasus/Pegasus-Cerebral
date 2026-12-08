@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>managed-verifier</AssemblyName>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Pkcs comes from the Windows desktop reference framework; no WPF or Desktop assembly is linked. -->
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
+    <Compile Include="../Cerebral.Desktop/BootstrapKitAdmission.cs" Link="BootstrapKitAdmission.cs" />
+    <!-- The product-neutral v1 source is pinned for a separate Cortex source snapshot. -->
+    <Compile Include="../../tools/SharedInstallerBootstrap/v1/BootstrapContracts.cs" Link="SharedInstallerBootstrap/BootstrapContracts.cs" />
+    <Compile Include="../../tools/SharedInstallerBootstrap/v1/NativeHandoff.cs" Link="SharedInstallerBootstrap/NativeHandoff.cs" />
+    <Compile Include="../../tools/SharedInstallerBootstrap/v1/EmbeddedBootstrapIdentity.cs" Link="SharedInstallerBootstrap/EmbeddedBootstrapIdentity.cs" />
+    <Compile Include="../../tools/SharedInstallerBootstrap/v1/BootstrapControlPipe.cs" Link="SharedInstallerBootstrap/BootstrapControlPipe.cs" />
+    <Compile Include="../../tools/SharedInstallerBootstrap/v1/OriginalChildLifetime.cs" Link="SharedInstallerBootstrap/OriginalChildLifetime.cs" />
+  </ItemGroup>
+  <!-- Explicit development verifier profile. The normal build has no unsigned-kit branch. -->
+  <PropertyGroup Condition="'$(CerebralUnsignedDevelopmentVerifier)' == 'true'">
+    <DefineConstants>$(DefineConstants);CEREBRAL_UNSIGNED_DEVELOPMENT_VERIFIER</DefineConstants>
+  </PropertyGroup>
+</Project>

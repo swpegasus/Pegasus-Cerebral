@@ -181,7 +181,10 @@ public static class ConfigurationPluginRuntimeReadbackChecks
         var worker = Path.Combine(root, "worker"); var ui = Path.Combine(root, "configuration");
         Directory.CreateDirectory(worker);
         var endpoint = new LocalWorkerEndpoint("Pegasus.Cerebral.Fixture." + Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"));
-        var options = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", endpoint.PipeName, endpoint.InstanceId, worker, ui, "fixture"])!;
+        var options = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", endpoint.PipeName, endpoint.InstanceId,
+            worker, ui, "fixture", "--worker-pid", "4242", "--worker-start-utc-ticks",
+            DateTime.UnixEpoch.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "--worker-executable", Path.Combine(root, "Cerebral.Worker.exe")])!;
         ConfigurationManagedPluginOwnerBinding? binding = null;
         if (managed)
         {

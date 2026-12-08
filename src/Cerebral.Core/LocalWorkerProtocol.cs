@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Cerebral.Contracts.Plugins;
 
 namespace Cerebral.Core;
 
@@ -18,7 +19,50 @@ public sealed record LocalWorkerEndpoint(string PipeName, string InstanceId)
 }
 
 public sealed record LocalWorkerHello(string Product, int Protocol, string InstanceId);
-public sealed record LocalWorkerRequest(string Kind, CommandRequest? Command = null);
+public sealed record LocalWorkerRequest(string Kind, CommandRequest? Command = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LocalWorkerFeatureRequestV1? Feature { get; init; }
+}
+
+/// <summary>Assertions supplied only by the authenticated Main host route. Wire values alone
+/// are not caller authority; Worker ingress observes the actual Main process before minting a caller.</summary>
+public sealed record LocalWorkerNativeFeatureOriginV1(string PluginId, string Version, string Generation,
+    string Fingerprint, string LoadToken, string ConversationId, string ChatGeneration)
+{
+    /// <summary>Host-attested displayed action commitment, not a public approval flag. Only
+    /// authenticated Main ingress plus its private captured caller can establish this provenance.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CommitmentIntentKey { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CommitmentProposalSha256 { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LocalWorkerOwnerChatSelectionV1? OwnerChatSelection { get; init; }
+}
+/// <summary>Actual Main-rendered selection, attested only through the observed native host.
+/// These expectations grant no profile, project, path or operation authority.</summary>
+public sealed record LocalWorkerOwnerChatSelectionV1(string ProfileId, int ProfileRevision,
+    [property: JsonRequired, JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? ProjectId, int SelectionVersion);
+public sealed record LocalWorkerFeatureRequestV1(string Action, long OwnerEpoch,
+    LocalWorkerNativeFeatureOriginV1? Origin, JsonElement Payload);
+public sealed record LocalWorkerFeatureRequirementStatus(string Key, bool Available, string Code,
+    string? ProviderVersion = null, string? ProviderGeneration = null);
+/// <summary>Actual one-use provider-boundary admission observation, never a remote execution,
+/// physical send, operation completion or cleanup acknowledgment.</summary>
+public sealed record LocalWorkerFeatureDispatchAcknowledgment(string RequestId, string RunId, string EffectId);
+public sealed record LocalWorkerFeatureReplyV1(string Kind,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Code = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] PluginFeatureReceiptV1? Receipt = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<LocalWorkerFeatureRequirementStatus>? Requirements = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LocalWorkerFeatureDispatchAcknowledgment? Dispatch = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LocalWorkerFeatureCaptureResultV1? Capture { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LocalWorkerFeatureCaptureListResultV1? CaptureList { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LocalWorkerFeatureCaptureReadResultV1? CaptureRead { get; init; }
+}
 
 /// <summary>Version-one framing for the same-user local Worker transport. A frame is a four-byte
 /// little-endian payload length followed by strict UTF-8 JSON. Framing is not authorization.</summary>
@@ -27,6 +71,7 @@ public static class LocalWorkerProtocol
     public const string Product = "Pegasus Cerebral";
     public const int Version = 1;
     public const int MaximumFrameBytes = 4 * 1024 * 1024;
+    internal const int MaximumJsonDepth = 32;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly JsonSerializerOptions Json = new(CerebralJson.Options)
     {
@@ -36,7 +81,7 @@ public static class LocalWorkerProtocol
         NumberHandling = JsonNumberHandling.Strict,
         RespectRequiredConstructorParameters = true,
         RespectNullableAnnotations = true,
-        MaxDepth = 32
+        MaxDepth = MaximumJsonDepth
     };
 
     public static LocalWorkerHello CreateHello(LocalWorkerEndpoint endpoint)
@@ -66,15 +111,86 @@ public static class LocalWorkerProtocol
         switch (request.Kind)
         {
             case "command":
-                if (request.Command is null) throw new ArgumentException("A local command request requires its command.", nameof(request));
+                if (request.Command is null || request.Feature is not null) throw new ArgumentException("A local command request requires only its command.", nameof(request));
                 ValidateCommand(request.Command);
                 break;
             case "events":
-                if (request.Command is not null) throw new ArgumentException("An event subscription cannot include a command.", nameof(request));
+                if (request.Command is not null || request.Feature is not null) throw new ArgumentException("An event subscription cannot include command or feature data.", nameof(request));
+                break;
+            case "feature":
+                if (request.Command is not null || request.Feature is null) throw new ArgumentException("A typed feature frame cannot contain a generic command.");
+                ValidateFeatureRequest(request.Feature);
                 break;
             default:
                 throw new ArgumentException("The local Worker request kind must be 'command' or 'events'.", nameof(request));
         }
+    }
+
+    public static void ValidateFeatureRequest(LocalWorkerFeatureRequestV1 request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.OwnerEpoch < 0 || request.OwnerEpoch == long.MaxValue)
+            throw new InvalidDataException("Invalid feature owner epoch.");
+        if (request.Action == "requirements")
+        {
+            if (request.Origin is not null) throw new InvalidDataException("Requirement observation has no executing plugin origin.");
+            _ = PluginFeatureRequirementsPolicy.Read(request.Payload);
+            return;
+        }
+        // Data lookup has no plugin callback origin. The authenticated native Main process and
+        // stored attribution are checked by Worker; a guessed consumer locator grants nothing.
+        if (request.Action is "capture-list" or "capture-read")
+        {
+            if (request.Origin is not null)
+                throw new InvalidDataException("Private feature data reads cannot carry an executing plugin origin.");
+            if (request.Action == "capture-list") _ = LocalWorkerFeatureRecoveryProtocol.ReadList(request.Payload);
+            else _ = LocalWorkerFeatureRecoveryProtocol.ReadRead(request.Payload);
+            return;
+        }
+        if (request.Origin is not { } origin) throw new InvalidDataException("Feature origin is missing.");
+        NativeDesktopPluginPackage.ValidateId(origin.PluginId); _ = PluginVersion.Parse(origin.Version);
+        static bool Hex(string? value, int length) => value is { } text && text.Length == length &&
+            text.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+        static bool Id(string? value) => value is { Length: > 0 and <= 160 } &&
+            value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' or ':' or '/');
+        if (!Hex(origin.Fingerprint, 64) || !Hex(origin.LoadToken, 32) || !Hex(origin.Generation, 32) ||
+            !Id(origin.ConversationId) || !Id(origin.ChatGeneration))
+            throw new InvalidDataException("Invalid bounded feature origin metadata.");
+        if (origin.OwnerChatSelection is { } selection &&
+            (string.IsNullOrWhiteSpace(selection.ProfileId) || selection.ProfileId.Length > 128 || selection.ProfileId.Any(char.IsControl) ||
+             selection.ProfileRevision < 1 || selection.SelectionVersion < 0 ||
+             selection.ProjectId is { } project && (string.IsNullOrWhiteSpace(project) || project.Length > 160 || project.Any(char.IsControl))))
+            throw new InvalidDataException("Invalid captured owner selection.");
+        PluginFeatureChatBindingV1 expected;
+        if (request.Action == "propose")
+        {
+            var proposal = PluginFeatureContractV1.ReadProposal(request.Payload);
+            expected = proposal.ExpectedChat;
+            if (origin.CommitmentIntentKey != proposal.IntentKey || origin.CommitmentProposalSha256 != proposal.ProposalSha256)
+                throw new InvalidDataException("An exact host action commitment is required for a new proposal.");
+        }
+        else if (request.Action == "capture")
+        {
+            var captured = LocalWorkerFeatureRecoveryProtocol.ReadCapture(request.Payload);
+            expected = LocalWorkerFeatureRecoveryProtocol.ReadCanonicalProposal(captured.CanonicalBase64Url).ExpectedChat;
+            if (origin.CommitmentIntentKey != captured.IntentKey || origin.CommitmentProposalSha256 != captured.ProposalSha256)
+                throw new InvalidDataException("An exact host action commitment is required for capture.");
+        }
+        else if (request.Action == "recommit")
+        {
+            var retained = LocalWorkerFeatureRecoveryProtocol.ReadRecommit(request.Payload);
+            if (retained.ConversationId != origin.ConversationId || retained.ConsumerId != origin.PluginId ||
+                origin.CommitmentIntentKey != retained.IntentKey || origin.CommitmentProposalSha256 != retained.ProposalSha256)
+                throw new InvalidDataException("Recommit requires the exact saved intent and current host consumer.");
+            return; // Original ExpectedChat is read from the saved entry, not retagged to this generation.
+        }
+        else if (request.Action is "inspect" or "cancel") expected = PluginFeatureContractV1.ReadIntentLookup(request.Payload).ExpectedChat;
+        else throw new InvalidDataException("Unsupported feature request action.");
+        // Stored intent inspection survives a reopened view generation; current caller data scope
+        // still requires the actual same chat. A NEW proposal must match the displayed generation.
+        if (expected.ConversationId != origin.ConversationId ||
+            (request.Action is "propose" or "capture") && expected.Generation != origin.ChatGeneration)
+            throw new InvalidDataException("The feature expectation does not match the host's captured chat.");
     }
 
     public static async Task<T> ReadAsync<T>(Stream stream, CancellationToken cancellationToken = default)
@@ -93,6 +209,7 @@ public static class LocalWorkerProtocol
             var result = JsonSerializer.Deserialize<T>(payload, Json);
             if (result is null) throw new InvalidDataException("The local Worker returned a null protocol message.");
             ValidateMessage(result);
+            LocalWorkerFeatureRecoveryProtocol.ValidatePrivateFrame(payload, result);
             return result;
         }
         catch (Exception error) when (error is JsonException or ArgumentException)
@@ -116,6 +233,7 @@ public static class LocalWorkerProtocol
             payload = buffer.ToArray();
         }
         ValidateJson(payload);
+        LocalWorkerFeatureRecoveryProtocol.ValidatePrivateFrame(payload, value);
         return WriteFrameAsync(stream, payload, cancellationToken);
     }
 
@@ -144,6 +262,7 @@ public static class LocalWorkerProtocol
                 ValidateInstanceId(hello.InstanceId);
                 break;
             case LocalWorkerRequest request: ValidateRequest(request); break;
+            case LocalWorkerFeatureReplyV1 reply: LocalWorkerFeatureRecoveryProtocol.ValidateReply(reply); break;
             case CommandRequest command: ValidateCommand(command); break;
             case CommandResult result when result.Data.ValueKind == JsonValueKind.Undefined:
                 throw new ArgumentException("A local command result requires defined JSON data.", nameof(value));

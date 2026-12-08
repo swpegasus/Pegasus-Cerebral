@@ -1,4 +1,6 @@
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Runtime.Loader;
 using System.Text;
 using System.Text.Json;
@@ -7,6 +9,7 @@ using Cerebral.Contracts.Routing;
 using Cerebral.Contracts.Context;
 using Cerebral.Contracts.Workflows;
 using Cerebral.Contracts.Agents;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Core;
 using Cerebral.Engine.Workflows;
 using Cerebral.Engine.Routing;
@@ -32,8 +35,143 @@ public sealed partial class ServicePluginRuntime : IDisposable
     private readonly List<LoadedPlugin> loaded = [];
     private readonly List<ServicePluginStatus> status = [];
     private readonly Dictionary<string, ServicePluginPackageBinding> bindings = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> dependencyOutcomes = new(StringComparer.Ordinal);
+    private readonly string programRepositoryRoot;
+    private readonly string? fallbackRepository;
     private readonly Dictionary<string, ServicePluginPortableSettingsBinding> portableSettingsSchemas = new(StringComparer.Ordinal);
     private Dictionary<string, IServiceCommandExtension> commands = new(StringComparer.Ordinal);
+    private WorkerPluginFeatureAdmission? featureHost;
+    private readonly HostOwnedDatabaseResources? databaseResources;
+    internal WorkerHostFeatureCatalog? HostFeatureCatalog { get; }
+    private readonly Dictionary<string, IReadOnlyList<WorkerPluginFeatureProvider>> featureProviders = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Id, string Version), WorkerPluginFeatureDefinition> featureDefinitions = new();
+
+    internal void BindPluginFeatureHost(WorkerPluginFeatureAdmission host)
+    {
+        lock (contextContributionGate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (featureHost is not null && !ReferenceEquals(featureHost, host))
+                throw new InvalidOperationException("A different feature host cannot replace this runtime's binding.");
+            featureHost = host;
+        }
+    }
+
+    internal WorkerPluginFeatureProvider? FindFeatureProvider(PluginFeatureRequirementV1 requirement, out string code)
+    {
+        PluginFeatureContractV1.Validate(requirement);
+        code = "unsupported-runtime";
+        if (requirement.ProviderRuntime != "service") return null;
+        lock (contextContributionGate)
+        {
+            code = "provider-unavailable";
+            if (disposed || !featureProviders.TryGetValue(requirement.ProviderId, out var candidates)) return null;
+            var range = new ServicePluginDependency { Id = requirement.ProviderId, ExactVersion = requirement.ExactVersion,
+                MinimumVersion = requirement.MinimumVersion, MaximumVersionExclusive = requirement.MaximumVersionExclusive };
+            var provider = candidates.SingleOrDefault(item => item.Declaration.Operation == requirement.Operation);
+            code = provider is null ? "operation-incompatible" : !DependencyCompatible(range, provider.PackageVersion)
+                ? "provider-version-incompatible" : !provider.Lifetime.IsCurrent ? "provider-retired" : "available";
+            return code == "available" ? provider : null;
+        }
+    }
+
+
+    internal WorkerPluginFeatureDefinition? FindFeatureDefinition(WorkflowDefinitionDescriptor descriptor)
+    {
+        lock (contextContributionGate)
+            return !disposed && featureDefinitions.TryGetValue((descriptor.Id, descriptor.Version), out var source) &&
+                source.Lifetime.IsCurrent &&
+                JsonElement.DeepEquals(CerebralJson.Element(source.Descriptor), CerebralJson.Element(descriptor))
+                ? source : null;
+    }
+
+    internal void RequireFeatureDefinitionCurrent(WorkerPluginFeatureDefinition source)
+    {
+        lock (contextContributionGate)
+            if (disposed || !source.Lifetime.IsCurrent ||
+                !featureDefinitions.TryGetValue((source.Descriptor.Id, source.Descriptor.Version), out var current) ||
+                !ReferenceEquals(current, source) || !loaded.Any(item =>
+                    ReferenceEquals(item.InstanceToken, source.InstanceToken) &&
+                    item.PackageBinding.Id == source.PackageId && item.PackageBinding.Version == source.Version &&
+                    (item.PackageBinding.Generation ?? "legacy") == source.Generation))
+                throw new WorkflowCommandPreparationUnavailableException("The actual loaded feature definition is unavailable.");
+        try
+        {
+            var selected = ServicePackageLifecycle.ObserveRepository(programRepositoryRoot, fallbackRepository,
+                [source.PackageId]).Single();
+            if (selected.Error is not null || selected.ObservationCode is not null ||
+                selected.Generation != source.Generation ||
+                !Path.GetFullPath(selected.Directory).Equals(source.Directory, ScopedFilePolicy.PathComparison) ||
+                ServicePackageLifecycle.FingerprintPackage(source.Directory) != source.Fingerprint)
+                throw new WorkflowCommandPreparationUnavailableException("The original definition selection or immutable content changed.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        { throw new WorkflowCommandPreparationUnavailableException("The original definition content cannot be verified."); }
+    }
+
+    internal IDisposable AcquireFeatureProvider(WorkerPluginFeatureProvider provider)
+    {
+        RequireFeatureProviderCurrent(provider);
+        return provider.Lifetime.Acquire();
+    }
+
+    internal LocalWorkerFeatureRequirementStatus InspectFeatureRequirement(PluginFeatureRequirementV1 requirement)
+    {
+        if (requirement.ProviderRuntime == "host")
+        {
+            lock (contextContributionGate)
+                if (disposed) return new(requirement.Key, false, "blocked");
+            return HostFeatureCatalog?.Inspect(requirement) ?? new(requirement.Key, false, "unsupported");
+        }
+        var provider = FindFeatureProvider(requirement, out var reason);
+        lock (contextContributionGate)
+            if (disposed) return new(requirement.Key, false, "blocked");
+        var code = reason switch
+        {
+            "available" => "available",
+            "unsupported-runtime" => "unsupported",
+            "operation-incompatible" or "provider-version-incompatible" => "incompatible",
+            "provider-retired" => "blocked",
+            _ => "unknown"
+        };
+        try
+        {
+            if (provider is not null) RequireFeatureProviderCurrent(provider);
+            else if (reason == "provider-unavailable")
+            {
+                var observed = ServicePackageLifecycle.ObserveRepository(programRepositoryRoot, fallbackRepository,
+                    [requirement.ProviderId]).SingleOrDefault();
+                lock (contextContributionGate)
+                    code = observed is null ? "missing" : observed.ObservationCode ??
+                        (observed.Error is not null ? "unknown" : dependencyOutcomes.GetValueOrDefault(requirement.ProviderId, "unknown"));
+                // A loaded package without this registered operation is incompatible, not ready.
+                if (code == "available") code = "incompatible";
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException)
+        { code = "unknown"; provider = null; }
+        // The local wire admits only these fixed observation codes. No package exception, path or
+        // internal admission diagnostic can become an availability message.
+        if (code is not ("available" or "missing" or "disabled" or "incompatible" or "failed" or "blocked" or "unknown" or "unsupported"))
+            code = "unknown";
+        return new(requirement.Key, code == "available", code,
+            code == "available" ? provider?.PackageVersion : null, code == "available" ? provider?.Generation : null);
+    }
+
+    internal void RequireFeatureProviderCurrent(WorkerPluginFeatureProvider provider)
+    {
+        lock (contextContributionGate)
+            if (disposed || !provider.Lifetime.IsCurrent || !loaded.Any(item =>
+                ReferenceEquals(item.InstanceToken, provider.InstanceToken) && item.PackageBinding.Version == provider.PackageVersion &&
+                (item.PackageBinding.Generation ?? "legacy") == provider.Generation))
+                throw new InvalidOperationException("The exact original feature provider instance is unavailable.");
+        // Lifecycle/file observations stay outside Engine SQLite and never select or load a replacement.
+        var selected = ServicePackageLifecycle.ObserveRepository(programRepositoryRoot, fallbackRepository, [provider.PackageId]).Single();
+        if (selected.Error is not null || selected.ObservationCode is not null || selected.Generation != provider.Generation ||
+            !Path.GetFullPath(selected.Directory).Equals(provider.PackageDirectory, ScopedFilePolicy.PathComparison) ||
+            ServicePackageLifecycle.FingerprintPackage(provider.PackageDirectory) != provider.Fingerprint)
+            throw new InvalidOperationException("The original feature package selection or immutable content changed.");
+    }
     private readonly object contextContributionGate = new();
     private readonly List<ServiceWorkflowContextRegistration> contextContributions = [];
     internal IReadOnlyList<ServiceWorkflowContextRegistration> WorkflowContextContributions
@@ -95,14 +233,41 @@ public sealed partial class ServicePluginRuntime : IDisposable
 
     internal ServicePluginRuntime(string programPluginDirectory, string dataDirectory, EventHub events,
         Func<string, string, IPluginSettingsPolicy?, IScopedPluginSettings>? settingsFactory)
+        : this(programPluginDirectory, dataDirectory, events, settingsFactory, null) { }
+
+    internal ServicePluginRuntime(string programPluginDirectory, string dataDirectory, EventHub events,
+        Func<string, string, IPluginSettingsPolicy?, IScopedPluginSettings>? settingsFactory,
+        string? fallbackRepositoryRoot)
+        : this(programPluginDirectory, dataDirectory, events, settingsFactory, fallbackRepositoryRoot, null) { }
+
+    internal ServicePluginRuntime(string programPluginDirectory, string dataDirectory, EventHub events,
+        Func<string, string, IPluginSettingsPolicy?, IScopedPluginSettings>? settingsFactory,
+        string? fallbackRepositoryRoot, WorkerHostFeatureCatalog? hostFeatureCatalog)
+        : this(programPluginDirectory, dataDirectory, events, settingsFactory, fallbackRepositoryRoot, hostFeatureCatalog, null) { }
+
+    internal ServicePluginRuntime(string programPluginDirectory, string dataDirectory, EventHub events,
+        Func<string, string, IPluginSettingsPolicy?, IScopedPluginSettings>? settingsFactory,
+        string? fallbackRepositoryRoot, WorkerHostFeatureCatalog? hostFeatureCatalog,
+        HostOwnedDatabaseResources? databaseResources)
     {
+        this.databaseResources = databaseResources;
+        HostFeatureCatalog = hostFeatureCatalog;
         this.settingsFactory = settingsFactory;
         var root = Path.GetFullPath(programPluginDirectory);
+        programRepositoryRoot = root;
+        fallbackRepository = fallbackRepositoryRoot is null ? null : Path.GetFullPath(fallbackRepositoryRoot);
         var dataRoot = Path.GetFullPath(dataDirectory);
-        if (!Directory.Exists(root)) return;
+        if (fallbackRepositoryRoot is not null)
+        {
+            fallbackRepositoryRoot = Path.GetFullPath(fallbackRepositoryRoot);
+            if (root.Equals(fallbackRepositoryRoot, ScopedFilePolicy.PathComparison) ||
+                ScopedFilePolicy.IsWithin(root, fallbackRepositoryRoot) || ScopedFilePolicy.IsWithin(fallbackRepositoryRoot, root))
+                throw new ArgumentException("Primary and bundled service repositories must not overlap.");
+        }
+        if (!Directory.Exists(root) && (fallbackRepositoryRoot is null || !Directory.Exists(fallbackRepositoryRoot))) return;
         var candidates = new Dictionary<string, Candidate>(StringComparer.Ordinal);
         // Resolve every manifest before executing any third-party constructor or initialization code.
-        foreach (var selection in ServicePackageLifecycle.ResolveRepository(root))
+        foreach (var selection in ServicePackageLifecycle.ResolveRepository(root, fallbackRepositoryRoot))
         {
             if (selection.Error is not null)
             {
@@ -245,16 +410,77 @@ public sealed partial class ServicePluginRuntime : IDisposable
         PluginLoadContext? context = null;
         IServicePlugin? plugin = null;
         Host? pluginHost = null;
+        HostOwnedDatabaseResources.PackageOwner? databaseOwner = null;
+        var resourceFacetDeclared = manifest.RequiredHostFacets?.Contains(ServiceOwnedDatabaseContractV1.RequiredHostFacet, StringComparer.Ordinal) == true;
+        HostDatabaseJsonStreamDeclaration? streamDeclaration = null;
+        HostDatabaseJsonStreamDeclaration? inventoryDeclaration = null;
+        var streamDeclarationCleanupFailed = false;
         ServiceWorkflowContextRegistration[] candidateContext = [];
+        var candidateDefinitions = new List<(WorkerPluginFeatureDefinition Binding, string Id, string Version)>();
+        var candidateContinuations = new List<WorkerPluginFeatureCommand>();
         try
         {
+            streamDeclaration = HostDatabaseJsonStreamDeclaration.Open(package, manifest);
+            var jsonStreamDeclared = streamDeclaration is not null;
+            inventoryDeclaration = HostDatabaseJsonStreamDeclaration.OpenInventory(package, manifest);
+            var inventoryDeclared = inventoryDeclaration is not null;
+            foreach (var requirement in PluginFeatureRequirementsPolicy.Freeze(manifest.FeatureRequirements ?? []))
+            {
+                // Host metadata is implemented compatibility, not a fake loaded service provider.
+                var available = requirement.ProviderRuntime == "host"
+                    ? HostFeatureCatalog?.Find(requirement, out _) is not null
+                    : FindFeatureProvider(requirement, out _) is not null;
+                if (!requirement.Optional && !available)
+                    throw new InvalidDataException("A required feature is unavailable before service initialization.");
+            }
+            if (resourceFacetDeclared && databaseResources is null)
+                throw new InvalidDataException("The declared owned-database host profile is unavailable before service construction.");
             var portableSchema = portableSettingsSchemas.GetValueOrDefault(manifest.Id);
-            var packageFingerprint = portableSchema is null ? null : ServicePackageLifecycle.FingerprintPackage(package);
-            context = new PluginLoadContext(ContainedPath(package, manifest.Assembly), package);
-            var assembly = context.LoadFromAssemblyPath(ContainedPath(package, manifest.Assembly));
+            // Ordinary legacy packages retain their prior loader behavior. Whole-package
+            // fingerprint admission belongs only to portable settings or feature bindings.
+            RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
+            RequireInventoryDeclarationCurrent(package, manifest, inventoryDeclaration);
+            var packageFingerprint = portableSchema is not null || resourceFacetDeclared ||
+                (manifest.RequiredHostFacets?.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal) == true ||
+                 manifest.RequiredHostFacets?.Contains(PluginFeatureWorkflowV1.RequiredHostFacet, StringComparer.Ordinal) == true ||
+                 manifest.RequiredHostFacets?.Contains(PluginFeatureContinuationV1.RequiredHostFacet, StringComparer.Ordinal) == true)
+                ? ServicePackageLifecycle.FingerprintPackage(package) : null;
+            RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
+            RequireInventoryDeclarationCurrent(package, manifest, inventoryDeclaration);
+            HostDatabaseDeclaration? databaseDeclaration = null;
+            if (resourceFacetDeclared)
+            {
+                var currentManifest = InspectPackage(package, Path.Combine(package, ManifestFileName), manifest.Id, generation == "legacy");
+                if (!JsonElement.DeepEquals(CerebralJson.Element(manifest), CerebralJson.Element(currentManifest)))
+                    throw new InvalidDataException("The owned-database manifest changed before initialization.");
+                databaseDeclaration = HostDatabaseDeclaration.Read(package, manifest, databaseResources!.Provider);
+                RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
+            RequireInventoryDeclarationCurrent(package, manifest, inventoryDeclaration);
+                if (ServicePackageLifecycle.FingerprintPackage(package) != packageFingerprint)
+                    throw new InvalidDataException("The owned-database companion changed before initialization.");
+            }
+            var assemblyPath = ContainedPath(package, manifest.Assembly);
+            var featureFacetDeclared = manifest.RequiredHostFacets?.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal) == true;
+            var preparationFacetDeclared = manifest.RequiredHostFacets?.Contains(PluginFeatureWorkflowV1.RequiredHostFacet, StringComparer.Ordinal) == true;
+            var continuationFacetDeclared = manifest.RequiredHostFacets?.Contains(PluginFeatureContinuationV1.RequiredHostFacet, StringComparer.Ordinal) == true;
+            // Keep the inspected entry bytes read-only through the actual load. Metadata is
+            // compatibility evidence, never a grant to invoke a feature or a plugin callback.
+            using var assemblyAdmission = OpenFeatureSdkAdmission(assemblyPath, featureFacetDeclared, preparationFacetDeclared, continuationFacetDeclared);
+            if (databaseDeclaration is not null)
+                databaseOwner = databaseResources!.RegisterPackage(manifest, generation, Path.Combine(dataRoot, manifest.Id), databaseDeclaration, jsonStreamDeclared, inventoryDeclared);
+            RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
+            RequireInventoryDeclarationCurrent(package, manifest, inventoryDeclaration);
+            context = new PluginLoadContext(assemblyPath, package, featureFacetDeclared, preparationFacetDeclared, continuationFacetDeclared,
+                resourceFacetDeclared ? databaseResources!.Provider : null);
+            var assembly = context.LoadFromAssemblyPath(assemblyPath);
             var type = assembly.GetType(manifest.EntryType, true)!;
             if (!type.IsPublic || type.IsAbstract || !typeof(IServicePlugin).IsAssignableFrom(type))
                 throw new InvalidDataException("The service entry type must be a public, concrete IServicePlugin implementation.");
+            // Declared facets were checked before assembly loading. An undeclared feature-module
+            // interface becomes observable here; reject it before construction/initialization.
+            if (typeof(IServicePluginFeatureModuleV1).IsAssignableFrom(type) &&
+                manifest.RequiredHostFacets?.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal) != true)
+                throw new InvalidDataException("A feature module must declare its required feature host facet.");
             plugin = (IServicePlugin)(Activator.CreateInstance(type) ?? throw new InvalidDataException("The service plugin could not be constructed."));
             var workflowSettingsValidator = plugin as IServiceWorkflowPortableSettingsValidator;
             if (workflowSettingsValidator is not null)
@@ -270,14 +496,61 @@ public sealed partial class ServicePluginRuntime : IDisposable
                 if (validatorVersion != ServiceWorkflowPortableSettingsValidatorContract.Version)
                     throw new InvalidDataException("The service package workflow settings validator version is unsupported.");
             }
+            var instanceToken = new object();
+            var featureLifetime = new WorkerPluginFeatureLifetime();
             var pluginData = Path.Combine(dataRoot, manifest.Id);
             Directory.CreateDirectory(pluginData);
             pluginHost = new Host(manifest.Id, package, pluginData, dependencies, events,
                 settingsFactory?.Invoke(manifest.Id, manifest.Version, plugin as IPluginSettingsPolicy),
-                QueueOwnSettingsRefresh);
+                QueueOwnSettingsRefresh, this, instanceToken, databaseOwner);
+            var dependencyGeneration = Guid.NewGuid().ToString("N");
+            var admittedOutcomes = dependencies.ToDictionary(item => item.Id,
+                item => dependencyOutcomes.GetValueOrDefault(item.Id, "unknown"), StringComparer.Ordinal);
+            var admittedProviders = dependencies.ToDictionary(item => item.Id,
+                item => (Generation: bindings.GetValueOrDefault(item.Id)?.Generation,
+                    Directory: loaded.SingleOrDefault(provider => provider.Host.PluginId == item.Id)?.Host.PackageDirectory),
+                StringComparer.Ordinal);
+            var admittedDirectory = Path.GetFullPath(package);
+            pluginHost.BindDependencySnapshot(() =>
+            {
+                Dictionary<string, ServicePackageLifecycle.RepositorySelection> observations;
+                try
+                {
+                    observations = ServicePackageLifecycle.ObserveRepository(programRepositoryRoot, fallbackRepository,
+                        new[] { manifest.Id }.Concat(dependencies.Select(item => item.Id)).ToArray())
+                        .ToDictionary(item => item.Id, StringComparer.Ordinal);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
+                { throw new InvalidOperationException("Dependency selection could not be observed. Review package state."); }
+                if (!observations.TryGetValue(manifest.Id, out var consumer) || consumer.ObservationCode is not null ||
+                    consumer.Generation != generation || consumer.Error is not null ||
+                    !Path.GetFullPath(consumer.Directory).Equals(admittedDirectory, ScopedFilePolicy.PathComparison))
+                    throw new InvalidOperationException("The consumer package selection changed. Reload its runtime.");
+                var entries = dependencies.Select(dependency =>
+                {
+                    observations.TryGetValue(dependency.Id, out var observed);
+                    var provider = admittedProviders[dependency.Id];
+                    if (dependency.Available && (observed is null || observed.ObservationCode is not null ||
+                        observed.Error is not null || observed.Generation != provider.Generation || provider.Directory is null ||
+                        !Path.GetFullPath(observed.Directory).Equals(Path.GetFullPath(provider.Directory), ScopedFilePolicy.PathComparison)))
+                        throw new InvalidOperationException("A dependency generation changed. Reload the consumer runtime.");
+                    var code = dependency.Available ? "available" :
+                        observed is null ? "missing" : observed.ObservationCode ?? (!dependency.Available &&
+                        dependency.ResolvedVersion is { } resolvedVersion && PluginVersion.TryParse(resolvedVersion, out _) && !DependencyCompatible(
+                            manifest.Dependencies.Single(item => item.Id == dependency.Id), resolvedVersion)
+                            ? "incompatible" : observed.Error is not null ? "unknown" : admittedOutcomes[dependency.Id]);
+                    return new ServicePluginDependencyAvailability(dependency.Id, dependency.ExactVersion, dependency.MinimumVersion,
+                        dependency.MaximumVersionExclusive, dependency.Optional, dependency.ResolvedVersion, provider.Generation,
+                        code == "available", code, PluginDependencyAvailabilityContract.Message(code));
+                }).ToArray();
+                return new(1, manifest.Id, manifest.Version, dependencyGeneration, Array.AsReadOnly(entries));
+            });
+            RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
+            RequireInventoryDeclarationCurrent(package, manifest, inventoryDeclaration);
             plugin.Initialize(pluginHost);
-            var extensions = plugin.ToolExtensions.Select(extension => (IToolExtension)new ToolExtensionSnapshot(extension,
-                Array.AsReadOnly(extension.Tools.Select(FreezeTool).ToArray()))).ToArray();
+            var extensions = plugin.ToolExtensions.Select(extension => (IToolExtension)new ToolExtensionSnapshot(this, extension,
+                Array.AsReadOnly(extension.Tools.Select(FreezeTool).ToArray()), manifest.Id, manifest.Version,
+                generation, instanceToken, featureLifetime, databaseOwner)).ToArray();
             var tools = extensions.SelectMany(x => x.Tools).ToList();
             var commandEntries = plugin.CommandExtensions
                 .SelectMany(extension => extension.Operations.Select(operation => (operation, extension))).ToArray();
@@ -295,12 +568,66 @@ public sealed partial class ServicePluginRuntime : IDisposable
                     throw new InvalidDataException("Workflow module identity must match its service package.");
                 var harnesses = (plugin as IAgentHarnessModule)?.Harnesses ?? [];
                 if (harnesses.Count > 128) throw new InvalidDataException("A service package can export at most 128 harnesses.");
-                var candidateModule = new WorkflowModuleSnapshot(manifest.Id,
-                    (contribution?.Workflows ?? []).Concat(harnesses.Select(harness => (IWorkflowDefinition)new AgentWorkflowDefinition(harness))).ToArray(),
-                    (contribution?.Commands ?? []).ToArray());
+                var definitions = (contribution?.Workflows ?? []).Concat(harnesses.Select(harness =>
+                    (IWorkflowDefinition)new AgentWorkflowDefinition(harness))).Select(definition =>
+                {
+                    if (definition is not IPluginFeatureWorkflowDefinitionV1 consumer) return definition;
+                    if (!preparationFacetDeclared || !featureFacetDeclared)
+                        throw new InvalidDataException("A serial feature definition requires both exact feature host facets.");
+                    var descriptor = definition.Descriptor;
+                    var source = new WorkerPluginFeatureDefinition(manifest.Id, manifest.Version, generation,
+                        packageFingerprint!, Path.GetFullPath(package), instanceToken, featureLifetime,
+                        PluginFeatureRequirementsPolicy.Freeze(manifest.FeatureRequirements ?? []));
+                    candidateDefinitions.Add((source, descriptor.Id, descriptor.Version));
+                    return definition is IWorkflowPreparedRejectionSupport support
+                        ? (IWorkflowDefinition)new PreparedFeatureDefinition(this, consumer, descriptor, source, support)
+                        : new FeatureDefinition(this, consumer, descriptor, source);
+                }).ToArray();
+                var realCommands = (contribution?.Commands ?? []).Select(handler =>
+                {
+                    if (handler is not IPluginFeatureResumableCommandV1 resumable)
+                    {
+                        if (handler is IWorkflowResumableCommandHandler)
+                            throw new InvalidDataException("A service cannot bypass the public resumable feature contract.");
+                        return handler;
+                    }
+                    if (!continuationFacetDeclared || !featureFacetDeclared)
+                        throw new InvalidDataException("A resumable command requires both exact feature host facets.");
+                    if (handler is IContextProviderCommandHandler)
+                        throw new InvalidDataException("A resumable context-provider combination is not supported by this host.");
+                    var descriptor = handler.Descriptor;
+                    var source = new WorkerPluginFeatureCommand(manifest.Id, manifest.Version, generation,
+                        packageFingerprint!, CaptureContinuationCodeClosure(manifest.Id, manifest.Version, generation,
+                            packageFingerprint!, dependencies), Path.GetFullPath(package), instanceToken, featureLifetime,
+                        PluginFeatureRequirementsPolicy.Freeze(manifest.FeatureRequirements ?? []),
+                        Array.AsReadOnly(dependencies.ToArray()), handler is IPluginFeatureResumablePhaseReconciliationV1);
+                    candidateContinuations.Add(source);
+                    return handler is IPluginFeatureResumablePhaseReconciliationV1 phase
+                        ? (IWorkflowCommandHandler)new PhaseContinuationCommandHandler(this, phase, descriptor, source)
+                        : new ContinuationCommandHandler(this, resumable, descriptor, source);
+                }).ToArray();
+                var candidateModule = new WorkflowModuleSnapshot(manifest.Id, definitions, realCommands);
                 // Freeze the whole candidate before publication. The final Worker registry, built
                 // after real host effects are appended, performs exact consumer-command admission.
                 workflowModule = WorkflowRegistry.FreezeCandidateShape(WorkflowModules, candidateModule);
+                foreach (var source in candidateDefinitions)
+                    source.Binding.Bind(workflowModule.Workflows.Single(definition =>
+                        definition.Descriptor.Id == source.Id && definition.Descriptor.Version == source.Version).Descriptor);
+                foreach (var source in candidateContinuations)
+                {
+                    // Match by original actual adapter identity before any generic wrapper can erase it.
+                    var index = candidateContinuations.IndexOf(source);
+                    var descriptor = realCommands.OfType<ContinuationCommandHandler>().ElementAt(index).Descriptor;
+                    source.Bind(workflowModule.Commands.Single(handler => handler.Descriptor.Id == descriptor.Id &&
+                        handler.Descriptor.Version == descriptor.Version).Descriptor);
+                }
+                workflowModule = new WorkflowModuleSnapshot(workflowModule.Id, workflowModule.Workflows,
+                    workflowModule.Commands.Select(handler => handler is IWorkflowResumableCommandHandler
+                        ? handler : handler is IContextProviderCommandHandler provider
+                        ? (IWorkflowCommandHandler)new FeatureContextHandler(this, provider, manifest.Id, manifest.Version,
+                            generation, instanceToken, featureLifetime)
+                        : new FeatureCommandHandler(this, handler, manifest.Id, manifest.Version,
+                            generation, instanceToken, featureLifetime)).ToArray());
             }
             IResponseOutputHook[] responseHooks = [];
             ICommittedOutputObserver[] outputObservers = [];
@@ -320,10 +647,46 @@ public sealed partial class ServicePluginRuntime : IDisposable
             if (workflowAuditors.Length > 8 || workflowAuditors.Any(adapter => adapter.Descriptor.PackageId != manifest.Id))
                 throw new InvalidDataException("Audit adapters must use their exact admitted package identity; at most eight per package.");
             _ = new WorkflowAuditPipeline(WorkflowAuditors.Concat(workflowAuditors));
-            var instanceToken = new object();
             var packageBinding = new ServicePluginPackageBinding(manifest.Id, manifest.Version, true,
                 Array.AsReadOnly(dependencies.Select(value => value with { }).ToArray()), null, generation);
             pluginHost.BindSourceBoundPackage(packageBinding);
+            PluginFeatureDeclarationV1[] declaredFeatures;
+            try
+            {
+                var declarations = (plugin as IServicePluginFeatureModuleV1)?.Features ?? [];
+                declaredFeatures = declarations.Take(33).ToArray();
+                if (declarations.Count != declaredFeatures.Length || declaredFeatures.Length > 32)
+                    throw new InvalidDataException();
+            }
+            catch (Exception error) when (error is not (OutOfMemoryException or StackOverflowException or AccessViolationException))
+            { throw new InvalidDataException("The package feature declaration list is unavailable or exceeds its bound."); }
+            if (declaredFeatures.Length > 0)
+                packageFingerprint ??= ServicePackageLifecycle.FingerprintPackage(package);
+            var features = new List<WorkerPluginFeatureProvider>();
+            foreach (var declaration in declaredFeatures)
+            {
+                var frozen = (declaration ?? throw new InvalidDataException("Feature declaration is absent.")).Freeze();
+                if (features.Any(item => item.Declaration.Operation.Id == frozen.Operation.Id &&
+                    item.Declaration.Operation.ContractId == frozen.Operation.ContractId &&
+                    item.Declaration.Operation.Version == frozen.Operation.Version))
+                    throw new InvalidDataException("Duplicate feature operation contract.");
+                ToolDescriptor? target = null;
+                if (frozen.TargetKind == "tool")
+                {
+                    target = tools.SingleOrDefault(item => item.Name == frozen.TargetId);
+                    if (target?.Feature is null || target.Feature.Operation != frozen.Operation)
+                        throw new InvalidDataException("A feature tool must match its real owned tool metadata.");
+                }
+                else if (frozen.TargetId != WorkerWorkflowEffects.TaskWorkflowCommand &&
+                    workflowModule?.Commands.Any(command => command.Descriptor.Id == frozen.TargetId &&
+                        command.Descriptor.Version == frozen.TargetVersion) != true)
+                    throw new InvalidDataException("A feature must map to a real owned or built-in registered command.");
+                features.Add(new(manifest.Id, manifest.Version, generation, packageFingerprint!,
+                    Path.GetFullPath(package), instanceToken, frozen,
+                    PluginFeatureContractV1.ComputeSchemaSha256(CerebralJson.Element(frozen)), target, featureLifetime));
+            }
+            if ((features.Count > 0 || candidateContinuations.Count > 0) && ServicePackageLifecycle.FingerprintPackage(package) != packageFingerprint)
+                throw new InvalidDataException("The feature package changed while loading.");
             if (plugin is IServiceWorkflowContextModule contextModule)
             {
                 var declared = contextModule.ContextContributions
@@ -371,7 +734,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
             }
             var candidateCommands = new Dictionary<string, IServiceCommandExtension>(commands, StringComparer.Ordinal);
             foreach (var entry in commandEntries)
-                candidateCommands.Add(entry.operation, entry.extension);
+                candidateCommands.Add(entry.operation, databaseOwner is null ? entry.extension :
+                    new ResourceCommandExtension(databaseOwner, entry.extension, Array.AsReadOnly(entry.extension.Operations.ToArray())));
 
             LoadedWorkflowPortableSettings? workflowPortableSettings = null;
             if (portableSchema is not null)
@@ -383,25 +747,89 @@ public sealed partial class ServicePluginRuntime : IDisposable
                     workflowSettingsValidator, package);
             }
 
+            RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
+            RequireInventoryDeclarationCurrent(package, manifest, inventoryDeclaration);
+            if (resourceFacetDeclared && ServicePackageLifecycle.FingerprintPackage(package) != packageFingerprint)
+                throw new InvalidDataException("The owned-database service package changed while initializing.");
+            RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
+            RequireInventoryDeclarationCurrent(package, manifest, inventoryDeclaration);
+            if (!ReleaseDatabaseDeclarations(ref streamDeclaration, ref inventoryDeclaration))
+            { streamDeclarationCleanupFailed = true; throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.CleanupUnverified); }
             loaded.Add(new(context, plugin, pluginHost, extensions, tools.Select(x => x.Name).ToArray(), workflowModule,
-                responseHooks, outputObservers, workflowAuditors, instanceToken, workflowPortableSettings, packageBinding));
+                responseHooks, outputObservers, workflowAuditors, instanceToken, workflowPortableSettings, packageBinding, featureLifetime, packageFingerprint));
+            featureProviders.Add(manifest.Id, Array.AsReadOnly(features.ToArray()));
+            foreach (var source in candidateDefinitions)
+                featureDefinitions.Add((source.Id, source.Version), source.Binding);
+            foreach (var source in candidateContinuations)
+                continuationCommands.Add((source.Descriptor.Id, source.Descriptor.Version), source);
             commands = candidateCommands;
             if (plugin is IPluginSettingsPolicy settingsPolicy)
                 settingsPolicies.Add(manifest.Id, new(manifest.Id, manifest.Version, settingsPolicy));
             status.Add(new(manifest.Id, manifest.Name, manifest.Version, true,
                 tools.Select(x => x.Name).ToArray(), operations.ToArray()));
             bindings.Add(manifest.Id, packageBinding);
+            dependencyOutcomes[manifest.Id] = "available";
             lock (contextContributionGate) contextContributions.AddRange(candidateContext);
         }
         catch (Exception ex)
         {
+            if (!ReleaseDatabaseDeclarations(ref streamDeclaration, ref inventoryDeclaration)) streamDeclarationCleanupFailed = true;
             foreach (var contribution in candidateContext) contribution.Retire();
-            pluginHost?.Dispose();
-            try { plugin?.Dispose(); } catch { }
-            context?.Unload();
-            status.Add(new(manifest.Id, manifest.Name, manifest.Version, false, [], [], Error(ex)));
-            bindings.Add(manifest.Id, new(manifest.Id, manifest.Version, false, dependencies, Error(ex), generation));
+            if (databaseOwner is null)
+            {
+                pluginHost?.Dispose();
+                try { plugin?.Dispose(); } catch { }
+                context?.Unload();
+            }
+            else
+            {
+                try
+                {
+                    databaseOwner.CloseEntry(); databaseOwner.CloseAsync().GetAwaiter().GetResult();
+                    pluginHost?.Dispose(); plugin?.Dispose();
+                    if (streamDeclarationCleanupFailed)
+                        throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.CleanupUnverified);
+                    context?.Unload(); databaseOwner.CompleteRetirement();
+                }
+                catch
+                {
+                    // The process-owned manager preserves the original failed-init
+                    // context/host/module. No later Program drain can credit an unload.
+                    databaseOwner.RetainFailedRetirement(new object?[] { context, pluginHost, plugin, ex });
+                }
+            }
+            var publicFailure = resourceFacetDeclared ? "Owned-database service initialization was refused or its retirement is unverified." : Error(ex);
+            status.Add(new(manifest.Id, manifest.Name, manifest.Version, false, [], [], publicFailure));
+            bindings.Add(manifest.Id, new(manifest.Id, manifest.Version, false, dependencies, publicFailure, generation));
+            dependencyOutcomes[manifest.Id] = "failed";
         }
+    }
+
+    // Point-in-time policy observation, not atomic namespace exclusion. A null
+    // held observation means the declaration was absent/undeclared, never that
+    // a subsequently born stray file may join the fingerprint and be adopted.
+    internal static void RequireJsonStreamDeclarationCurrent(string package, ServicePluginManifest manifest,
+        HostDatabaseJsonStreamDeclaration? observed)
+    {
+        if (observed is not null) { observed.RequireCurrent(); return; }
+        if (HostDatabaseJsonStreamDeclaration.Read(package, manifest))
+            throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.Unavailable);
+    }
+
+    private static bool ReleaseDatabaseDeclarations(ref HostDatabaseJsonStreamDeclaration? stream,
+        ref HostDatabaseJsonStreamDeclaration? inventory)
+    {
+        var first = stream; stream = null; var second = inventory; inventory = null; var closed = true;
+        try { first?.Dispose(); } catch { closed = false; }
+        try { second?.Dispose(); } catch { closed = false; }
+        return closed;
+    }
+    internal static void RequireInventoryDeclarationCurrent(string package, ServicePluginManifest manifest,
+        HostDatabaseJsonStreamDeclaration? observed)
+    {
+        if (observed is not null) { observed.RequireCurrent(); return; }
+        if (HostDatabaseJsonStreamDeclaration.ReadInventory(package, manifest))
+            throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.Unavailable);
     }
 
     internal static ServicePluginManifest InspectPackage(string package, string manifestPath,
@@ -433,6 +861,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
         if (manifest.SchemaVersion is not (1 or 2) || manifest.Contract != ServicePluginContract.Id || manifest.ApiVersion != ServicePluginContract.Version)
             throw new InvalidDataException("Service plugin contract or API version is unsupported.");
         ValidateRequiredHostFacets(manifest);
+        PluginFeatureRequirementsPolicy.RequireManifestFacet(manifest.SchemaVersion, 2,
+            manifest.FeatureRequirements, manifest.RequiredHostFacets);
         ValidatePackageId(manifest.Id);
         if (manifest.Id == "cerebral.host") throw new InvalidDataException("The package ID is reserved by Cerebral's execution host.");
         if (expectedId is not null && manifest.Id != expectedId)
@@ -472,6 +902,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
         if (root.ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("Service plugin manifest must be a JSON object.");
         RejectDuplicateManifestFields(root);
+        if (root.TryGetProperty("featureRequirements", out var featureRequirements))
+            _ = PluginFeatureRequirementsPolicy.Read(featureRequirements);
         RequireManifestMembers(root, "schemaVersion", "contract", "apiVersion", "id", "name", "version",
             "description", "assembly", "entryType");
         if (!root.TryGetProperty("schemaVersion", out var schemaElement) || !schemaElement.TryGetInt32(out var schema))
@@ -534,8 +966,22 @@ public sealed partial class ServicePluginRuntime : IDisposable
     {
         if (manifest.RequiredHostFacets is null) return;
         foreach (var facet in manifest.RequiredHostFacets)
-            if (facet != ServicePluginContract.ScalarGenerationHostFacetV1 ||
-                !typeof(IServiceScalarGenerationHostV1).IsAssignableFrom(typeof(Host)))
+            if (!(facet == ServicePluginContract.ScalarGenerationHostFacetV1 &&
+                  typeof(IServiceScalarGenerationHostV1).IsAssignableFrom(typeof(Host))) &&
+                !(facet == ServicePluginContract.DependencyAvailabilityHostFacetV1 &&
+                  typeof(IServicePluginDependencyHostV1).IsAssignableFrom(typeof(Host))) &&
+                !(facet == PluginFeatureContractV1.RequiredHostFacet &&
+                  typeof(IServicePluginFeatureHostV1).IsAssignableFrom(typeof(Host))) &&
+                !(facet == PluginFeatureWorkflowV1.RequiredHostFacet &&
+                  typeof(IWorkflowCommandPreparationHost).IsAssignableFrom(typeof(WorkerPluginFeatureAdmission))) &&
+                !(facet == PluginFeatureContinuationV1.RequiredHostFacet &&
+                  typeof(IWorkflowCommandContinuationHost).IsAssignableFrom(typeof(WorkerPluginFeatureAdmission))) &&
+                !(facet == ServiceOwnedDatabaseContractV1.RequiredHostFacet &&
+                  typeof(IServiceOwnedDatabaseHostV1).IsAssignableFrom(typeof(Host))) &&
+                !(facet == ServiceOwnedDatabaseJsonStreamContractV1.RequiredHostFacet &&
+                  typeof(IServiceOwnedDatabaseJsonStreamHostV1).IsAssignableFrom(typeof(Host))) &&
+                !(facet == ServiceOwnedDatabaseInventoryContractV1.RequiredHostFacet &&
+                  typeof(IServiceOwnedDatabaseInventoryHostV1).IsAssignableFrom(typeof(Host))))
                 throw new InvalidDataException("Required service host facet '" + facet + "' is unavailable on this Worker. Select a compatible Core/Worker cohort before staging this package.");
     }
 
@@ -586,7 +1032,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
         {
             InputSchema = descriptor.InputSchema.Clone(),
             PrerequisiteTools = Array.AsReadOnly(descriptor.PrerequisiteTools.ToArray()),
-            ActivationTools = Array.AsReadOnly(descriptor.ActivationTools.ToArray())
+            ActivationTools = Array.AsReadOnly(descriptor.ActivationTools.ToArray()),
+            Feature = descriptor.Feature?.Freeze(descriptor.InputSchema)
         };
     }
 
@@ -645,13 +1092,19 @@ public sealed partial class ServicePluginRuntime : IDisposable
         lock (contextContributionGate)
         {
             if (disposed) return;
+            foreach (var item in loaded) item.Host.DatabaseOwner?.RejectReentrantClose();
+            foreach (var item in loaded) item.Host.DatabaseOwner?.CloseEntry();
             Volatile.Write(ref disposed, true);
             retiring = contextContributions.ToArray();
             contextContributions.Clear();
             retiringPlugins = loaded.ToArray();
             // Close subscriptions before dropping the current-instance registry. This
             // is metadata only; no cancellation, package callback or teardown runs here.
-            foreach (var item in retiringPlugins) item.Host.CloseCommittedRootUserInputSubscription();
+            foreach (var item in retiringPlugins)
+            {
+                item.Host.CloseCommittedRootUserInputSubscription();
+                item.FeatureLifetime.Close();
+            }
             committedRootUserInputSettlement = Task.WhenAll(retiringPlugins
                 .Where(RetainsInputLease)
                 .Select(item => item.Host.CommittedRootUserInputRetirement));
@@ -661,12 +1114,25 @@ public sealed partial class ServicePluginRuntime : IDisposable
         foreach (var contribution in retiring) contribution.Retire();
         // Observer and settings-refresh callbacks can ignore cancellation. Queue
         // package teardown only after their actual host leases finish.
+        List<Exception>? retirementFailures = null;
         foreach (var item in retiringPlugins.Reverse())
-            if (RetainsInputLease(item))
-                item.Host.RetireCommittedRootUserInput(() => DisposeObserverLoadedPlugin(item));
-        foreach (var item in retiringPlugins.Reverse())
-            if (!RetainsInputLease(item)) DisposeLoadedPlugin(item);
-        lock (contextContributionGate) { loaded.Clear(); commands.Clear(); settingsPolicies.Clear(); }
+        {
+            try
+            {
+                item.FeatureLifetime.Retire(() =>
+                {
+                    if (RetainsInputLease(item)) item.Host.RetireCommittedRootUserInput(() => DisposeObserverLoadedPlugin(item));
+                    else DisposeLoadedPlugin(item);
+                });
+            }
+            catch (Exception error)
+            {
+                item.Host.DatabaseOwner?.RetainFailedRetirement(item);
+                (retirementFailures ??= []).Add(error);
+            }
+        }
+        lock (contextContributionGate) { loaded.Clear(); commands.Clear(); settingsPolicies.Clear(); featureProviders.Clear(); featureDefinitions.Clear(); }
+        if (retirementFailures is not null) throw new AggregateException("Service retirement is unverified.", retirementFailures);
     }
 
     private static bool RetainsInputLease(LoadedPlugin item) =>
@@ -674,15 +1140,29 @@ public sealed partial class ServicePluginRuntime : IDisposable
 
     private static void DisposeLoadedPlugin(LoadedPlugin item)
     {
-        item.Host.Dispose();
-        try { item.Plugin.Dispose(); } catch { }
-        item.Context.Unload();
+        if (item.Host.DatabaseOwner is not { } owner)
+        {
+            item.Host.Dispose();
+            try { item.Plugin.Dispose(); } catch { }
+            item.Context.Unload(); return;
+        }
+        try
+        {
+            owner.CloseAsync().GetAwaiter().GetResult();
+            item.Host.Dispose(); item.Plugin.Dispose(); item.Context.Unload(); owner.CompleteRetirement();
+        }
+        catch
+        {
+            owner.RetainFailedRetirement(item);
+            throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.CleanupUnverified);
+        }
     }
 
     // Observer retirement reports each failed boundary and attempts all three steps.
     // Raw package/diagnostic exceptions may contain private values and are never retained.
     private static void DisposeObserverLoadedPlugin(LoadedPlugin item)
     {
+        if (item.Host.DatabaseOwner is not null) { DisposeLoadedPlugin(item); return; }
         var failures = new List<string>(3);
         try { item.Host.Dispose(); }
         catch (Exception) { failures.Add("observer-host-dispose-failed"); }
@@ -830,7 +1310,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
         IReadOnlyList<IToolExtension> Tools, IReadOnlyList<string> ToolNames, IWorkflowModule? WorkflowModule,
         IReadOnlyList<IResponseOutputHook> ResponseHooks, IReadOnlyList<ICommittedOutputObserver> OutputObservers,
         IReadOnlyList<IWorkflowAuditAdapter> WorkflowAuditors, object InstanceToken,
-        LoadedWorkflowPortableSettings? WorkflowPortableSettings, ServicePluginPackageBinding PackageBinding);
+        LoadedWorkflowPortableSettings? WorkflowPortableSettings, ServicePluginPackageBinding PackageBinding,
+        WorkerPluginFeatureLifetime FeatureLifetime, string? ContentFingerprint);
     private sealed class Candidate(string package, ServicePluginManifest manifest, string generation)
     {
         public string Package { get; } = package;
@@ -838,18 +1319,80 @@ public sealed partial class ServicePluginRuntime : IDisposable
         public string Generation { get; } = generation;
         public string? Error { get; set; }
     }
+
+    private class FeatureDefinition(ServicePluginRuntime owner, IPluginFeatureWorkflowDefinitionV1 inner,
+        WorkflowDefinitionDescriptor descriptor, WorkerPluginFeatureDefinition source) : IWorkflowDefinition
+    {
+        public WorkflowDefinitionDescriptor Descriptor { get; } = descriptor;
+        public WorkflowStep Advance(WorkflowRun snapshot) =>
+            (owner.featureHost ?? throw new NotSupportedException("The actual serial feature host is unavailable."))
+                .InvokeFeatureDefinition(source, inner, snapshot);
+    }
+
+    private sealed class PreparedFeatureDefinition(ServicePluginRuntime owner, IPluginFeatureWorkflowDefinitionV1 inner,
+        WorkflowDefinitionDescriptor descriptor, WorkerPluginFeatureDefinition source,
+        IWorkflowPreparedRejectionSupport support) : FeatureDefinition(owner, inner, descriptor, source),
+            IWorkflowPreparedRejectionSupport
+    {
+        public bool CanRejectPrepared(WorkflowRun snapshot)
+        {
+            // Preserve only an interface the actual definition supplied. This check adds
+            // no filesystem or provider observation to the existing pure rejection policy.
+            if (!source.Lifetime.IsCurrent) return false;
+            using var held = source.Lifetime.Acquire();
+            return support.CanRejectPrepared(snapshot);
+        }
+    }
+
     private sealed record WorkflowModuleSnapshot(string Id, IReadOnlyList<IWorkflowDefinition> Workflows,
         IReadOnlyList<IWorkflowCommandHandler> Commands) : IWorkflowModule;
-    private sealed record ToolExtensionSnapshot(IToolExtension Inner, IReadOnlyList<ToolDescriptor> Tools) : IToolExtension, IManagedInternetToolProvider
+    private sealed record ToolExtensionSnapshot(ServicePluginRuntime Owner, IToolExtension Inner,
+        IReadOnlyList<ToolDescriptor> Tools, string PackageId, string Version, string Generation,
+        object InstanceToken, WorkerPluginFeatureLifetime Lifetime,
+        HostOwnedDatabaseResources.PackageOwner? DatabaseOwner = null) : IToolExtension, IManagedInternetToolProvider
     {
         // Preserve the provider's explicit web-gate capability through the existing descriptor snapshot.
         // An older/unaware provider stays version zero and cannot acquire a raw-network fallback.
         public int ManagedInternetVersion => Inner is IManagedInternetToolProvider provider
             ? provider.ManagedInternetVersion : 0;
 
-        public Task<ToolResult> ExecuteAsync(ToolCall call, ToolExecutionContext context, CancellationToken cancellationToken) =>
-            Inner.ExecuteAsync(call, context, cancellationToken);
+        public async Task<ToolResult> ExecuteAsync(ToolCall call, ToolExecutionContext context, CancellationToken cancellationToken)
+        {
+            using var lifetime = Lifetime.Acquire();
+            using var callback = WorkerPluginFeatureDispatch.Current is not null && Owner.featureHost is { } host
+                ? host.EnterServiceCallback(PackageId, Version, Generation, InstanceToken, Lifetime, context) : null;
+            if (callback is not null) Owner.featureHost!.OnServiceToolDispatch(PackageId, InstanceToken, context);
+            return await (DatabaseOwner is null ? Inner.ExecuteAsync(call, context, cancellationToken) :
+                DatabaseOwner.ToolAsync(() => Inner.ExecuteAsync(call, context, cancellationToken))).ConfigureAwait(false);
+        }
     }
+    private sealed record ResourceCommandExtension(HostOwnedDatabaseResources.PackageOwner Owner,
+        IServiceCommandExtension Inner, IReadOnlyList<string> Operations) : IServiceCommandExtension
+    {
+        public Task<object?> ExecuteAsync(string operation, JsonElement arguments, CancellationToken cancellationToken) =>
+            Owner.CommandAsync(() => Inner.ExecuteAsync(operation, arguments, cancellationToken));
+    }
+    private class FeatureCommandHandler(ServicePluginRuntime owner, IWorkflowCommandHandler inner,
+        string packageId, string version, string generation, object instanceToken,
+        WorkerPluginFeatureLifetime lifetime) : IWorkflowCommandHandler
+    {
+        public WorkflowCommandDescriptor Descriptor => inner.Descriptor;
+        public string? GetFailureBudgetKey(WorkflowCommandContext context) => inner.GetFailureBudgetKey(context);
+        public Task<WorkflowCommandResult> ExecuteAsync(WorkflowCommandContext context, CancellationToken token) => Invoke(context, false, token);
+        public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken token) => Invoke(context, true, token);
+        private async Task<WorkflowCommandResult> Invoke(WorkflowCommandContext context, bool reconcile, CancellationToken token)
+        {
+            using var held = lifetime.Acquire();
+            using var callback = WorkerPluginFeatureDispatch.Current is not null && owner.featureHost is { } host
+                ? host.EnterServiceCallback(packageId, version, generation, instanceToken, lifetime) : null;
+            if (!reconcile && callback is not null) owner.featureHost?.OnPreparedFeatureProviderDispatch(packageId, instanceToken, context);
+            return await (reconcile ? inner.ReconcileAsync(context, token) : inner.ExecuteAsync(context, token)).ConfigureAwait(false);
+        }
+    }
+    private sealed class FeatureContextHandler(ServicePluginRuntime owner, IContextProviderCommandHandler inner,
+        string packageId, string version, string generation, object instanceToken,
+        WorkerPluginFeatureLifetime lifetime) : FeatureCommandHandler(owner, inner, packageId, version, generation, instanceToken, lifetime), IContextProviderCommandHandler
+    { public ContextProviderDescriptor Provider => inner.Provider; }
     private sealed record ResponseHookSnapshot(IResponseOutputHook Inner, OutputHookDescriptor Descriptor) : IResponseOutputHook
     {
         public ValueTask<ResponseOutputHookResult> InvokeAsync(ResponseOutputHookContext context, CancellationToken cancellationToken) =>
@@ -862,17 +1405,52 @@ public sealed partial class ServicePluginRuntime : IDisposable
     }
     private sealed partial class Host(string pluginId, string packageDirectory, string dataDirectory,
         IReadOnlyList<ServicePluginDependencyBinding> dependencies, EventHub events,
-        IScopedPluginSettings? settings, Action<string>? settingsCommitted = null) : IServicePluginHost,
+        IScopedPluginSettings? settings, Action<string>? settingsCommitted = null,
+        ServicePluginRuntime? featureOwner = null, object? featureInstanceToken = null,
+        HostOwnedDatabaseResources.PackageOwner? databaseOwner = null) : IServicePluginHost,
             IServiceEngineDiagnosticsHost, IServiceScalarGenerationHostV1, IServicePluginSettingsHost,
-            IServiceCommittedRootUserInputHost, IServiceSourceBoundBackgroundHost, IDisposable
+            IServiceCommittedRootUserInputHost, IServiceSourceBoundBackgroundHost, IServicePluginDependencyHostV1,
+            IServicePluginFeatureHostV1, IServiceOwnedDatabaseHostV1, IServiceOwnedDatabaseJsonStreamHostV1, IServiceOwnedDatabaseInventoryHostV1, IDisposable
     {
+        internal HostOwnedDatabaseResources.PackageOwner? DatabaseOwner => databaseOwner;
+        public OwnedDatabaseCapabilityV1 DatabaseCapability => databaseOwner?.Capability ??
+            throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.Unavailable);
+        public IServiceOwnedDatabaseLibraryV1 AcquireDatabaseLibrary(string declaredLibraryId) =>
+            (databaseOwner ?? throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.Unavailable)).Acquire(declaredLibraryId);
+        // Like the base facet, interface presence denotes host support only.
+        // Actual package admission is required even on an otherwise compatible Host.
+        public OwnedDatabaseJsonStreamCapabilityV1 DatabaseJsonStreamCapability =>
+            (databaseOwner ?? throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.Unavailable)).StreamCapability;
+        public IServiceOwnedDatabaseJsonStreamLibraryV1 AcquireDatabaseJsonStreamLibrary(string declaredLibraryId) =>
+            (databaseOwner ?? throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.Unavailable)).AcquireStream(declaredLibraryId);
+        public OwnedDatabaseInventoryCapabilityV1 DatabaseInventoryCapability =>
+            (databaseOwner ?? throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.Unavailable)).InventoryCapability;
+        public IServiceOwnedDatabaseInventoryLibraryV1 AcquireDatabaseInventoryLibrary(string declaredLibraryId) =>
+            (databaseOwner ?? throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.Unavailable)).AcquireInventory(declaredLibraryId);
         private readonly Action<string>? settingsCommittedCallback = settingsCommitted;
+        private WorkerPluginFeatureAdmission FeatureHost => featureOwner?.featureHost ??
+            throw new NotSupportedException("No actual Worker feature execution host is composed.");
+        private IWorkerPluginFeatureCaller FeatureCaller => FeatureHost.RequireServiceCaller(pluginId,
+            featureInstanceToken ?? throw new UnauthorizedAccessException("The loaded service instance is unavailable."));
+        public Task<PluginFeatureReceiptV1> ProposeAsync(PluginFeatureProposalV1 proposal, CancellationToken cancellationToken = default) =>
+            FeatureHost.ProposeAsync(FeatureCaller, proposal, cancellationToken);
+        public Task<PluginFeatureReceiptV1> InspectIntentAsync(PluginFeatureIntentLookupV1 lookup, CancellationToken cancellationToken = default) =>
+            FeatureHost.InspectIntentAsync(FeatureCaller, lookup, cancellationToken);
+        public Task<PluginFeatureReceiptV1> RequestCancellationAsync(PluginFeatureIntentLookupV1 lookup, CancellationToken cancellationToken = default) =>
+            FeatureHost.RequestCancellationAsync(FeatureCaller, lookup, cancellationToken);
         private ScopedPluginSettingsAccess? sourceBoundSettingsAccess => settings as ScopedPluginSettingsAccess;
         private EventHub sourceBoundEvents => events;
         private readonly object diagnosticGate = new();
         private readonly List<IEngineDiagnosticSubscription> diagnosticLeases = [];
         private readonly List<IScalarGenerationSubscriptionV1> scalarGenerationLeases = [];
         private bool stopped;
+        private Func<ServicePluginDependencySnapshot>? dependencySnapshot;
+        internal void BindDependencySnapshot(Func<ServicePluginDependencySnapshot> read) => dependencySnapshot = read;
+        public ServicePluginDependencySnapshot GetDependencySnapshot()
+        {
+            ObjectDisposedException.ThrowIf(stopped, this);
+            return (dependencySnapshot ?? throw new NotSupportedException("Dependency observation is not bound."))();
+        }
         private readonly object inputObservationGate = new();
         private HashSet<string> inputObservationProfiles = new(StringComparer.Ordinal);
         private bool inputObservationEnabled;
@@ -1179,7 +1757,112 @@ public sealed partial class ServicePluginRuntime : IDisposable
         public IReadOnlyList<ServicePluginDependencyBinding> Dependencies { get; } = dependencies;
         public void Publish(string eventType, string? jobId, object? data) => events.Publish(eventType, jobId, data);
     }
-    private sealed class PluginLoadContext(string assemblyPath, string packageDirectory) : AssemblyLoadContext(isCollectible: true)
+    internal static bool ReferencesFeatureSdkSurface(string assemblyPath)
+    {
+        using var input = File.OpenRead(assemblyPath);
+        return ReferencesFeatureSdkSurface(input);
+    }
+
+    internal static bool ReferencesContinuationSdkSurface(string assemblyPath)
+    {
+        using var input = File.OpenRead(assemblyPath);
+        return ReferencesFeatureSdkSurface(input, continuationOnly: true);
+    }
+
+    private static bool ReferencesFeatureSdkSurface(Stream input, bool preparationOnly = false, bool continuationOnly = false)
+    {
+        try
+        {
+            using var executable = new PEReader(input, PEStreamOptions.LeaveOpen);
+            // Read only this managed assembly's bounded metadata, not the package tree or
+            // executable payload. Ordinary legacy packages keep their previous tree semantics.
+            if (!executable.HasMetadata || executable.PEHeaders.CorHeader is not { } header ||
+                header.MetadataDirectory.Size is < 1 or > 16 * 1024 * 1024)
+                throw new InvalidDataException("Service SDK metadata is missing or exceeds its bound.");
+            var metadata = executable.GetMetadataReader(MetadataReaderOptions.None);
+            if (metadata.TypeReferences.Count > 32768)
+                throw new InvalidDataException("Service SDK metadata has too many type references.");
+            var decoded = new Dictionary<StringHandle, string>();
+            var characters = 0;
+            string Text(StringHandle handle)
+            {
+                if (decoded.TryGetValue(handle, out var known)) return known;
+                var value = metadata.GetString(handle);
+                characters = checked(characters + value.Length);
+                if (characters > 4 * 1024 * 1024)
+                    throw new InvalidDataException("Service SDK metadata names exceed their bound.");
+                decoded.Add(handle, value); return value;
+            }
+            foreach (var referenceHandle in metadata.TypeReferences)
+            {
+                var handle = referenceHandle;
+                var visited = new HashSet<TypeReferenceHandle>();
+                while (true)
+                {
+                    if (visited.Count >= 32 || !visited.Add(handle))
+                        throw new InvalidDataException("Service SDK metadata has an invalid nested type reference.");
+                    var type = metadata.GetTypeReference(handle);
+                    if (type.ResolutionScope.Kind == HandleKind.TypeReference)
+                    { handle = (TypeReferenceHandle)type.ResolutionScope; continue; }
+                    if (type.ResolutionScope.Kind != HandleKind.AssemblyReference) break;
+                    var assembly = metadata.GetAssemblyReference((AssemblyReferenceHandle)type.ResolutionScope);
+                    var assemblyName = Text(assembly.Name); var ns = Text(type.Namespace); var name = Text(type.Name);
+                    var continuationReference = assemblyName.Equals("Cerebral.Core", StringComparison.OrdinalIgnoreCase) &&
+                        ns == "Cerebral.Core" && name is ("PluginFeatureContinuationV1" or
+                            "PluginFeatureCommandContextV1" or "PluginFeatureCommandResumeV1" or
+                            "PluginFeatureCommandStepV1" or "PluginFeatureCompletedV1" or
+                            "PluginFeatureYieldV1" or "IPluginFeatureResumableCommandV1" or
+                            "PluginFeatureCommandPhaseReconciliationV1" or "IPluginFeatureResumablePhaseReconciliationV1") ||
+                        assemblyName.Equals("Cerebral.Contracts", StringComparison.OrdinalIgnoreCase) &&
+                        ns == "Cerebral.Contracts.Workflows" && name is ("IWorkflowResumableCommandHandler" or
+                            "WorkflowCommandTurn" or "WorkflowCommandCompleted" or "WorkflowCommandYield" or
+                            "WorkflowCommandResumeContext" or "WorkflowCommandFrame" or "WorkflowCommandOriginalBinding" or
+                            "WorkflowCommandPhaseReconciliationContext" or "IWorkflowResumablePhaseReconciliationHandler");
+                    if (continuationReference && !preparationOnly) return true;
+                    if (continuationOnly) break;
+                    var preparationReference = assemblyName.Equals("Cerebral.Core", StringComparison.OrdinalIgnoreCase) &&
+                        ns == "Cerebral.Core" && name is ("PluginFeatureWorkflowV1" or "IPluginFeatureWorkflowDefinitionV1") ||
+                        assemblyName.Equals("Cerebral.Contracts", StringComparison.OrdinalIgnoreCase) &&
+                        ns == "Cerebral.Contracts.Workflows" && name == "PrepareWorkflowCommand";
+                    if (preparationReference) return true;
+                    if (preparationOnly) break;
+                    if (assemblyName.Equals("Cerebral.Core", StringComparison.OrdinalIgnoreCase) && ns == "Cerebral.Core" &&
+                        (name is "IServicePluginFeatureHostV1" or "IServicePluginFeatureModuleV1" ||
+                         name.StartsWith("PluginFeature", StringComparison.Ordinal)) ||
+                        assemblyName.Equals("Cerebral.Contracts", StringComparison.OrdinalIgnoreCase) &&
+                        ns == "Cerebral.Contracts.Plugins" && name.StartsWith("PluginFeature", StringComparison.Ordinal))
+                        return true;
+                    break;
+                }
+            }
+            return false;
+        }
+        catch (BadImageFormatException)
+        { throw new InvalidDataException("Service SDK metadata is malformed."); }
+    }
+
+    private static FileStream OpenFeatureSdkAdmission(string path, bool featureFacetDeclared, bool preparationFacetDeclared = false,
+        bool continuationFacetDeclared = false)
+    {
+        var input = File.OpenRead(path);
+        try
+        {
+            if (ReferencesFeatureSdkSurface(input) && !featureFacetDeclared)
+                throw new InvalidDataException("The service assembly references the feature SDK without its exact required host facet.");
+            input.Position = 0;
+            if (!preparationFacetDeclared && ReferencesFeatureSdkSurface(input, preparationOnly: true))
+                throw new InvalidDataException("The service assembly references serial feature preparation without its exact required host facet.");
+            input.Position = 0;
+            if (!continuationFacetDeclared && ReferencesFeatureSdkSurface(input, continuationOnly: true))
+                throw new InvalidDataException("The assembly references resumable features without its exact required host facet.");
+            return input;
+        }
+        catch { input.Dispose(); throw; }
+    }
+
+    private sealed class PluginLoadContext(string assemblyPath, string packageDirectory,
+        bool featureFacetDeclared, bool preparationFacetDeclared, bool continuationFacetDeclared,
+        HostOwnedSqliteProvider? databaseProvider = null) : AssemblyLoadContext(isCollectible: true)
     {
         private readonly AssemblyDependencyResolver resolver = new(assemblyPath);
         private static readonly HashSet<string> FrameworkNames = FrameworkAssemblyNames();
@@ -1193,16 +1876,26 @@ public sealed partial class ServicePluginRuntime : IDisposable
                     throw new InvalidDataException("The plugin references an incompatible Cerebral service SDK.");
                 return shared;
             }
+            // Reserved names never reach package-private, default or resolver fallback.
+            if (databaseProvider is not null && HostOwnedSqliteProvider.ReservedManaged(name.Name))
+                return databaseProvider.Resolve(name);
             var path = resolver.ResolveAssemblyToPath(name);
-            if (path is not null) return LoadFromAssemblyPath(ContainedPath(packageDirectory, Path.GetRelativePath(packageDirectory, path)));
+            if (path is not null) return LoadPackageAssembly(ContainedPath(packageDirectory, Path.GetRelativePath(packageDirectory, path)));
             var local = ContainedPath(packageDirectory, name.Name + ".dll");
-            if (File.Exists(local)) return LoadFromAssemblyPath(local);
+            if (File.Exists(local)) return LoadPackageAssembly(local);
             if (name.Name is not null && FrameworkNames.Contains(name.Name)) return null;
             // Returning null for a private reference would bind accidentally to a host assembly.
             throw new FileNotFoundException("Package dependency assembly is missing from its own package: " + name.Name);
         }
+        private Assembly LoadPackageAssembly(string path)
+        {
+            using var admission = OpenFeatureSdkAdmission(path, featureFacetDeclared, preparationFacetDeclared, continuationFacetDeclared);
+            return LoadFromAssemblyPath(path);
+        }
         protected override nint LoadUnmanagedDll(string name)
         {
+            if (databaseProvider is not null && HostOwnedSqliteProvider.ReservedNative(Path.GetFileName(name)))
+                throw new DllNotFoundException("An opted-in package cannot import the reserved SQLite native provider.");
             var path = resolver.ResolveUnmanagedDllToPath(name);
             return path is null ? 0 : LoadUnmanagedDllFromPath(ContainedPath(packageDirectory, Path.GetRelativePath(packageDirectory, path)));
         }

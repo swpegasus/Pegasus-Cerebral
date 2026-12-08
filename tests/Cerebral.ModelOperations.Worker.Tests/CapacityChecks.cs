@@ -16,6 +16,8 @@ public static class CapacityChecks
         var resident = ledger.Reserve(new("model", "instance", 24 * GiB, 16 * GiB, true), Unified(64), 8 * 1024);
         Check(ledger.StillPromisedMb == 16 * 1024, "Pending model allocation is reserved before provider execution.");
         Refuse(() => ledger.Reserve(new("other", "other-instance", 24 * GiB, 48 * GiB, true), Unified(64), 8 * 1024), "capacity_busy");
+        ledger.Materialize(resident.Id, 4 * GiB);
+        Check(ledger.StillPromisedMb == 4 * 1024, "Materialized resident retains the separately qualified active-operation peak promise.");
         ledger.Materialize(resident.Id);
         Check(ledger.StillPromisedMb == 0 && ledger.Snapshot().Count == 1, "Observed resident remains owned without a second deduction from current free memory.");
         var peak = ledger.Reserve(new("model", "instance", 24 * GiB, 32 * GiB, true), Unified(48), 8 * 1024);

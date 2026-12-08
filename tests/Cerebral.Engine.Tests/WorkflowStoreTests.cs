@@ -29,6 +29,7 @@ public static class WorkflowStoreTests
             CheckCollaborationQuestionWake(root, Check);
             CheckOwnedCoordinatorSourceEditions(root, Check);
             CheckLocalChildQuestionProxy(root, Check);
+            WorkflowOwnerMessageTests.Run(root, Check);
             var submission = Submission("review");
             var submitted = store.Submit(submission);
             Check(submitted.Revision == 1 && submitted.Status == WorkflowStatus.Queued && store.CountActive() == 1 && store.HasReady(), "workflow admission persists queued state");

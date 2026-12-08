@@ -8,12 +8,74 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Any(value => string.Equals(value, "--check-first-run-setup-coordinator", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (args.Length != 1 || args[0] != "--check-first-run-setup-coordinator")
+            {
+                Console.Error.WriteLine("Use --check-first-run-setup-coordinator as the sole exact argument.");
+                return 2;
+            }
+            return FirstRunSetupCoordinatorChecks.RunAsync().GetAwaiter().GetResult();
+        }
+        if (args.Any(value => string.Equals(value, "--render-owned-context", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (args.Length != 3 || args[0] != "--check-settings-autosave" || args[1] != "--render-owned-context" ||
+                !System.IO.Path.IsPathFullyQualified(args[2]))
+            {
+                Console.Error.WriteLine("Use --check-settings-autosave --render-owned-context <absolute fresh owned directory>.");
+                return 2;
+            }
+            System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+            return RunOwnedContextFormRender(args[2]);
+        }
+        if (args.Any(value => string.Equals(value, "--check-settings-autosave", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (args.Length != 1 || args[0] != "--check-settings-autosave")
+            { Console.Error.WriteLine("Use --check-settings-autosave as the sole exact argument."); return 2; }
+            System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        }
+        if (args.Contains("--check-window-placement", StringComparer.Ordinal))
+        {
+            if (args.Length != 1) { Console.Error.WriteLine("Use --check-window-placement without other arguments."); return 2; }
+            System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+            try { return IntegratorWindowPlacementChecks.Run(); }
+            catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+        try { args = Cerebral.Core.DevelopmentMode.InitializeFromArguments(args); }
+        catch (Exception error) { Console.Error.WriteLine(error.Message); return 2; }
+        if (args.Length == 1 && args[0] == "--check-installer-model-setup")
+        {
+            try { return InstallerModelSetupChecks.Run(); }
+            catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+        if (args.Length == 1 && args[0] == "--check-database-location-handoff")
+        {
+            try { return IntegratorDatabaseLocationChecks.Run(); }
+            catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        }
+        if (args.Any(value => value.StartsWith(DatabaseLocationHandoff.Selector, StringComparison.OrdinalIgnoreCase)))
+            return DatabaseLocationHandoff.Run(args);
         // Keep WPF types out of this bootstrap so JIT/type initialization cannot set system DPI first.
         System.Windows.Forms.Application.SetHighDpiMode(System.Windows.Forms.HighDpiMode.PerMonitorV2);
         try { return RunWpf(args); }
+        catch (DesktopDatabaseMaintenanceBusyException error)
+        {
+            return ReportAttachFailure(error);
+        }
         catch (Exception error) when (IsPrivateAttachmentInvocation(args))
         {
             return ReportAttachFailure(error);
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int RunOwnedContextFormRender(string outputDirectory)
+    {
+        try { return IntegratorWindow.RunOwnedContextFormRender(outputDirectory); }
+        catch (Exception)
+        {
+            Console.Error.WriteLine("Owned-context form capture failed; any partial owned artifacts are retained.");
+            return 1;
         }
     }
 
@@ -53,11 +115,6 @@ public static class Program
         {
             if (args.Length != 1) throw new ArgumentException("Use --check-plugin-configuration-lifetime without other arguments.");
             return IntegratorPluginConfigurationLifetimeChecks.Run();
-        }
-        if (args.Contains("--check-first-run-setup-coordinator", StringComparer.Ordinal))
-        {
-            if (args.Length != 1) throw new ArgumentException("Use --check-first-run-setup-coordinator without other arguments.");
-            return FirstRunSetupCoordinatorChecks.RunAsync().GetAwaiter().GetResult();
         }
         if (args.Contains("--check-attached-configuration", StringComparer.Ordinal))
         {
@@ -102,6 +159,11 @@ public static class Program
             return 0;
         }
         if (args.Contains("--check-package-activation", StringComparer.Ordinal)) return IntegratorPackageActivationQueue.Check();
+        var startupDiagnostic = args.Any(value => value.StartsWith("--check-", StringComparison.Ordinal) ||
+            value.StartsWith("--inspect-", StringComparison.Ordinal) || value == "--diagnostics");
+        using var startupAdmission = startupDiagnostic ? null : DesktopDatabaseMaintenance.Acquire();
+        if (FirstRunInstallation.BeforeStartup(args, explicitPortable, "Integrator", startupAdmission) is { } setupExit)
+            return setupExit;
         DesktopInstancePaths instancePaths;
         try
         {
@@ -196,6 +258,7 @@ public static class Program
             }
         }
         using var instance = new DesktopApplicationInstance(ConfigurationPluginSettingsChannel.ApplicationId, instancePaths.ApplicationIdentity);
+        startupAdmission?.Dispose(); // Same bootstrap thread; admission is not an application-lifetime lease.
         if (!instance.IsPrimary)
         {
             if (instance.RequestActivation()) return 0;
@@ -206,6 +269,7 @@ public static class Program
         }
         var window = new IntegratorWindow(persistWindowPreferences: true, desktopPluginCatalog: desktopPluginCatalog,
             desktopPluginDataDirectory: instancePaths.PluginDataDirectory);
+        DevelopmentModeBranding.Apply(window);
         SemanticControlServer? normalControl = null;
         var normalControlStarted = false;
         window.Loaded += async (_, _) =>

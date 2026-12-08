@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "response-balance",
+  "name": "Response balance",
+  "version": "1.0.0",
+  "description": "Adjust the next model generation between retained input context and visible response output.",
+  "triggers": [
+    "response limit",
+    "context limit",
+    "token balance",
+    "response balance",
+    "go@",
+    "length outcome",
+    "output budget"
+  ]
+}

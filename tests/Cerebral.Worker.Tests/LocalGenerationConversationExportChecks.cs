@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Reflection;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Agents;
 using Cerebral.Contracts.Workflows;
@@ -31,12 +32,13 @@ public static class LocalGenerationConversationExportChecks
         var versions = retained.Select(item => item.Version).Append("1.0.5-local-generation.1")
             .Append(ConversationAgentHarness.RepeatedSuccessGuardVersion)
             .Append(ConversationAgentHarness.RepeatPreparedVersion)
-            .Append(ConversationAgentHarness.OwnerVerifiedPreparedVersion).ToHashSet(StringComparer.Ordinal);
-        Check(exported.Count == 10 &&
+            .Append(ConversationAgentHarness.OwnerVerifiedPreparedVersion)
+            .Append(ConversationAgentHarness.StructuredRejectionRepairVersion).ToHashSet(StringComparer.Ordinal);
+        Check(exported.Count == 11 &&
             exported.All(item => item.Descriptor.Id == ConversationWorkflowContract.DefinitionId) &&
-            exported.Select(item => item.Descriptor.Version).Distinct(StringComparer.Ordinal).Count() == 10 &&
+            exported.Select(item => item.Descriptor.Version).Distinct(StringComparer.Ordinal).Count() == 11 &&
             exported.Select(item => item.Descriptor.Version).ToHashSet(StringComparer.Ordinal).SetEquals(versions),
-            "the package exports the exact ten-edition union once");
+            "the package exports the exact eleven-edition union once");
         var choice = new WorkflowLocalGenerationChoice(1, "local.native.text", 32_768, 256);
         foreach (var item in retained)
         {
@@ -93,20 +95,58 @@ public static class LocalGenerationConversationExportChecks
         Check(ConversationWorkflowContract.DefinitionVersion == "1.0.1" &&
             ordinary.Harnesses.All(item => item.Descriptor.LocalGenerationConsumer is null),
             "ordinary default contract and previous entry remain unopted");
+        foreach (var previous in new IAgentHarness[]
+        {
+            ConversationAgentHarness.CreateLocalGenerationEdition(),
+            ConversationAgentHarness.CreateRepeatedSuccessGuardEdition(),
+            ConversationAgentHarness.CreateRepeatPreparedEdition(),
+            ConversationAgentHarness.CreateOwnerVerifiedPreparedEdition()
+        })
+        {
+            var actual = exported.Single(item => item.Descriptor.Version == previous.Descriptor.Version);
+            Check(JsonElement.DeepEquals(CerebralJson.Element(actual.Descriptor), CerebralJson.Element(previous.Descriptor)) &&
+                JsonElement.DeepEquals(CerebralJson.Element(Start(actual, null)), CerebralJson.Element(Start(previous, null))),
+                "the remaining historical factory descriptor and start stay identical: " + previous.Descriptor.Version);
+        }
+        var repair = exported.Single(item => item.Descriptor.Version == ConversationAgentHarness.StructuredRejectionRepairVersion);
+        var repairStart = Start(repair, null, new(EventActorKind.User, "owner"));
+        Check(JsonElement.DeepEquals(CerebralJson.Element(repair.Descriptor),
+                CerebralJson.Element(ConversationAgentHarness.CreateStructuredRejectionRepairEdition().Descriptor)) &&
+            repair.Descriptor.LocalGenerationConsumer is null &&
+            repairStart.Next is InvokeWorkflowCommand { CommandId: "cerebral.host:history", CommandVersion: 1 } &&
+            repairStart.State.GetProperty("structuredRejectionRepair").GetProperty("runId").GetString() ==
+                "conversation-export-check" &&
+            !repairStart.State.TryGetProperty("localGenerationV2", out _),
+            "the exact new owner edition enters history with its own policy marker and no local choice");
+        Check(Start(repair, null).Next is CompleteWorkflow { Success: false } &&
+            Start(repair, choice, new(EventActorKind.User, "owner")).Next is CompleteWorkflow { Success: false },
+            "the new edition refuses an absent owner or an unrelated local-v2 choice");
+        var producer = typeof(LocalGenerationConversationServicePlugin).Assembly;
+        var informational = producer.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        Check(LocalGenerationConversationServicePlugin.ModuleVersion == "1.0.21" &&
+            producer.GetName().Version == new Version(1, 0, 21, 0) &&
+            producer.GetCustomAttribute<AssemblyFileVersionAttribute>()?.Version == "1.0.21.0" &&
+            informational?.Split('+', 2)[0] == "1.0.21",
+            "active module, assembly, file and informational producer versions agree");
         return count;
     }
 
     /// <summary>Pass the exact reviewed source/package manifest; this check performs no file I/O.</summary>
     public static int CheckManifest(JsonElement manifest, string expectedPackageVersion = "1.0.6")
     {
-        if (expectedPackageVersion is not ("1.0.6" or "1.0.7" or "1.0.8" or "1.0.9" or "1.0.10" or "1.0.11" or "1.0.12"))
-            throw new ArgumentException("Select a reviewed Conversation package version from 1.0.6 through 1.0.12.", nameof(expectedPackageVersion));
+        if (expectedPackageVersion is not ("1.0.6" or "1.0.7" or "1.0.8" or "1.0.9" or "1.0.10" or "1.0.11" or "1.0.12" or "1.0.21"))
+            throw new ArgumentException("Select a reviewed Conversation package version from 1.0.6 through 1.0.12, or exact 1.0.21.", nameof(expectedPackageVersion));
         if (manifest.ValueKind != JsonValueKind.Object ||
-            manifest.GetProperty("schemaVersion").GetInt32() != 1 ||
+            manifest.GetProperty("schemaVersion").GetInt32() != (expectedPackageVersion == "1.0.21" ? 2 : 1) ||
             manifest.GetProperty("contract").GetString() != "pegasus.cerebral.service" ||
             manifest.GetProperty("apiVersion").GetInt32() != 1 ||
             manifest.GetProperty("id").GetString() != ConversationWorkflowContract.ModuleId ||
             manifest.GetProperty("version").GetString() != expectedPackageVersion ||
+            (expectedPackageVersion == "1.0.21" &&
+                (LocalGenerationConversationServicePlugin.ModuleVersion != expectedPackageVersion ||
+                 !manifest.TryGetProperty("requiredHostFacets", out var facets) || facets.ValueKind != JsonValueKind.Array ||
+                 facets.GetArrayLength() != 1 || facets[0].ValueKind != JsonValueKind.String ||
+                 facets[0].GetString() != Cerebral.Contracts.Plugins.PluginFeatureContractV1.RequiredHostFacet)) ||
             // Package 1.0.7 retains the earlier entry and definition versions. Its new package
             // version is admitted only by an explicit caller, not by changing historical defaults.
             (expectedPackageVersion == "1.0.6" &&
@@ -117,11 +157,11 @@ public static class LocalGenerationConversationExportChecks
         return 1;
     }
 
-    private static WorkflowStep Start(IAgentHarness harness, WorkflowLocalGenerationChoice? choice)
+    private static WorkflowStep Start(IAgentHarness harness, WorkflowLocalGenerationChoice? choice, EventActor? caller = null)
     {
         var submission = new WorkflowSubmission("conversation-export-check", "conversation-export-check-chat", "fixture-profile",
             harness.Descriptor.Id, harness.Descriptor.Version, "Fixture request", null,
-            WorkflowContract.EmptyObject, WorkflowContract.EmptyObject) { LocalGeneration = choice };
+            WorkflowContract.EmptyObject, WorkflowContract.EmptyObject) { LocalGeneration = choice, Caller = caller };
         return harness.Advance(new(new WorkflowRun
         { Id = submission.RequestId, Submission = submission, Status = WorkflowStatus.Running }));
     }

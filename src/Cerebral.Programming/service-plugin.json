@@ -1,11 +1,16 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "contract": "pegasus.cerebral.service",
   "apiVersion": 1,
   "id": "pegasus.programming",
   "name": "Pegasus Programming",
-  "version": "1.6.13",
+  "version": "1.7.0",
   "description": "SQLite-backed software plans and a durable development harness with bounded source generation, model/tool execution, verified project checks, and an exact plugin verify/present handoff.",
   "assembly": "Cerebral.Programming.dll",
-  "entryType": "Cerebral.Programming.ProgrammingServicePlugin"
+  "entryType": "Cerebral.Programming.ProgrammingServicePlugin",
+  "requiredHostFacets": [
+    "cerebral.service.database-resources/1",
+    "cerebral.service.database-json-stream/1",
+    "cerebral.service.database-inventory/1"
+  ]
 }

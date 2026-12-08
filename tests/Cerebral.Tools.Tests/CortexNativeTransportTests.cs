@@ -598,6 +598,24 @@ internal static class CortexNativeTransportTests
             await File.WriteAllBytesAsync(connectorFile, JsonSerializer.SerializeToUtf8Bytes(configuration, CerebralJson.Options));
             await File.WriteAllTextAsync(accessFile, access);
             var legacyFile = Path.Combine(root, "legacy-native.ini");
+            var missingSettings = Path.Combine(root, "gate-unread.ini");
+            var missingKey = Path.Combine(root, "gate-unread.key");
+            var gateCalls = 0;
+            var gateRefused = false;
+            try { _ = await ToolDispatcher.RunConnectorAsync(["--settings", missingSettings, "--key", missingKey],
+                default, (settings, key, runLock) =>
+                {
+                    Check(settings == missingSettings && key == missingKey && runLock == missingSettings + ".run.lock",
+                        "connector gate receives only closed admitted paths");
+                    gateCalls++; throw new UnauthorizedAccessException("unit gate");
+                }); }
+            catch (UnauthorizedAccessException) { gateRefused = true; }
+            Check(gateRefused && gateCalls == 1 && !File.Exists(missingSettings + ".run.lock"),
+                "connector refuses before settings, key or run-lock access");
+            try { _ = await ToolDispatcher.RunConnectorAsync(["--settings", missingSettings, "--key"],
+                default, (_, _, _) => gateCalls++); }
+            catch (ArgumentException) { }
+            Check(gateCalls == 1, "malformed connector arguments never call protected gate");
             await File.WriteAllBytesAsync(legacyFile, JsonSerializer.SerializeToUtf8Bytes(new HostSettings { McpServers = [unbound] }, CerebralJson.Options));
             var legacyRejected = false;
             try { await ToolDispatcher.RunConnectorAsync(["--settings", legacyFile, "--key", accessFile], default); }

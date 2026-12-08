@@ -37,7 +37,7 @@ public sealed partial class ModelRuntime
                 }
                 // Allocator counters are individually sampled; do not derive an atomic admission fence.
                 return Page(truncated || rows.Any(x => x.InstanceState == "unobserved") ? "partial" : "observed",
-                    truncated, !resourcePauseRequested, rows.AsReadOnly());
+                    truncated, !resourcePauseRequested && !modelResidencyTurn.OperationHeld, rows.AsReadOnly());
             }
         }
         finally { lifecycle.Release(); }

@@ -40,6 +40,23 @@ public static class MainCompletionStatusChecks
         Check(MainCompletionStatus.RunPhase(WorkflowStatus.Completed, false) == "Completed · ready for your next message",
             "Only the saved terminal success is labeled complete.");
 
+        var acceptedOwner = new object(); var acceptedBook = New(acceptedOwner);
+        acceptedBook.ArmSubmission(acceptedOwner, "chat", "accepted-run", 0);
+        var acceptedCall = Begin(acceptedBook, acceptedOwner, "accepted-run", revision: null);
+        Check(acceptedBook.ReplyReceived(acceptedCall) &&
+            acceptedBook.Current(acceptedOwner, "chat").Error is null,
+            "An accepted submission has neutral progress and no fabricated error mirror.");
+        var laterFailure = acceptedBook.Observe(acceptedOwner,
+            View("accepted-run", 1, "Failed", failed: true, error: "Saved workflow failed"));
+        Check(laterFailure.Error == "Saved workflow failed" && laterFailure.Progress == "Failed",
+            "A later saved failure latches after an accepted reply without an earlier error.");
+
+        var waitingOwner = new object(); var waitingBook = New(waitingOwner);
+        Failed(waitingBook, waitingOwner);
+        var waiting = waitingBook.Observe(waitingOwner, View("a", 2, MainCompletionStatus.RunPhase(WorkflowStatus.Waiting, false)));
+        Check(waiting.Progress == "Waiting" && waiting.Error == "earlier failure" &&
+            waiting.Caption.Contains("Previous error: earlier failure", StringComparison.Ordinal),
+            "Routine delegated waiting remains a distinct status while the real earlier failure stays available.");
         var owner = new object(); var book = New(owner);
         Failed(book, owner);
         var acceptedAnswer = Begin(book, owner, "a", "answer", 2);

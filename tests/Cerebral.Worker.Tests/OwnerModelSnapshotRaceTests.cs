@@ -21,7 +21,7 @@ public static class OwnerModelSnapshotRaceTests
     public static async Task<int> RunAsync(string fixtureRoot)
     {
         var parent = Path.GetFullPath(fixtureRoot);
-        var allowed = Path.GetFullPath(@"C:\Development\Pegasus-Cerebral\.tmp\core-10000000-0000-4000-8000-000000000001\snapshot-candidate");
+        var allowed = Path.GetFullPath(@"C:\CodexProjects\Pegasus Cerebral\.tmp\core-01a12d3a-d093-7f53-9f1d-6cb4d32aa18e\snapshot-candidate");
         if (!parent.StartsWith(allowed + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("Race fixtures must stay beneath the exact candidate.");
         var root = Path.Combine(parent, "owner-snapshot-races-" + Guid.NewGuid().ToString("N"));

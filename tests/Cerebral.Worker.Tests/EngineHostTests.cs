@@ -129,11 +129,11 @@ internal static class EngineHostTests
             await Task.Delay(50, ct);
         }
     }
-    internal static void Pack(string root, string slot, bool defaultEngine, string mode = "echo")
+    internal static void Pack(string root, string slot, bool defaultEngine, string mode = "echo", string? assetDirectory = null)
     {
         var path = Path.Combine(root, slot); Directory.CreateDirectory(path);
         var dll = defaultEngine ? "Cerebral.Engine.Default.dll" : "Cerebral.EngineFixture.dll";
-        File.Copy(Path.Combine(AppContext.BaseDirectory, "EngineFixtures", dll), Path.Combine(path, dll), true);
+        File.Copy(Path.Combine(assetDirectory ?? AppContext.BaseDirectory, "EngineFixtures", dll), Path.Combine(path, dll), true);
         var config = Encoding.UTF8.GetBytes("[settings]\nmode=" + mode + "\n");
         File.WriteAllBytes(Path.Combine(path, "engine-settings.ini"), config);
         string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();

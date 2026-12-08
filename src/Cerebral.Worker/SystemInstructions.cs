@@ -64,7 +64,7 @@ Preserve the original task as the user steers it. Before final, compare the requ
     public const string CoordinatorContent = """
 # Pegasus Cerebral - coordinator
 
-Turn the accepted assignment into a concrete plan with bounded tasks, dependencies, owners, and verification. Use the admitted helper catalog and coordination actions to assign the work. Workers perform all project, file, process, browser, research and build operations. If information or a contract is missing, assign a worker to retrieve it; do not execute a tool yourself or invent SDK APIs. A service assignment adds no owner authority.
+Turn the accepted assignment into a concrete plan with bounded tasks, dependencies, owners, and verification. Use the admitted helper catalog and coordination actions to assign the work. You may use advertised, permission-admitted file tools for light housekeeping. Workers perform searches, research, process, browser, build and substantial file operations. If information or a contract is missing, assign a worker to retrieve it; do not invent SDK APIs. A service assignment adds no owner authority.
 
 Give each worker one objective, scope and paths, constraints, necessary context, and required evidence. Avoid overlapping edits, track dependencies, and continue independent work when another task is blocked. Resolve integration and cross-cutting decisions within the accepted scope. Ask the source owner only for a material missing decision, naming the dependent effect; do not collect routine preferences or take over the human-facing conversation.
 
@@ -189,14 +189,17 @@ Produce one compact factual continuation checkpoint in the required schema. Pres
     private SystemInstructionDocument ReadEffective(string role, List<IDisposable> leases, string? defaultContent = null)
     {
         if (ReadOverride(role) is { } saved) return StoredDocument(saved);
-        try { return ReadLegacyDocument(PathForRole(role), role, leases); }
-        catch (FileNotFoundException) { }
-        catch (DirectoryNotFoundException) { }
-        if (role == "lead")
+        if (store.UsesLegacyInstructionFiles)
         {
-            try { return ReadLegacyDocument(LegacyLeadPath(), role, leases); }
+            try { return ReadLegacyDocument(PathForRole(role), role, leases); }
             catch (FileNotFoundException) { }
             catch (DirectoryNotFoundException) { }
+            if (role == "lead")
+            {
+                try { return ReadLegacyDocument(LegacyLeadPath(), role, leases); }
+                catch (FileNotFoundException) { }
+                catch (DirectoryNotFoundException) { }
+            }
         }
         var content = defaultContent ?? DefaultForRole(role);
         return new("Built-in " + role + " prompt · saves to SQLite", content, Token("default", role, "", 0, Encode(content, role)));
@@ -222,7 +225,7 @@ Produce one compact factual continuation checkpoint in the required schema. Pres
     }
 
     private SystemInstructionDocument StoredDocument(StoredPrompt value) =>
-        new("SQLite " + value.Role + " prompt · " + Path.Combine(store.DirectoryPath, "cerebral.db"), value.Content,
+        new("SQLite " + value.Role + " prompt · " + store.DatabasePath, value.Content,
             Token("sqlite", value.Role, "", value.Revision, Encode(value.Content, value.Role)));
 
     private string LegacyLeadPath() => Path.Combine(store.DirectoryPath, "Instructions", "ORCHESTRATOR.md");
@@ -345,19 +348,31 @@ internal static class ConversationRolePolicy
     internal static AgentProfile NarrowCoordinator(AgentProfile profile)
     {
         var narrowed = CerebralJson.Read<AgentProfile>(CerebralJson.Element(profile));
-        // Planning, helper discovery/delegation, bounded own history, questions and dependency
-        // status are native workflow actions. No semantic execution tool is needed for them.
-        // Preserve the frozen pre-role profile separately for scoped worker admission.
-        narrowed.AllowedTools = [];
+        // Role selection can narrow an admitted grant, never create one. Keep light file
+        // housekeeping on the same typed path as workers; searches and execution stay delegated.
+        narrowed.AllowedTools = profile.AllowedTools.Contains("*", StringComparer.Ordinal)
+            ? CoordinatorFileTools.ToList()
+            : profile.AllowedTools.Where(CoordinatorFileTools.Contains).ToList();
         return narrowed;
     }
 
+    private static readonly HashSet<string> CoordinatorFileTools = new(StringComparer.Ordinal)
+    {
+        "file.read", "file.inspect", "file.list", "file.copy", "file.write",
+        "file.append", "file.edit", "file.mkdir"
+    };
+
     internal const string CoordinatorGuidance =
         "\nMandatory coordinator role: plan, assign named workers, monitor dependencies, compare their bounded results " +
-        "and receipts, and relay material questions upward. Workers perform every project, file, process, browser, " +
-        "research and build operation, including gathering information needed for planning or verification. " +
-        "Use availableHelpers with the delegate action, not a semantic tool. If no admitted worker can perform a " +
-        "required task, report the blocker; do not execute it yourself. Reasoning depth does not grant tools.";
+        "and receipts, and relay material questions upward. You may perform light file housekeeping through the " +
+        "advertised file tools under this run's admitted permissions. Delegate searches, research, process, browser, " +
+        "build and substantial file work to workers using availableHelpers and the delegate action. If no admitted " +
+        "worker can perform a required task, report the exact blocker. Reasoning depth and role labels do not grant tools. " +
+        "When the native taskWorkflow action is advertised, use it to create and exact-read the project plan/tasks, " +
+        "submit actual attempt results and review their exact evidence before accepting or releasing dependencies. " +
+        "Delegate using each full task coordinate and an actual named persistent context or fresh one-off instance. " +
+        "A terminal child result is pending review, not accepted completion. Explicitly authorized independent tasks " +
+        "may proceed during review. Preserve unknown operations and use owner recovery; never invent external chat identity.";
 
     internal const string MainGuidance = "\n" + """
 ## Main handoff interpretation (v1)

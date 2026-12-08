@@ -21,9 +21,9 @@
     <ProjectReference Include="../../src/Cerebral.Desktop.Plugins/Cerebral.Desktop.Plugins.csproj" Private="false" />
     <ProjectReference Include="../../src/Cerebral.Speech/Cerebral.Speech.csproj" />
     <ProjectReference Include="../Cerebral.AiDictation.NativeHost/Cerebral.AiDictation.NativeHost.csproj" ReferenceOutputAssembly="false" />
-    <None Update="desktop-plugin.json" CopyToOutputDirectory="Never" />
-    <None Update="plugin-resources.json" CopyToOutputDirectory="Never" />
-    <None Update="THIRD-PARTY-NOTICES.md;Licensing/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
+    <None Update="desktop-plugin.json" CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="plugin-resources.json" CopyToOutputDirectory="Never" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="THIRD-PARTY-NOTICES.md;Licensing/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <InternalsVisibleTo Include="Cerebral.AiDictationPlugin.Tests" />
   </ItemGroup>
   <Target Name="CopyDesktopPluginManifest" AfterTargets="Build">
@@ -39,6 +39,15 @@
     <ItemGroup>
       <_DictationNativeHostFiles Include="$(_DictationNativeHostDir)Cerebral.AiDictation.NativeHost.exe;$(_DictationNativeHostDir)Cerebral.AiDictation.NativeHost.dll;$(_DictationNativeHostDir)Cerebral.AiDictation.NativeHost.runtimeconfig.json;$(_DictationNativeHostDir)Cerebral.AiDictation.NativeHost.deps.json" />
     </ItemGroup>
+    <Error Condition="!Exists('%(_DictationNativeHostFiles.Identity)')" Text="The AI Dictation native speech helper cohort is incomplete: %(_DictationNativeHostFiles.Identity)" />
     <Copy SourceFiles="@(_DictationNativeHostFiles)" DestinationFolder="$(TargetDir)NativeSpeech" SkipUnchangedFiles="true" />
+  </Target>
+  <Target Name="PublishPrivateNativeSpeechHelper" BeforeTargets="ComputeFilesToPublish" DependsOnTargets="CopyPrivateNativeSpeechHelper">
+    <ItemGroup>
+      <ResolvedFileToPublish Include="@(_DictationNativeHostFiles)">
+        <RelativePath>NativeSpeech/%(Filename)%(Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
   </Target>
 </Project>

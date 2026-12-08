@@ -486,7 +486,7 @@ public sealed partial class IntegratorWindow
     private Task ImportPackage() => ImportModelPackageCore(null);
     internal Task ImportModelPackage(string path) => ImportModelPackageCore(path);
 
-    private async Task ImportModelPackageCore(string? requestedPath)
+    private async Task<ModelRecord?> ImportModelPackageCore(string? requestedPath, InstallerPackageImport? installer = null)
     {
         string path;
         if (requestedPath is null)
@@ -498,18 +498,54 @@ public sealed partial class IntegratorWindow
                     var picker = new OpenFileDialog { Filter = "Cerebral model package|*.CerebralLLM;*.cerebral-model.zip", CheckFileExists = true };
                     if (picker.ShowDialog(f) == true) f.SetValue("path", picker.FileName);
                 });
-            if (form.ShowDialog() != true) return;
+            if (form.ShowDialog() != true) return null;
             path = form.Value("path");
         }
         else path = requestedPath;
+        if (installer is not null) await installer.RequireCurrent();
         path = Path.GetFullPath(path);
         if (!ModelPackageContract.IsPackagePath(path) || !File.Exists(path))
             throw new InvalidDataException($"Select an existing {ModelPackageContract.PrimaryExtension} package.");
-        var package = InspectModelPackage(path);
-        if (!Confirm($"Import {package.Model.Name}?\n\nPackage: {package.Package.Id} {package.Package.Version}\nSettings: {package.Package.SettingsMode}\nModel: {package.Model.Architecture} · {package.Model.Quantization}\nLicense: {package.Model.License ?? "See publisher metadata"}\nPackage size: {new FileInfo(path).Length / 1073741824d:N2} GiB\n\nWeights are stored in the package without recompression. The model will be copied into the configured repository and remain unloaded.")) return;
+        if (installer is not null) ScopedFilePolicy.RejectLinks(path);
+        await using var held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.Asynchronous);
+        string? sha256 = null;
+        if (installer is not null)
+        {
+            if (held.Length is < 1 or > 310_000_000_000L) throw new InvalidDataException("The model package exceeds the supported archive bound.");
+            sha256 = Convert.ToHexStringLower(await System.Security.Cryptography.SHA256.HashDataAsync(held, Lifetime.Token));
+            held.Position = 0;
+            await installer.RequireCurrent();
+        }
+        var package = InspectModelPackage(held);
+        var destination = installer is null ? "" : $"\nRepository: {installer.Destination}\nArchive SHA-256: {sha256}\n";
+        if (!Confirm($"Import {package.Model.Name}?\n\nPackage: {package.Package.Id} {package.Package.Version}\nSettings: {package.Package.SettingsMode}\nModel: {package.Model.Architecture} · {package.Model.Quantization}\nLicense: {package.Model.License ?? "See publisher metadata"}\nPackage size: {held.Length / 1073741824d:N2} GiB\n{destination}\nWeights are stored in the package without recompression. The model will be copied into the configured repository and remain unloaded.")) return null;
+        if (installer is not null)
+        {
+            await installer.RequireCurrent();
+            await installer.BeforeDispatch(package, sha256!);
+            await installer.RequireCurrent();
+        }
         SetStatus("Importing model package…");
-        await Command("models.package.import", new { path });
-        await RefreshModels(); SetStatus("Model package imported. The model is unloaded.");
+        var model = installer is null
+            ? await Get<ModelRecord>("models.package.import", new { path })
+            : await installer.Client.GetAsync<ModelRecord>("models.package.import", new
+            {
+                path, expectedSha256 = sha256,
+                expectedSettingsRevision = installer.SettingsRevision,
+                expectedModelDirectory = installer.Destination
+            }, cancellationToken: Lifetime.Token);
+        if (installer is not null)
+        {
+            installer.RecordResponse(model, sha256!, model.PackageId == package.Package.Id &&
+                model.PackageVersion == package.Package.Version && model.State == "unloaded");
+            await installer.RequireCurrent();
+            if (model.PackageId != package.Package.Id || model.PackageVersion != package.Package.Version || model.State != "unloaded")
+                throw new InvalidDataException("The original Worker returned an unconfirmed package registration. Inspect its outcome before another import.");
+            await installer.AfterDispatch(model, sha256!);
+        }
+        else await RefreshModels();
+        SetStatus("Model package imported. The model is unloaded.");
+        return model;
     }
     private async Task ExportPackage()
     {
@@ -530,15 +566,20 @@ public sealed partial class IntegratorWindow
         SetStatus("Model package exported to " + form.Value("path"));
     }
 
-    private static ModelPackage InspectModelPackage(string path)
+    private static ModelPackage InspectModelPackage(Stream source)
     {
-        using var archive = ZipFile.OpenRead(path);
+        using var archive = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
         if (archive.Entries.Count is < 2 or > 3 || archive.Entries.Count(x => x.FullName == ModelPackageContract.ManifestName) != 1)
             throw new InvalidDataException("A model package requires one manifest, weights, and at most one image projector.");
         var entry = archive.GetEntry(ModelPackageContract.ManifestName)!;
         if (entry.Length > 65_536) throw new InvalidDataException("Model package manifest exceeds 64 KiB.");
-        using var input = entry.Open(); using var buffer = new MemoryStream(); input.CopyTo(buffer);
-        if (buffer.Length > 65_536) throw new InvalidDataException("Expanded model package manifest exceeds 64 KiB.");
+        using var input = entry.Open(); using var buffer = new MemoryStream();
+        var chunk = new byte[4096]; int count;
+        while ((count = input.Read(chunk)) != 0)
+        {
+            if (buffer.Length + count > 65_536) throw new InvalidDataException("Expanded model package manifest exceeds 64 KiB.");
+            buffer.Write(chunk, 0, count);
+        }
         using var document = JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions { MaxDepth = 32 });
         if (document.RootElement.ValueKind != JsonValueKind.Object ||
             document.RootElement.EnumerateObject().GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Any(x => x.Count() != 1))

@@ -48,6 +48,14 @@ public static class InstalledWorkerRegistrationCommandTests
         await Reject(["manage", "register-owner-pipe", "--owner-sid", ownerSid,
                 "--confirmed-owner-sid", ownerSid, "--data", @"C:\Fixture\Data", "--silent", "true"],
             "accepts no other arguments", "Apply rejects undocumented generic deployment options.");
+        await Reject(["manage", "register-user-worker", "--owner-sid", ownerSid,
+                "--confirmed-owner-sid", differentSid, "--data", @"C:\Fixture\Data"],
+            "does not match the previewed owner", "Resident publication rejects another confirmed owner before protected-state access.");
+        await Reject(["manage", "inspect-user-worker", "--owner-sid", ownerSid],
+            "requires each documented option exactly once", "Resident preview requires its exact data argument.");
+        await Reject(["manage", "register-user-worker", "--owner-sid", ownerSid,
+                "--confirmed-owner-sid", ownerSid, "--data", @"C:\Fixture\Data", "--binding-id", new string('1', 32)],
+            "accepts no other arguments", "Caller-supplied resident binding identity is not an authority route.");
 
         Console.WriteLine(JsonSerializer.Serialize(new
         {

@@ -57,10 +57,43 @@ public static class WorkflowBudgetTests
             store.RecoverInterrupted(); timed = store.Get(timed.Id);
             Check(timed.ActiveMilliseconds == 1000 && timed.Effect!.State == WorkflowEffectState.Unknown,
                 "restart retains an interrupted operation's reservation and uncertain status");
-            timed = store.CompleteEffect(timed.Id, timed.Effect!.Id, receipt);
+            var timedEffectId = timed.Effect.Id;
+            var timedExecutions = handler.Calls;
+            var timedReconciliations = handler.Reconciliations;
+            handler.ReconciledOutcome = receipt;
+            timed = await runtime.ReconcileAsync(timed.Id);
+            Check(timed.Status == WorkflowStatus.Queued && timed.Effect is
+                    { Id: var recoveredId, State: WorkflowEffectState.Succeeded } && recoveredId == timedEffectId &&
+                timed.ActiveMilliseconds == 1000 && handler.Calls == timedExecutions &&
+                handler.Reconciliations == timedReconciliations + 1 &&
+                store.GetEffectResult(timed.Id, timedEffectId).State == WorkflowEffectState.Succeeded,
+                $"runtime receipt lookup retains the original uncertain reservation and effect without replay (active={timed.ActiveMilliseconds})");
+            handler.ReconciledOutcome = null;
             timed = await runtime.RunAsync(timed.Id);
             Check(timed.Status == WorkflowStatus.Waiting && handler.Calls == 3,
                 "reconciliation does not silently replenish an exhausted execution budget");
+
+            var confirmed = store.Submit(Submission("confirmed-time") with { ActiveTimeLimitSeconds = 2 });
+            confirmed = Prepare(store, definition, handler, confirmed.Id);
+            confirmed = store.DispatchEffect(confirmed.Id, confirmed.Revision, 1000, "budget:launch");
+            var confirmedEffectId = confirmed.Effect!.Id;
+            confirmed = store.CompleteEffect(confirmed.Id, confirmedEffectId,
+                new(WorkflowEffectState.Unknown, Error: "original outcome requires inspection"), 1200);
+            Check(confirmed.Status == WorkflowStatus.Waiting && confirmed.Effect?.State == WorkflowEffectState.Unknown &&
+                confirmed.ActiveMilliseconds == 1200,
+                "an uncertain original execution retains its measured overrun before receipt lookup");
+            var confirmedSteps = confirmed.Steps;
+            var confirmedExecutions = handler.Calls;
+            var confirmedReconciliations = handler.Reconciliations;
+            handler.ReconciledOutcome = receipt;
+            confirmed = await runtime.ReconcileConfirmedAsync(confirmed.Id, confirmed.Revision, confirmedEffectId);
+            Check(confirmed.Status == WorkflowStatus.Queued && confirmed.Effect is
+                    { Id: var settledId, State: WorkflowEffectState.Succeeded } && settledId == confirmedEffectId &&
+                confirmed.ActiveMilliseconds == 1200 && confirmed.Steps == confirmedSteps &&
+                handler.Calls == confirmedExecutions && handler.Reconciliations == confirmedReconciliations + 1 &&
+                store.GetEffectResult(confirmed.Id, confirmedEffectId).State == WorkflowEffectState.Succeeded,
+                $"fenced runtime receipt lookup retains the original overrun without a new effect or step (active={confirmed.ActiveMilliseconds})");
+            handler.ReconciledOutcome = null;
 
             var late = Prepare(store, definition, handler, store.Submit(Submission("late")).Id);
             late = store.DispatchEffect(late.Id, late.Revision, 1000, "budget:launch");
@@ -153,10 +186,14 @@ public static class WorkflowBudgetTests
     private sealed class FailingHandler : IWorkflowCommandHandler
     {
         public int Calls { get; private set; }
+        public int Reconciliations { get; private set; }
+        public WorkflowCommandResult? ReconciledOutcome { get; set; }
         public WorkflowCommandDescriptor Descriptor { get; } = new("budget:execute", 1, "Budget fixture", ObjectSchema, ObjectSchema, []);
         public string? GetFailureBudgetKey(WorkflowCommandContext context) => "budget:launch";
         public Task<WorkflowCommandResult> ExecuteAsync(WorkflowCommandContext context, CancellationToken cancellationToken)
         { Calls++; return Task.FromResult(new WorkflowCommandResult(WorkflowEffectState.Failed, Error: "fixture failure")); }
+        public Task<WorkflowCommandResult> ReconcileAsync(WorkflowCommandContext context, CancellationToken cancellationToken)
+        { Reconciliations++; return Task.FromResult(ReconciledOutcome ?? new(WorkflowEffectState.Unknown)); }
     }
     private sealed record Module(RepeatDefinition Definition, FailingHandler Handler) : IWorkflowModule
     {

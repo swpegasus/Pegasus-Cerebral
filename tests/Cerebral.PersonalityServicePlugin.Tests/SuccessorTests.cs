@@ -328,11 +328,11 @@ internal static class SuccessorTests
                 row.GetProperty("sha256").GetString() == PersonalityContract.Digest(PersonalityContract.Utf8.GetBytes(template.Text)),
                 template.Name + " catalog pin uses its exact per-definition revision and body hash");
             PersonalityContract.ValidatePreset(PersonalityContract.Preset("character-validation", template.Name, 1, template.Text));
-            var effectiveText = template.Text + "\n" + Cerebral.PersonalityPlugin.PersonalityTemplates.BluntModeText;
+            var templateEffectiveText = template.Text + "\n" + Cerebral.PersonalityPlugin.PersonalityTemplates.BluntModeText;
             var effective = new PersonalityEffectiveSource(new("packaged", template.PackageKey, template.Revision,
                 PersonalityContract.Digest(PersonalityContract.Utf8.GetBytes(template.Text))), PersonalityChatContract.BluntPin,
                 template.Text, Cerebral.PersonalityPlugin.PersonalityTemplates.BluntModeText,
-                PersonalityContract.Digest(PersonalityContract.Utf8.GetBytes(effectiveText)));
+                PersonalityContract.Digest(PersonalityContract.Utf8.GetBytes(templateEffectiveText)));
             PersonalityChatContract.ValidateSource(effective);
             check(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(PersonalityChatContract.Resolution(effective), PersonalityContract.Json).Length <= 2048,
                 template.Name + " exact base plus mode serializes within unchanged provider budget");

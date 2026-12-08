@@ -1,3 +1,4 @@
+using Cerebral.Engine.Workflows;
 using System.Text;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Workflows;
@@ -12,9 +13,10 @@ public sealed partial class WorkflowStore
         ArgumentNullException.ThrowIfNull(request);
         Identifier(request.RequestId, nameof(request.RequestId)); Identifier(request.RunId, nameof(request.RunId));
         ValidateSteeringText(request.Text, true); ValidateSteeringText(request.AssignmentText, false);
-        return journal.Transact((connection, transaction) =>
+        return AdmissionTransact((connection, transaction) =>
         {
             var run = Required(connection, transaction, request.RunId);
+            GuardMutation(connection, transaction, run);
             if (run.PreparedInterventions?.Any(x => x.RequestId == request.RequestId) == true)
                 throw Conflict("Steering request ID already belongs to a prepared-effect intervention.");
             var prior = run.Steering.SingleOrDefault(x => x.RequestId == request.RequestId);

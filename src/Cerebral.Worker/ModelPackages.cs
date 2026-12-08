@@ -6,10 +6,31 @@ namespace Cerebral.Worker;
 
 public sealed partial class CommandDispatcher
 {
-    private async Task<ModelRecord> ImportPackageAsync(string source, CancellationToken ct)
+    private static readonly WorkerWorkflows.OperationDescriptor ModelPackageImportOperation = new(
+        "models.package.import", 1,
+        "Import a reviewed CerebralLLM package as an unloaded model. Optional expectedSha256 pins archive bytes; expectedSettingsRevision and expectedModelDirectory together pin the reviewed repository. Omitted pins preserve legacy path-only compatibility.",
+        CerebralJson.Element(new
+        {
+            type = "object", additionalProperties = false, required = new[] { "path" },
+            properties = new
+            {
+                path = new { type = "string", minLength = 1, maxLength = 32768 },
+                expectedSha256 = new { type = "string", pattern = "^[0-9a-f]{64}$", minLength = 64, maxLength = 64 },
+                expectedSettingsRevision = new { type = "integer", minimum = 0, maximum = int.MaxValue },
+                expectedModelDirectory = new { type = "string", minLength = 1, maxLength = 32768 }
+            },
+            dependentRequired = new Dictionary<string, string[]>
+            {
+                ["expectedSettingsRevision"] = ["expectedModelDirectory"],
+                ["expectedModelDirectory"] = ["expectedSettingsRevision"]
+            }
+        })) { RequiredCapabilities = ["administration"] };
+
+    private async Task<ModelRecord> ImportPackageAsync(string source, CancellationToken ct, string? expectedSha256 = null,
+        ModelPackageImportIntegrity.RepositoryPin? repositoryPin = null)
     {
-        if (!Path.IsPathFullyQualified(source)) throw new ArgumentException("Use an absolute package path on the service machine.");
-        using var archive = ZipFile.OpenRead(source);
+        if (repositoryPin is not null) _ = CaptureImportRepository(configuration.Get(), repositoryPin);
+        using var archive = await ModelPackageImportIntegrity.OpenAsync(source, expectedSha256, ct).ConfigureAwait(false);
         if (archive.Entries.Count is < 2 or > 3 || archive.Entries.Count(x => x.FullName == "manifest.json") != 1)
             throw new InvalidDataException("A model package requires a single manifest and at most two component files.");
         var metadata = archive.GetEntry("manifest.json")!;
@@ -57,10 +78,15 @@ public sealed partial class CommandDispatcher
         {
             var manifest = CerebralJson.Element(package.Model);
             var model = NewModel(manifest, "");
-            model.Path = ModelDestination(model.Id + ".gguf");
+            // This is the acceptance boundary after every resource/hash wait and before any
+            // destination effect. Later settings saves cannot redirect this accepted import.
+            // Legacy callers select the current repository here without claiming reviewed pins.
+            var repository = CaptureImportRepository(configuration.Get(), repositoryPin);
+            ct.ThrowIfCancellationRequested();
+            model.Path = ModelDestination(model.Id + ".gguf", repository);
             if (projector is not null)
             {
-                var destination = ModelDestination(model.Id + ".projector.gguf");
+                var destination = ModelDestination(model.Id + ".projector.gguf", repository);
                 await using var component = projector.Open();
                 await ReceiveFileAsync(component, destination, projector.Length, ct);
                 componentPath = destination;
@@ -88,6 +114,15 @@ public sealed partial class CommandDispatcher
             }
             finally { modelFiles.Release(); }
         }
+    }
+
+    private static string CaptureImportRepository(HostSettings settings, ModelPackageImportIntegrity.RepositoryPin? expected)
+    {
+        var directory = ModelPackageImportIntegrity.NormalizeRepository(settings.ModelDirectory);
+        if (expected is not null && (settings.Revision != expected.SettingsRevision ||
+            !directory.Equals(expected.ModelDirectory, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)))
+            throw new InvalidOperationException("Reviewed model repository or settings changed. Review the model setup again; no model import was started.");
+        return directory;
     }
 
     private async Task<object> ExportPackageAsync(string id, string destination, string settingsMode, CancellationToken ct)

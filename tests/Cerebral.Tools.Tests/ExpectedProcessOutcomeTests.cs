@@ -23,9 +23,31 @@ internal static class ExpectedProcessOutcomeTests
     }
     private static JsonElement Json(string text) { using var doc = JsonDocument.Parse(text); return doc.RootElement.Clone(); }
 
-    public static async Task<object> RunAsync(string root, string baselineToolsPath)
+    private static IDisposable UseUtf8ConsoleOutput()
+    {
+        var previous = Console.OutputEncoding;
+        Console.OutputEncoding = new UTF8Encoding(false, true);
+        return new OutputEncodingScope(previous);
+    }
+
+    private sealed class OutputEncodingScope(Encoding previous) : IDisposable
+    {
+        public void Dispose() => Console.OutputEncoding = previous;
+    }
+
+    public static Task<object> RunAsync(string root, string baselineToolsPath)
+    {
+        if (string.IsNullOrWhiteSpace(baselineToolsPath))
+            throw new ArgumentException("The exact accepted Tools payload is required.", nameof(baselineToolsPath));
+        return RunCoreAsync(root, baselineToolsPath);
+    }
+
+    public static Task<object> RunCurrentAsync(string root) => RunCoreAsync(root, baselineToolsPath: null);
+
+    private static async Task<object> RunCoreAsync(string root, string? baselineToolsPath)
     {
         if (!Path.IsPathFullyQualified(root) || Directory.Exists(root)) throw new ArgumentException("A fresh absolute scratch root is required.");
+        using var outputEncoding = UseUtf8ConsoleOutput();
         Directory.CreateDirectory(root);
         var settings = new HostSettings { Executables = [new() { Id = "dotnet", Path = DotnetPath }] };
         var profile = new AgentProfile { Id = "owned-process-fixture", AllowedTools = ["process.run"],
@@ -51,11 +73,34 @@ internal static class ExpectedProcessOutcomeTests
         void Completed(ToolResult result, int actual, bool success, string label)
         {
             using var content = JsonDocument.Parse(result.Content);
-            Check(result.Success == success && result.EffectiveOutcome == (success ? ToolExecutionOutcome.Succeeded : ToolExecutionOutcome.Failed) &&
-                result.Evidence is { ProviderId: "cerebral.process", State: "completed", RequestId: null, JobId: null } &&
+            var matches = result.Success == success && result.EffectiveOutcome == (success ? ToolExecutionOutcome.Succeeded : ToolExecutionOutcome.Failed) &&
+                result.Evidence is { ProviderId: "cerebral.process", State: "completed", RequestId: "owned-effect", JobId: null } &&
                 result.Evidence.ExitCode == actual && content.RootElement.GetProperty("exitCode").GetInt32() == actual &&
                 content.RootElement.GetProperty("stdout").GetString() == "owned stdout Ω\n" &&
-                content.RootElement.GetProperty("stderr").GetString() == "owned stderr λ\n", label);
+                content.RootElement.GetProperty("stderr").GetString() == "owned stderr λ\n";
+            if (!matches)
+            {
+                string? TextField(string name) => content.RootElement.ValueKind == JsonValueKind.Object &&
+                    content.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString() : null;
+                int? ExitField() => content.RootElement.ValueKind == JsonValueKind.Object &&
+                    content.RootElement.TryGetProperty("exitCode", out var value) &&
+                    value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var code) ? code : null;
+                var stdout = TextField("stdout");
+                var stderr = TextField("stderr");
+                Console.Error.WriteLine($"Owned process diagnostic: success={result.Success}; outcome={result.EffectiveOutcome}; " +
+                    $"providerMatch={result.Evidence?.ProviderId == "cerebral.process"}; stateMatch={result.Evidence?.State == "completed"}; " +
+                    $"requestMatch={result.Evidence?.RequestId == "owned-effect"}; jobNull={result.Evidence?.JobId is null}; " +
+                    $"evidenceExit={result.Evidence?.ExitCode?.ToString(CultureInfo.InvariantCulture) ?? "missing"}; " +
+                    $"contentExit={ExitField()?.ToString(CultureInfo.InvariantCulture) ?? "missing"}; " +
+                    $"stdoutLength={stdout?.Length.ToString(CultureInfo.InvariantCulture) ?? "missing"}; " +
+                    $"stdoutKnown={stdout == "owned stdout Ω\n"}; stdoutCR={stdout?.Count(c => c == '\r') ?? 0}; " +
+                    $"stdoutLF={stdout?.Count(c => c == '\n') ?? 0}; stdoutOmega={stdout?.Contains('Ω') ?? false}; " +
+                    $"stderrLength={stderr?.Length.ToString(CultureInfo.InvariantCulture) ?? "missing"}; " +
+                    $"stderrKnown={stderr == "owned stderr λ\n"}; stderrCR={stderr?.Count(c => c == '\r') ?? 0}; " +
+                    $"stderrLF={stderr?.Count(c => c == '\n') ?? 0}; stderrLambda={stderr?.Contains('λ') ?? false}");
+            }
+            Check(matches, label);
         }
         var omittedZero = await dispatcher.ExecuteAsync(Call(0), context, default);
         var explicitZero = await dispatcher.ExecuteAsync(Call(0, 0), context, default);
@@ -72,29 +117,36 @@ internal static class ExpectedProcessOutcomeTests
         Completed(await dispatcher.ExecuteAsync(Call(2, 1), context, default), 2, false, "unexpected two fails when one was required");
         Completed(await dispatcher.ExecuteAsync(Call(255, 255), context, default), 255, true, "upper bound 255 is an exact actual child expectation");
 
-        // Compare against the immutable accepted Tools payload, sharing only already-loaded Core DTOs.
-        const string baselineHash = "4a02e5235a9d9f976594c22438dbbcbc997d8184fe682069931129140258cd22";
-        Check(Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(baselineToolsPath))).ToLowerInvariant() == baselineHash,
-            "default compatibility baseline is the exact previously accepted Tools payload");
-        var baselineContext = new AssemblyLoadContext("expected-process-baseline", isCollectible: true);
-        try
+        if (baselineToolsPath is not null)
         {
-            var baselineAssembly = baselineContext.LoadFromAssemblyPath(baselineToolsPath);
-            var baseline = (IToolDispatcher)Activator.CreateInstance(baselineAssembly.GetType("Cerebral.Tools.ToolDispatcher")!,
-                new object?[] { (Func<HostSettings>)(() => settings), null, Path.Combine(root, "baseline-state") })!;
+            // Only the historical selector compares against the immutable accepted Tools payload.
+            const string baselineHash = "4a02e5235a9d9f976594c22438dbbcbc997d8184fe682069931129140258cd22";
+            Check(Convert.ToHexString(SHA256.HashData(await File.ReadAllBytesAsync(baselineToolsPath))).ToLowerInvariant() == baselineHash,
+                "default compatibility baseline is the exact previously accepted Tools payload");
+            var baselineContext = new AssemblyLoadContext("expected-process-baseline", isCollectible: true);
             try
             {
-                foreach (var code in new[] { 0, 1 })
+                var baselineAssembly = baselineContext.LoadFromAssemblyPath(baselineToolsPath);
+                var baseline = (IToolDispatcher)Activator.CreateInstance(baselineAssembly.GetType("Cerebral.Tools.ToolDispatcher")!,
+                    new object?[] { (Func<HostSettings>)(() => settings), null, Path.Combine(root, "baseline-state") })!;
+                try
                 {
-                    var old = await baseline.ExecuteAsync(Call(code), context, default);
-                    var current = code == 0 ? omittedZero : omittedOne;
-                    Check(CerebralJson.Element(old).GetRawText() == CerebralJson.Element(current).GetRawText(),
-                        "omitted expectation is byte-identical to accepted Tools at actual exit " + code);
+                    foreach (var code in new[] { 0, 1 })
+                    {
+                        var old = await baseline.ExecuteAsync(Call(code), context, default);
+                        var current = code == 0 ? omittedZero : omittedOne;
+                        var historicalShape = current with { Evidence = current.Evidence! with { RequestId = null } };
+                        Check(CerebralJson.Element(old).GetRawText() == CerebralJson.Element(historicalShape).GetRawText(),
+                            "omitted expectation changes only the new host effect correlation at actual exit " + code);
+                    }
                 }
+                finally { await ((IAsyncDisposable)baseline).DisposeAsync(); }
             }
-            finally { await ((IAsyncDisposable)baseline).DisposeAsync(); }
+            finally { baselineContext.Unload(); }
         }
-        finally { baselineContext.Unload(); }
+        var noEffect = await dispatcher.ExecuteAsync(Call(0), context with { EffectId = null }, default);
+        Check(noEffect.Evidence is { ProviderId: "cerebral.process", State: "completed", RequestId: null,
+            JobId: null, ExitCode: 0 }, "direct process calls without a host effect retain null correlation");
 
         var invalid = new[] { "-1", "256", "2147483648", "1.0", "1e0", "\"1\"", "true", "null", "[]", "{}" };
         var before = Starts();
@@ -116,7 +168,8 @@ internal static class ExpectedProcessOutcomeTests
                 "pre-start cancellation cannot become expected success");
         }
         var timeoutResult = await dispatcher.ExecuteAsync(Call(1, 1, delay: 10000, timeout: 1), context, default);
-        Check(!timeoutResult.Success && timeoutResult.Evidence is { Outcome: ToolExecutionOutcome.Unknown, ExitCode: null },
+        Check(!timeoutResult.Success && timeoutResult.Evidence is { Outcome: ToolExecutionOutcome.Unknown,
+            ProviderId: "cerebral.process", RequestId: "owned-effect", JobId: null, ExitCode: null },
             "timeout after dispatch retains unknown rather than expected success");
         before = Starts();
         using (var cancelAfterStart = new CancellationTokenSource())
@@ -126,13 +179,15 @@ internal static class ExpectedProcessOutcomeTests
             Check(Starts() == before + 1, "cancellation fixture proves exactly one real child started");
             cancelAfterStart.Cancel();
             var result = await task;
-            Check(!result.Success && result.Evidence is { Outcome: ToolExecutionOutcome.Unknown, ExitCode: null } && Starts() == before + 1,
+            Check(!result.Success && result.Evidence is { Outcome: ToolExecutionOutcome.Unknown,
+                ProviderId: "cerebral.process", RequestId: "owned-effect", JobId: null, ExitCode: null } && Starts() == before + 1,
                 "post-start cancellation preserves unknown and never replays the process");
         }
         settings.Executables.Add(new() { Id = "unstartable", Path = Path.Combine(root, "absent-executable.exe") });
         var unstartable = Call(1, 1).Arguments.GetRawText().Replace("\"dotnet\"", "\"unstartable\"", StringComparison.Ordinal);
         var startFailure = await dispatcher.ExecuteAsync(new("process.run", Json(unstartable)), context, default);
-        Check(!startFailure.Success && startFailure.Evidence is { Outcome: ToolExecutionOutcome.Unknown, ExitCode: null } && Starts() == before + 1,
+        Check(!startFailure.Success && startFailure.Evidence is { Outcome: ToolExecutionOutcome.Unknown,
+            ProviderId: "cerebral.process", RequestId: "owned-effect", JobId: null, ExitCode: null } && Starts() == before + 1,
             "an attempted native start setup failure is unknown with no invented child exit");
         var largeResult = await dispatcher.ExecuteAsync(Call(1, 1, large: true), context, default);
         Check(largeResult.Truncated && largeResult.Evidence is { Outcome: ToolExecutionOutcome.Succeeded, ExitCode: 1, State: "completed" } &&
@@ -188,6 +243,7 @@ internal static class ExpectedProcessOutcomeTests
 
     public static async Task<int> ChildAsync(string[] args)
     {
+        using var outputEncoding = UseUtf8ConsoleOutput();
         var code = int.Parse(args[1], CultureInfo.InvariantCulture);
         await File.AppendAllTextAsync(args[2], "started\n");
         await Task.Delay(int.Parse(args[3], CultureInfo.InvariantCulture));

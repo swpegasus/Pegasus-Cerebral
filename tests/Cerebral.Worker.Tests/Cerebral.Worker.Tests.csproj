@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup><Compile Include="../../src/Cerebral.Core/CanonicalLocalPathValidation.cs" Link="Shared/CanonicalLocalPathValidation.cs" /></ItemGroup>
   <ItemGroup><ProjectReference Include="../../src/Cerebral.Worker/Cerebral.Worker.csproj" /><ProjectReference Include="../../src/Cerebral.Books/Cerebral.Books.csproj" Condition="'$(CerebralIncludeBooks)' == 'true'" /><ProjectReference Include="../../src/Cerebral.Programming/Cerebral.Programming.csproj" /><ProjectReference Include="../../examples/Cerebral.ReviewPlugin/Cerebral.ReviewPlugin.csproj" /><FrameworkReference Include="Microsoft.AspNetCore.App" /></ItemGroup>
   <PropertyGroup Condition="'$(CerebralIncludeBooks)' == 'true'">
     <DefineConstants>$(DefineConstants);CEREBRAL_BOOKS</DefineConstants>
@@ -7,11 +8,257 @@
   <ItemGroup Condition="'$(CerebralIncludeBooks)' != 'true'">
     <Compile Remove="BookWorkflowRepairTests.cs;BookWorkflowReviewTests.cs;BooksCanonDecisionWorkflowTests.cs;BooksChapterRepairWorkflowTests.cs;BooksChapterWorkflowTests.cs;BooksContextProviderWorkflowTests.cs;BooksDuplicateFeedbackTests.cs;BooksProfileSettingsPolicyTests.cs;BooksWorkflowOutputTests.cs;BooksWorkflowWriteTests.cs;BooksServicePluginTests.cs" />
   </ItemGroup>
-  <ItemGroup><ProjectReference Include="../Cerebral.EngineFixture/Cerebral.EngineFixture.csproj" ReferenceOutputAssembly="false" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../Cerebral.EngineFixture/Cerebral.EngineFixture.csproj" ReferenceOutputAssembly="false" /><ProjectReference Include="../Cerebral.ServicePluginFixture/Cerebral.ServicePluginFixture.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../Cerebral.FeatureContinuationFixture/Cerebral.FeatureContinuationFixture.csproj" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../examples/Cerebral.PlanningPlugin/Service/Cerebral.PlanningPlugin.Service.csproj" ReferenceOutputAssembly="false" Private="false" />
+  </ItemGroup>
+  <Target Name="CopyInitialPlanningServiceFixture" AfterTargets="Build">
+    <MSBuild Projects="../../examples/Cerebral.PlanningPlugin/Service/Cerebral.PlanningPlugin.Service.csproj" Targets="GetTargetPath" Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework);RuntimeIdentifier=">
+      <Output TaskParameter="TargetOutputs" ItemName="_InitialPlanningServiceFixture" />
+    </MSBuild>
+    <Copy SourceFiles="@(_InitialPlanningServiceFixture)" DestinationFolder="$(TargetDir)PlanningServiceFixture" />
+    <Copy SourceFiles="../../examples/Cerebral.PlanningPlugin/Service/service-plugin.json" DestinationFolder="$(TargetDir)PlanningServiceFixture" />
+  </Target>
   <Target Name="CopyEngineHostFixtures" AfterTargets="Build">
-    <MSBuild Projects="../../src/Cerebral.Engine.Default/Cerebral.Engine.Default.csproj;../Cerebral.EngineFixture/Cerebral.EngineFixture.csproj" Targets="GetTargetPath" Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework)">
+    <MSBuild Projects="../../src/Cerebral.Engine.Default/Cerebral.Engine.Default.csproj;../Cerebral.EngineFixture/Cerebral.EngineFixture.csproj" Targets="GetTargetPath" Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework);RuntimeIdentifier=">
       <Output TaskParameter="TargetOutputs" ItemName="_HostEngineFixtures" />
     </MSBuild>
     <Copy SourceFiles="@(_HostEngineFixtures)" DestinationFolder="$(TargetDir)EngineFixtures" />
+  </Target>
+  <!-- Reuse the referenced Worker's generated profile; the default loader binds
+       test dependencies from this appbase, so a different profile root refuses. -->
+  <Target Name="CopyServiceOwnedDatabaseProviderProfile" AfterTargets="Build"
+          Condition="'$(DesignTimeBuild)' != 'true' And ('$(RuntimeIdentifier)' == 'win-x64' Or ('$(RuntimeIdentifier)' == '' And '$(NETCoreSdkRuntimeIdentifier)' == 'win-x64'))">
+    <MSBuild Projects="../../src/Cerebral.Worker/Cerebral.Worker.csproj" Targets="GetTargetPath" Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework);RuntimeIdentifier=$(RuntimeIdentifier)">
+      <Output TaskParameter="TargetOutputs" ItemName="_ServiceOwnedDatabaseWorkerTarget" />
+    </MSBuild>
+    <Error Condition="'@(_ServiceOwnedDatabaseWorkerTarget->Count())' != '1'" Text="The referenced Worker must have exactly one target path for the owned database profile." />
+    <ItemGroup>
+      <_ServiceOwnedDatabaseWorkerProfile Include="@(_ServiceOwnedDatabaseWorkerTarget->'%(RootDir)%(Directory)sqlite-provider.v1.json')" />
+    </ItemGroup>
+    <Error Condition="!Exists('@(_ServiceOwnedDatabaseWorkerProfile)')" Text="The referenced Worker's generated owned database profile is required." />
+    <Copy SourceFiles="@(_ServiceOwnedDatabaseWorkerProfile)" DestinationFiles="$(TargetDir)sqlite-provider.v1.json" />
+  </Target>
+  <!-- Read-only validation of this fixed test stage; no plugin/provider code is loaded. -->
+  <UsingTask TaskName="ValidateProgrammingOwnedFixtureStage" TaskFactory="RoslynCodeTaskFactory"
+             AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <StageDirectory ParameterType="System.String" Required="true" />
+      <CurrentFiles ParameterType="Microsoft.Build.Framework.ITaskItem[]" Required="true" />
+      <MatchesExisting ParameterType="System.Boolean" Output="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System" /><Using Namespace="System.IO" />
+      <Using Namespace="System.Collections.Generic" /><Using Namespace="System.Security.Cryptography" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        MatchesExisting = false;
+        var held = new List<FileStream>();
+        var valid = false; var matches = false; var failureCode = "io-or-shape-unverified";
+        Action<string> refuse = code => { failureCode = code; throw new InvalidOperationException(); };
+        var names = new[] {
+          "Cerebral.Programming.dll", "Cerebral.Programming.deps.json",
+          "Microsoft.CodeAnalysis.dll", "Microsoft.CodeAnalysis.CSharp.dll",
+          "service-plugin.json", "database-resources.v1.json", "database-json-stream.v1.json",
+          "database-inventory.v1.json", "ThirdPartyNotices/Roslyn-LICENSE.txt",
+          "ThirdPartyNotices/Roslyn-ThirdPartyNotices.rtf"
+        };
+        var allowed = new HashSet<string>(names, StringComparer.Ordinal);
+        var expected = new Dictionary<string, Tuple<long, string>>(StringComparer.Ordinal);
+        // Missing ancestors are allowed only for the fresh path. Every existing
+        // entry/ancestor is checked without recursively following a directory.
+        Action<string, bool, bool> plainPath = (value, fileLeaf, allowMissing) => {
+          var cursor = Path.GetFullPath(value); var first = true; var depth = 0;
+          while (!String.IsNullOrEmpty(cursor)) {
+            if (++depth > 128) refuse("ancestor-bound");
+            try {
+              var attributes = File.GetAttributes(cursor);
+              if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0) refuse("reparse-or-device-path");
+              if ((!first || !fileLeaf) && (attributes & FileAttributes.Directory) == 0) refuse("non-directory-ancestor");
+            } catch (FileNotFoundException) { if (!allowMissing) refuse("missing-required-path"); }
+              catch (DirectoryNotFoundException) { if (!allowMissing) refuse("missing-required-path"); }
+            first = false; cursor = Path.GetDirectoryName(cursor);
+          }
+        };
+        Func<FileStream, string> hash = input => {
+          input.Position = 0;
+          using (var algorithm = SHA256.Create())
+            return BitConverter.ToString(algorithm.ComputeHash(input)).Replace("-", "");
+        };
+        try {
+          // The inline task has an older Path reference surface. Keep the lexical
+          // fully-qualified gate before GetFullPath; rooted alone is insufficient.
+          var fullyQualifiedStage = false;
+          if (!String.IsNullOrEmpty(StageDirectory)) {
+            if (Path.DirectorySeparatorChar == '\\') {
+              var firstSeparator = StageDirectory[0] == '\\' || StageDirectory[0] == '/';
+              fullyQualifiedStage = firstSeparator
+                ? StageDirectory.Length >= 2 && (StageDirectory[1] == '?' || StageDirectory[1] == '\\' || StageDirectory[1] == '/')
+                : StageDirectory.Length >= 3 &&
+                  ((StageDirectory[0] >= 'A' && StageDirectory[0] <= 'Z') || (StageDirectory[0] >= 'a' && StageDirectory[0] <= 'z')) &&
+                  StageDirectory[1] == ':' && (StageDirectory[2] == '\\' || StageDirectory[2] == '/');
+            } else fullyQualifiedStage = StageDirectory[0] == Path.DirectorySeparatorChar;
+          }
+          if (!fullyQualifiedStage || CurrentFiles == null || CurrentFiles.Length != names.Length)
+            refuse("fixed-input-shape");
+          var stage = Path.GetFullPath(StageDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+          if (stage == Path.GetPathRoot(stage)) refuse("unsupported-stage-root");
+          // Current resolved/emitted hashes were checked by the calling target.
+          // Re-open those exact files read-only and retain them through validation.
+          foreach (var item in CurrentFiles) {
+            var relative = item.GetMetadata("PackageRelative");
+            var digest = item.GetMetadata("FileHash");
+            if (!allowed.Contains(relative) || expected.ContainsKey(relative) || digest.Length != 64 ||
+                !String.Equals(digest, item.GetMetadata("ExpectedSha"), StringComparison.OrdinalIgnoreCase))
+              refuse("current-membership-or-hash");
+            for (var digit = 0; digit < digest.Length; digit++)
+              if (!Uri.IsHexDigit(digest[digit])) refuse("current-hash-shape");
+            var source = Path.GetFullPath(item.ItemSpec); plainPath(source, true, false);
+            var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read); held.Add(input);
+            if (!String.Equals(hash(input), digest, StringComparison.OrdinalIgnoreCase)) refuse("current-input-changed");
+            expected.Add(relative, Tuple.Create(input.Length, digest));
+          }
+          plainPath(stage, false, true);
+          var present = false;
+          try {
+            var attributes = File.GetAttributes(stage); present = true;
+            if ((attributes & FileAttributes.ReparsePoint) != 0 || (attributes & FileAttributes.Directory) == 0)
+              refuse("unsupported-stage-entry");
+          } catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+          if (present) {
+            Action shape = () => {
+              plainPath(stage, false, false);
+              var seen = new HashSet<string>(StringComparer.Ordinal); var notices = false; var nodes = 0;
+              foreach (var entry in Directory.EnumerateFileSystemEntries(stage)) {
+                if (++nodes > names.Length + 1) refuse("stage-node-bound");
+                var name = Path.GetFileName(entry); var attributes = File.GetAttributes(entry);
+                if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0) refuse("unsupported-stage-entry");
+                if ((attributes & FileAttributes.Directory) != 0) {
+                  if (name != "ThirdPartyNotices" || notices) refuse("unexpected-stage-directory");
+                  notices = true; plainPath(entry, false, false);
+                  foreach (var child in Directory.EnumerateFileSystemEntries(entry)) {
+                    if (++nodes > names.Length + 1) refuse("stage-node-bound");
+                    var childAttributes = File.GetAttributes(child);
+                    if ((childAttributes & (FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device)) != 0)
+                      refuse("unsupported-notice-entry");
+                    var relative = "ThirdPartyNotices/" + Path.GetFileName(child);
+                    if (!allowed.Contains(relative) || !seen.Add(relative)) refuse("unexpected-stage-file");
+                  }
+                } else if (!allowed.Contains(name) || !seen.Add(name)) refuse("unexpected-stage-file");
+              }
+              if (!notices || seen.Count != names.Length) refuse("incomplete-stage");
+            };
+            shape();
+            foreach (var name in names) {
+              var file = Path.GetFullPath(Path.Combine(stage, name.Replace('/', Path.DirectorySeparatorChar)));
+              if (!file.StartsWith(stage + Path.DirectorySeparatorChar, StringComparison.Ordinal)) refuse("stage-path-escape");
+              plainPath(file, true, false);
+              var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read); held.Add(input);
+              var row = expected[name];
+              if (input.Length != row.Item1 || !String.Equals(hash(input), row.Item2, StringComparison.OrdinalIgnoreCase) || input.Length != row.Item1)
+                refuse("stage-bytes-differ");
+            }
+            // With all twenty original files still held, recheck the bounded
+            // namespace and plain ancestors before accepting a read-only match.
+            shape();
+            foreach (var item in CurrentFiles) plainPath(item.ItemSpec, true, false);
+            matches = true;
+          }
+          valid = true;
+        } catch (Exception) {
+          Log.LogError("Programming owned fixture stage refused (" + failureCode + "); preserve the existing stage and inputs.");
+        } finally {
+          for (var index = held.Count - 1; index >= 0; index--) {
+            try {
+              held[index].Dispose();
+              if (held[index].CanRead) throw new IOException();
+            } catch (Exception) {
+              valid = false;
+              Log.LogError("Programming owned fixture read-only stream release was not verified.");
+            }
+          }
+        }
+        MatchesExisting = valid && matches;
+        return valid;
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <!-- Fixed cold Programming fixture only. It is not a core/plugin publication path. -->
+  <Target Name="CopyProgrammingOwnedServiceFixture" AfterTargets="Build" DependsOnTargets="ResolveReferences"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <MSBuild Projects="../../src/Cerebral.Programming/Cerebral.Programming.csproj" Targets="GetTargetPath"
+             Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework);RuntimeIdentifier=$(RuntimeIdentifier)">
+      <Output TaskParameter="TargetOutputs" ItemName="_ProgrammingFixtureTarget" />
+    </MSBuild>
+    <MSBuild Projects="../../src/Cerebral.Programming/Cerebral.Programming.csproj" Targets="GetCopyToOutputDirectoryItems"
+             Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework);RuntimeIdentifier=$(RuntimeIdentifier)">
+      <Output TaskParameter="TargetOutputs" ItemName="_ProgrammingFixtureContent" />
+    </MSBuild>
+    <Error Condition="'@(_ProgrammingFixtureTarget->Count())' != '1'" Text="Programming fixture requires exactly one current project target." />
+    <PropertyGroup>
+      <_ProgrammingFixtureOutput>@(_ProgrammingFixtureTarget->'%(RootDir)%(Directory)')</_ProgrammingFixtureOutput>
+      <_ProgrammingFixtureStage>$(TargetDir)Cerebral.Worker/ProgrammingOwnedFixture/Plugins/Service/pegasus.programming/</_ProgrammingFixtureStage>
+    </PropertyGroup>
+    <!-- Select actual resolved references, never a bin-directory DLL glob. -->
+    <ItemGroup>
+      <_ProgrammingFixtureReference Include="@(ReferenceCopyLocalPaths)" Condition="'%(ReferenceCopyLocalPaths.Filename)%(ReferenceCopyLocalPaths.Extension)' == 'Cerebral.Programming.dll'" />
+      <_ProgrammingFixtureCommon Include="@(ReferenceCopyLocalPaths)" Condition="'%(ReferenceCopyLocalPaths.Filename)%(ReferenceCopyLocalPaths.Extension)' == 'Microsoft.CodeAnalysis.dll'" />
+      <_ProgrammingFixtureCSharp Include="@(ReferenceCopyLocalPaths)" Condition="'%(ReferenceCopyLocalPaths.Filename)%(ReferenceCopyLocalPaths.Extension)' == 'Microsoft.CodeAnalysis.CSharp.dll'" />
+      <_ProgrammingFixtureManifest Include="@(_ProgrammingFixtureContent)" Condition="'%(_ProgrammingFixtureContent.TargetPath)' == 'service-plugin.json'" />
+      <_ProgrammingFixtureDatabase Include="@(_ProgrammingFixtureContent)" Condition="'%(_ProgrammingFixtureContent.TargetPath)' == 'database-resources.v1.json'" />
+      <_ProgrammingFixtureStream Include="@(_ProgrammingFixtureContent)" Condition="'%(_ProgrammingFixtureContent.TargetPath)' == 'database-json-stream.v1.json'" />
+      <_ProgrammingFixtureInventory Include="@(_ProgrammingFixtureContent)" Condition="'%(_ProgrammingFixtureContent.TargetPath)' == 'database-inventory.v1.json'" />
+      <_ProgrammingFixtureLicense Include="@(_ProgrammingFixtureContent)" Condition="'%(_ProgrammingFixtureContent.TargetPath)' == 'ThirdPartyNotices/Roslyn-LICENSE.txt' Or '%(_ProgrammingFixtureContent.TargetPath)' == 'ThirdPartyNotices\Roslyn-LICENSE.txt'" />
+      <_ProgrammingFixtureNotice Include="@(_ProgrammingFixtureContent)" Condition="'%(_ProgrammingFixtureContent.TargetPath)' == 'ThirdPartyNotices/Roslyn-ThirdPartyNotices.rtf' Or '%(_ProgrammingFixtureContent.TargetPath)' == 'ThirdPartyNotices\Roslyn-ThirdPartyNotices.rtf'" />
+    </ItemGroup>
+    <Error Condition="'@(_ProgrammingFixtureReference->Count())' != '1' Or '@(_ProgrammingFixtureCommon->Count())' != '1' Or '@(_ProgrammingFixtureCSharp->Count())' != '1'" Text="Programming fixture requires one resolved entry and one of each private Roslyn runtime assembly." />
+    <Error Condition="'%(_ProgrammingFixtureCommon.NuGetPackageId)' != 'Microsoft.CodeAnalysis.Common' Or '%(_ProgrammingFixtureCommon.NuGetPackageVersion)' != '5.9.0'" Text="Programming fixture Common runtime must be the resolved Microsoft.CodeAnalysis.Common 5.9.0 input." />
+    <Error Condition="'%(_ProgrammingFixtureCSharp.NuGetPackageId)' != 'Microsoft.CodeAnalysis.CSharp' Or '%(_ProgrammingFixtureCSharp.NuGetPackageVersion)' != '5.9.0'" Text="Programming fixture CSharp runtime must be the resolved Microsoft.CodeAnalysis.CSharp 5.9.0 input." />
+    <Error Condition="'@(_ProgrammingFixtureManifest->Count())' != '1' Or '@(_ProgrammingFixtureDatabase->Count())' != '1' Or '@(_ProgrammingFixtureStream->Count())' != '1' Or '@(_ProgrammingFixtureInventory->Count())' != '1' Or '@(_ProgrammingFixtureLicense->Count())' != '1' Or '@(_ProgrammingFixtureNotice->Count())' != '1'" Text="Programming fixture requires one emitted manifest, each of three companions, and both Roslyn notices." />
+    <!-- Exactly ten package members. Core/Contracts, SQLite/provider/native files,
+         PDB/XML/analyzer files and unrelated stale output are never selected. -->
+    <ItemGroup>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureReference)"><PackageRelative>Cerebral.Programming.dll</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="$(_ProgrammingFixtureOutput)Cerebral.Programming.deps.json"><PackageRelative>Cerebral.Programming.deps.json</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureCommon)"><PackageRelative>Microsoft.CodeAnalysis.dll</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureCSharp)"><PackageRelative>Microsoft.CodeAnalysis.CSharp.dll</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureManifest)"><PackageRelative>service-plugin.json</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureDatabase)"><PackageRelative>database-resources.v1.json</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureStream)"><PackageRelative>database-json-stream.v1.json</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureInventory)"><PackageRelative>database-inventory.v1.json</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureLicense)"><PackageRelative>ThirdPartyNotices/Roslyn-LICENSE.txt</PackageRelative></_ProgrammingFixtureExpected>
+      <_ProgrammingFixtureExpected Include="@(_ProgrammingFixtureNotice)"><PackageRelative>ThirdPartyNotices/Roslyn-ThirdPartyNotices.rtf</PackageRelative></_ProgrammingFixtureExpected>
+    </ItemGroup>
+    <Error Condition="'@(_ProgrammingFixtureExpected->Count())' != '10'" Text="Programming fixture package membership is not the fixed ten-file contract." />
+    <Error Condition="!Exists('%(_ProgrammingFixtureExpected.Identity)')" Text="A resolved Programming fixture input is missing." />
+    <GetFileHash Files="@(_ProgrammingFixtureExpected)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_ProgrammingFixtureExpectedHashes" />
+    </GetFileHash>
+    <ItemGroup>
+      <_ProgrammingFixtureEmitted Include="@(_ProgrammingFixtureExpectedHashes->'$(_ProgrammingFixtureOutput)%(PackageRelative)')">
+        <ExpectedSha>%(_ProgrammingFixtureExpectedHashes.FileHash)</ExpectedSha>
+      </_ProgrammingFixtureEmitted>
+    </ItemGroup>
+    <Error Condition="!Exists('%(_ProgrammingFixtureEmitted.Identity)')" Text="A current Programming output member is missing." />
+    <GetFileHash Files="@(_ProgrammingFixtureEmitted)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_ProgrammingFixtureEmittedHashes" />
+    </GetFileHash>
+    <Error Condition="'%(_ProgrammingFixtureEmittedHashes.FileHash)' != '%(_ProgrammingFixtureEmittedHashes.ExpectedSha)'" Text="Programming normal output differs from its resolved input; no fixture package was staged." />
+    <ValidateProgrammingOwnedFixtureStage StageDirectory="$(_ProgrammingFixtureStage)" CurrentFiles="@(_ProgrammingFixtureEmittedHashes)">
+      <Output TaskParameter="MatchesExisting" PropertyName="_ProgrammingFixtureStageMatches" />
+    </ValidateProgrammingOwnedFixtureStage>
+    <MakeDir Directories="$(_ProgrammingFixtureStage)ThirdPartyNotices" Condition="'$(_ProgrammingFixtureStageMatches)' != 'true'" />
+    <Copy SourceFiles="@(_ProgrammingFixtureEmittedHashes)" Condition="'$(_ProgrammingFixtureStageMatches)' != 'true'"
+          DestinationFiles="@(_ProgrammingFixtureEmittedHashes->'$(_ProgrammingFixtureStage)%(PackageRelative)')" />
+    <ItemGroup>
+      <_ProgrammingFixtureCopied Include="@(_ProgrammingFixtureEmittedHashes->'$(_ProgrammingFixtureStage)%(PackageRelative)')">
+        <ExpectedSha>%(_ProgrammingFixtureEmittedHashes.FileHash)</ExpectedSha>
+      </_ProgrammingFixtureCopied>
+    </ItemGroup>
+    <GetFileHash Files="@(_ProgrammingFixtureCopied)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="_ProgrammingFixtureCopiedHashes" />
+    </GetFileHash>
+    <Error Condition="'%(_ProgrammingFixtureCopiedHashes.FileHash)' != '%(_ProgrammingFixtureCopiedHashes.ExpectedSha)'" Text="Programming owned fixture package copy failed its byte check; preserve the failed stage." />
   </Target>
 </Project>

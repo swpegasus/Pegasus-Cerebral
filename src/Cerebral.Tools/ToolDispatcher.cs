@@ -13,6 +13,20 @@ namespace Cerebral.Tools;
 
 public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumerable<IToolExtension>? extensions = null, string? stateDirectory = null) : IToolDispatcher, IJobReceiptLookup, IAsyncDisposable
 {
+    /// <summary>The existing extension-output policy, including metadata preservation. No grant or dispatch.</summary>
+    public static ToolResult ApplyExtensionOutputPolicyV1(ToolResult extended)
+    {
+        var bounded = ToolPolicy.Limit(extended.Content, extended.Success && extended.EffectiveOutcome == ToolExecutionOutcome.Succeeded);
+        return bounded with
+        {
+            Truncated = extended.Truncated || bounded.Truncated,
+            Generation = extended.Generation,
+            CompleteAssignment = extended.CompleteAssignment,
+            Evidence = extended.Evidence,
+            RequiredSuccessfulTools = extended.RequiredSuccessfulTools
+        };
+    }
+
     private const string ExistingDestinationWriteDiagnostic = "Destination already exists; no write occurred. Call file.read for this exact destination now, then retry once with collision=replace and the exact expectedSha256 returned by that read. Never repeat collision=fail.";
     private const string MissingReplacementDestinationDiagnostic = "Replacement requires an existing destination; no write occurred. Create the absent file with collision=fail.";
     private readonly Func<HostSettings> _settings = settings;
@@ -242,15 +256,7 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
             {
                 attempt.Dispatch("cerebral.plugin");
                 var extended = await extension.ExecuteAsync(call, context, ct);
-                var bounded = ToolPolicy.Limit(extended.Content, extended.Success && extended.EffectiveOutcome == ToolExecutionOutcome.Succeeded);
-                return bounded with
-                {
-                    Truncated = extended.Truncated || bounded.Truncated,
-                    Generation = extended.Generation,
-                    CompleteAssignment = extended.CompleteAssignment,
-                    Evidence = extended.Evidence,
-                    RequiredSuccessfulTools = extended.RequiredSuccessfulTools
-                };
+                return ApplyExtensionOutputPolicyV1(extended);
             }
             var pao = await TryPaoAsync(call, context, attempt, ct);
             if (pao is not null) return pao;
@@ -862,12 +868,12 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
             if (!File.Exists(argv[index + 1])) throw new ArgumentException("PowerShell -File requires an existing file, not a directory.");
         }
         var expectedExitCode = gitArgs is null ? ExpectedProcessExitCode(args) : 0;
-        attempt.Dispatch("cerebral.process");
+        attempt.Dispatch("cerebral.process", context.EffectId);
         var result = await ManagedProcess.RunAsync(registration.Path, argv, cwd, ct);
         var output = ToolPolicy.Result(new { result.ExitCode, stdout = result.Output, stderr = result.Error }, preserveStringEnds: true);
         return output with { Success = output.Success && result.ExitCode == expectedExitCode, Truncated = output.Truncated || result.Truncated,
             Evidence = new(result.ExitCode == expectedExitCode ? ToolExecutionOutcome.Succeeded : ToolExecutionOutcome.Failed,
-                "cerebral.process", State: "completed", ExitCode: result.ExitCode) };
+                "cerebral.process", RequestId: context.EffectId, State: "completed", ExitCode: result.ExitCode) };
     }
 
     private async Task<ToolResult> FetchAsync(JsonElement args, ToolExecutionContext context, ExecutionAttempt attempt, CancellationToken ct)
@@ -987,6 +993,7 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
             RequireNativeCortexRuntime(server);
         var descriptor = CortexDescriptor((await DiscoverAsync(server, ct)).SingleOrDefault(x => x.Name == call.Name) ?? throw new ArgumentException("Tool is not exposed by the live MCP server."));
         RequireCurrentRegistration();
+        context.TaskWorkflowAuthority?.RequireDescriptor(descriptor);
         var arguments = call.Arguments;
         if (pieces[2].StartsWith("cortex_", StringComparison.Ordinal))
         {
@@ -1013,6 +1020,7 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
         result = await CallProviderAsync(server, pieces[2], arguments, ct, () =>
         {
             RequireCurrentRegistration();
+            context.TaskWorkflowAuthority?.ConsumeDispatch(pieces[2], call.Arguments, context);
             attempt.Dispatch("mcp." + server.Id, pieces[2] == "pao" ? context.EffectId : null);
         });
         if (pieces[2] == "pao") return ConfirmEffectReceipt(PaoResult(result, attempt.ProviderId), context.EffectId);
@@ -1030,7 +1038,9 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
                 {
                     RequireCurrentRegistration();
                     // A host namespace restriction may arrive while the passive read is in flight.
-                    CortexArguments(arguments, descriptor.InputSchema, pieces[2], context);
+                    // Scope binds original immutable arguments; normalization may add read defaults.
+                    CortexArguments(context.TaskWorkflowAuthority is null ? arguments : call.Arguments,
+                        descriptor.InputSchema, pieces[2], context);
                     ValidateExactCortexRead(arguments, result);
                 }
                 catch (Exception ex) when (ex is ArgumentException or IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or JsonException)
@@ -1058,7 +1068,7 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
 
     // Models must see the same closed Cortex result limit that dispatch enforces. Preserve
     // provider restrictions when the host's eight-result policy is the tighter contract.
-    private static (int Minimum, int Maximum, int Default)? CortexLimit(JsonElement schema)
+    private static (int Minimum, int Maximum, int Default)? CortexLimit(JsonElement schema, int? requestedMaximum = null)
     {
         if (!schema.TryGetProperty("properties", out var properties) || !properties.TryGetProperty("limit", out var rule)) return null;
         if (rule.ValueKind != JsonValueKind.Object || rule.TryGetProperty("type", out var type) &&
@@ -1076,6 +1086,7 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
         var hasEnum = rule.TryGetProperty("enum", out var values);
         if (hasEnum && values.ValueKind != JsonValueKind.Array) throw new InvalidDataException("Cortex limit has an invalid enum contract.");
         var allowed = Enumerable.Range(1, 8).Where(value =>
+            (requestedMaximum is null || value <= requestedMaximum.Value) &&
             (minimum is null || value >= minimum.Value) && (maximum is null || value <= maximum.Value) &&
             (exclusiveMinimum is null || value > exclusiveMinimum.Value) && (exclusiveMaximum is null || value < exclusiveMaximum.Value) &&
             (!hasEnum || values.EnumerateArray().Any(item => item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var number) && number == value))).ToArray();
@@ -1084,6 +1095,15 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
         if (rule.TryGetProperty("default", out var fallback) && (fallback.ValueKind != JsonValueKind.Number || !fallback.TryGetInt32(out preferred)))
             throw new InvalidDataException("Cortex limit has an invalid integer default.");
         return (allowed[0], allowed[^1], allowed.OrderBy(value => Math.Abs((long)value - preferred)).First());
+    }
+
+    /// <summary>Select the highest provider/host-admitted page size below the caller's upper
+    /// bound. This is a pure policy projection, never a grant or dispatch reservation.</summary>
+    public static int CortexPageLimit(JsonElement schema, int requestedMaximum)
+    {
+        if (requestedMaximum is < 1 or > 32) throw new ArgumentOutOfRangeException(nameof(requestedMaximum));
+        return CortexLimit(schema, requestedMaximum)?.Maximum ??
+            throw new InvalidDataException("The accepted Cortex task tool has no bounded page contract.");
     }
 
     private static ToolDescriptor CortexDescriptor(ToolDescriptor descriptor)
@@ -1114,11 +1134,22 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
             throw new UnauthorizedAccessException("This durable knowledge change requires author approval of its exact proposed payload.");
         if (spaces.Count == 0 && !namespaceIndependent) throw new UnauthorizedAccessException("No Cortex namespaces are enabled for this project operation.");
         if (mutation && !context.Profile.Capabilities.Contains("cortex.write", StringComparer.Ordinal)) throw new UnauthorizedAccessException("Cortex mutation requires the cortex.write capability.");
-        if (mutation) CortexOperationPolicy.ValidateExplicitMutation(tool, args, context.SessionId);
+        var workflowScoped = context.TaskWorkflowAuthority is not null;
+        if (workflowScoped) context.TaskWorkflowAuthority!.Require(tool, args, context);
+        var ownedProgress = workflowScoped && tool == "cortex_task" &&
+            args.TryGetProperty("action", out var progressAction) &&
+            progressAction.GetString() is "captureCheckpoint" or "progressSince";
+        if (ownedProgress) CortexOperationPolicy.ValidateWorkflowProgress(tool, args, context);
+        var ownedRetainedRead = workflowScoped && context.TaskWorkflowAuthority!.PreservesExactReadArguments;
+        if (mutation)
+        {
+            if (workflowScoped) CortexOperationPolicy.ValidateWorkflowMutation(tool, args, context);
+            else CortexOperationPolicy.ValidateExplicitMutation(tool, args, context.SessionId);
+        }
         var properties = schema.TryGetProperty("properties", out var p) ? p : default;
         bool Has(string name) => properties.ValueKind == JsonValueKind.Object && properties.TryGetProperty(name, out _);
         var limitPolicy = CortexLimit(schema);
-        if (!mutation)
+        if (!mutation && !ownedProgress && !ownedRetainedRead)
         {
             if (Has("maxUtf8Bytes") || tool == "cortex_read") node["maxUtf8Bytes"] ??= tool == "cortex_start" ? 4096 : 8192;
             if (Has("limit") && !node.ContainsKey("limit")) node["limit"] = limitPolicy?.Default ?? 8;
@@ -1134,9 +1165,9 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
                 throw new UnauthorizedAccessException("Cortex namespace must identify an enabled namespace.");
             if (value is JsonObject obj)
             {
-                if (obj["taskId"] is JsonValue task && task.GetValue<string>() != context.SessionId)
+                if (!workflowScoped && obj["taskId"] is JsonValue task && task.GetValue<string>() != context.SessionId)
                     throw new UnauthorizedAccessException("Cortex taskId must match the current Cerebral session.");
-                if (tool == "cortex_read" && obj["recordType"] is JsonValue type && string.Equals(type.GetValue<string>(), "task", StringComparison.OrdinalIgnoreCase) &&
+                if (!workflowScoped && tool == "cortex_read" && obj["recordType"] is JsonValue type && string.Equals(type.GetValue<string>(), "task", StringComparison.OrdinalIgnoreCase) &&
                     (obj["recordId"] is not JsonValue id || id.GetValue<string>() != context.SessionId))
                     throw new UnauthorizedAccessException("Cortex task recordId must match the current Cerebral session, including each batch coordinate.");
                 foreach (var property in obj) Visit(property.Value, property.Key);
@@ -1156,7 +1187,7 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
             }
         }
         Visit(node, "");
-        if (node["taskId"] is JsonValue task && task.GetValue<string>() != context.SessionId) throw new UnauthorizedAccessException("Cortex taskId must match the current Cerebral session.");
+        if (!workflowScoped && node["taskId"] is JsonValue task && task.GetValue<string>() != context.SessionId) throw new UnauthorizedAccessException("Cortex taskId must match the current Cerebral session.");
         var maximumBytes = tool == "cortex_start" ? 8192 : tool == "cortex_read" ? 256 * 1024 : 64 * 1024;
         if (node["maxUtf8Bytes"] is JsonValue max && (max.GetValue<int>() < 512 || max.GetValue<int>() > maximumBytes)) throw new ArgumentException($"Cortex response budget must be between 512 and {maximumBytes} UTF-8 bytes.");
         if (node.TryGetPropertyValue("limit", out var requestedLimit))
@@ -1165,7 +1196,9 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
             if (requestedLimit is not JsonValue limit || !limit.TryGetValue<int>(out var value) || value < range.Minimum || value > range.Maximum)
                 throw new ArgumentException($"Cortex result limit must be between {range.Minimum} and {range.Maximum}.");
         }
-        return mutation ? args.Clone() : CerebralJson.Element(node);
+        // The owned progress request is already complete and opaque-scope bound. In particular,
+        // adding the ordinary session taskId would invalidate its selection-only read contract.
+        return mutation || ownedProgress || ownedRetainedRead ? args.Clone() : CerebralJson.Element(node);
     }
 
     private async Task<ToolResult?> TryPaoAsync(ToolCall call, ToolExecutionContext context, ExecutionAttempt attempt, CancellationToken ct)
@@ -1899,6 +1932,11 @@ public sealed partial class ToolDispatcher(Func<HostSettings> settings, IEnumera
     }
 
     public static Task<int> RunConnectorAsync(string[] args, CancellationToken cancellationToken = default) => UserSessionConnector.RunAsync(args, cancellationToken);
+    /// <summary>Trusted host refusal hook after connector grammar admission, before any
+    /// settings, key or run-lock observation. It is not an authority grant.</summary>
+    public static Task<int> RunConnectorAsync(string[] args, CancellationToken cancellationToken,
+        Action<string, string, string> beforeOpen) =>
+        UserSessionConnector.RunAsync(args, cancellationToken, beforeOpen);
     public async ValueTask DisposeAsync()
     {
         await _lifetime.CancelAsync();

@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 4,
+  "contract": "pegasus.cerebral.desktop",
+  "apiVersion": 1,
+  "id": "pegasus.planning",
+  "name": "Planning",
+  "version": "0.1.0",
+  "description": "Prepare plan browse, exact read and explicit creation inputs for separate host review and commitment.",
+  "assembly": "Cerebral.PlanningPlugin.Native.dll",
+  "entryType": "Cerebral.PlanningPlugin.Native.PlanningDesktopPlugin",
+  "dependencies": [],
+  "defaultEnabled": false,
+  "exclusiveGroup": "pegasus.planning",
+  "exclusivePriority": 0,
+  "requiredHostFacets": [
+    "plugin-feature-invocation/1",
+    "plugin-feature-input-snapshots/1"
+  ],
+  "featureRequirements": [
+    {
+      "key": "browse-plans",
+      "providerRuntime": "service",
+      "providerId": "pegasus.planning",
+      "exactVersion": "0.1.0",
+      "minimumVersion": null,
+      "maximumVersionExclusive": null,
+      "optional": false,
+      "operation": {
+        "id": "browse-plans",
+        "contractId": "pegasus.planning.browse-plans",
+        "version": 1,
+        "inputSchemaSha256": "225f1e9f04de4999a79cff1ffffcd26b767b521a9893c46ffc8399423c9bf945",
+        "outputSchemaSha256": "eae4d7aea41e432e931b2dc16e7bce32b586de7fbb0b0b3fde692b0526808edb"
+      }
+    },
+    {
+      "key": "read-plan",
+      "providerRuntime": "service",
+      "providerId": "pegasus.planning",
+      "exactVersion": "0.1.0",
+      "minimumVersion": null,
+      "maximumVersionExclusive": null,
+      "optional": false,
+      "operation": {
+        "id": "read-plan",
+        "contractId": "pegasus.planning.read-plan",
+        "version": 1,
+        "inputSchemaSha256": "52db02a45fbce5869edfd32349ad9dfd28f834a906a8a52479d85bb57cfe8d38",
+        "outputSchemaSha256": "3dd36aa827a3d776706844aa4325cdba795d95dd690b0ff9b689f12a0a336f14"
+      }
+    },
+    {
+      "key": "create-plan",
+      "providerRuntime": "service",
+      "providerId": "pegasus.planning",
+      "exactVersion": "0.1.0",
+      "minimumVersion": null,
+      "maximumVersionExclusive": null,
+      "optional": false,
+      "operation": {
+        "id": "create-plan",
+        "contractId": "pegasus.planning.create-plan",
+        "version": 1,
+        "inputSchemaSha256": "102834c4562017da9c04d48533f5b1f08bf7da1c00872b35ea4538b87cd82313",
+        "outputSchemaSha256": "cf9bc766b7104caac024dd5b2501608a90a6f119c66dd7305ca28515b1dfcbc3"
+      }
+    }
+  ]
+}

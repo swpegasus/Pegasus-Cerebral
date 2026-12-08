@@ -8,9 +8,14 @@ param(
     [switch]$WindowsOnly,
     [switch]$DesktopOnly,
     [switch]$Offline,
+    [string]$IsolatedPublishRoot,
+    [string]$ConversationCompanionRoot,
     [string]$DotnetExecutable,
-    [ValidateSet('Auto','true','false')][string]$IncludeBooks = 'Auto',
     [string]$NsisCompiler,
+    [string]$MainBootstrapGuardDirectory,
+    [string]$MainBootstrapGuardSha256,
+    [string]$WorkerBootstrapGuardDirectory,
+    [string]$WorkerBootstrapGuardSha256,
     [string]$LlamaRuntimeDirectory,
     [string]$LinuxArm64LlamaRuntimeDirectory,
     [string]$StarterModelPath,
@@ -28,6 +33,201 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $deployRoot = Join-Path $projectRoot 'deploy'
+function Resolve-IsolatedPublishRoot {
+    param(
+        [string]$Candidate, [string]$ProjectRoot, [string]$Configuration,
+        [switch]$Publish, [switch]$Installer, [switch]$SkipPublish,
+        [switch]$DesktopOnly, [switch]$WindowsOnly, [switch]$SignWindows
+    )
+    # This mode prepares unsigned payload data. It never grants kit or launch admission.
+    if ($Configuration -cne 'Release' -or -not $Publish -or $Installer -or $SkipPublish -or
+        $WindowsOnly -or $SignWindows) {
+        throw '-IsolatedPublishRoot requires unsigned Release -Publish, optionally -DesktopOnly, without installer, skip, WindowsOnly, or signing.'
+    }
+    if ([string]::IsNullOrWhiteSpace($Candidate) -or -not [IO.Path]::IsPathFullyQualified($Candidate)) {
+        throw '-IsolatedPublishRoot must be an absolute new direct child of the workspace build directory.'
+    }
+    $canonical = [IO.Path]::GetFullPath($Candidate)
+    $buildRoot = [IO.Path]::GetFullPath((Join-Path $ProjectRoot 'build'))
+    $parent = [IO.Path]::GetDirectoryName($canonical)
+    if ($canonical -cne $Candidate -or $null -eq $parent -or
+        -not $parent.Equals($buildRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw '-IsolatedPublishRoot must use its canonical direct-child spelling under the workspace build directory.'
+    }
+    $leaf = [IO.Path]::GetFileName($canonical)
+    if ($leaf -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$' -or $leaf.EndsWith('.') -or
+        $leaf -match '^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)') {
+        throw '-IsolatedPublishRoot requires one ordinary directory name.'
+    }
+    for ($cursor = $buildRoot; $null -ne $cursor; $cursor = [IO.Path]::GetDirectoryName($cursor)) {
+        $attributes = [IO.File]::GetAttributes($cursor)
+        if (($attributes -band [IO.FileAttributes]::Directory) -eq 0 -or
+            ($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw '-IsolatedPublishRoot requires a plain existing build parent and plain ancestors.'
+        }
+    }
+    try {
+        # Literal Get-Item also observes an existing link whose target is absent.
+        $null = Get-Item -LiteralPath $canonical -Force -ErrorAction Stop
+        throw '-IsolatedPublishRoot must not already exist.'
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        # Missing is the only accepted leaf state; later publication must re-admit its bytes.
+    }
+    return $canonical
+}
+# Review infrastructure only. The public -Installer gate below remains closed.
+# The caller retains the exact live Inputs and CompilerOwner before its first
+# stage. This function never opens, replaces, disposes or reconstructs either.
+function Invoke-CerebralNativeOuterReviewPair {
+    param(
+        [Parameter(Mandatory)][object]$Inputs,
+        [Parameter(Mandatory)][object]$CompilerOwner,
+        [Parameter(Mandatory)][string]$ProfileModulePath,
+        [Parameter(Mandatory)][string]$ReleaseVersion,
+        [Parameter(Mandatory)][scriptblock]$InspectCapturedPair,
+        [ValidateRange(1,3600)][int]$SoftDeadlineSeconds = 3600
+    )
+    if ($ReleaseVersion -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' -or
+        -not ('Cerebral.NativeBootstrap.V1.NativeBootstrapInputs' -as [type]) -or
+        -not ('Cerebral.NativeBootstrap.V1.NativeBootstrapCompilerOwner' -as [type])) {
+        throw 'The fixed native review helper and release are required before pair review.'
+    }
+    if ($Inputs -isnot [Cerebral.NativeBootstrap.V1.NativeBootstrapInputs] -or
+        $CompilerOwner -isnot [Cerebral.NativeBootstrap.V1.NativeBootstrapCompilerOwner] -or
+        -not [object]::ReferenceEquals(
+            [Cerebral.NativeBootstrap.V1.NativeBootstrapCompilerOwner]::FindRetained($Inputs),$CompilerOwner)) {
+        throw 'The original retained native input and compiler owner are required.'
+    }
+    $inputs = [Cerebral.NativeBootstrap.V1.NativeBootstrapInputs]$Inputs
+    $owner = [Cerebral.NativeBootstrap.V1.NativeBootstrapCompilerOwner]$CompilerOwner
+    if (-not [IO.Path]::IsPathFullyQualified($ProfileModulePath)) {
+        throw 'The fixed native profile module path must be absolute.'
+    }
+    $profileModule = [IO.Path]::GetFullPath($ProfileModulePath)
+    if ([IO.Path]::GetFileName($profileModule) -cne 'Cerebral.NativeBootstrapProfiles.psm1') {
+        throw 'The fixed native profile module name changed.'
+    }
+    foreach ($name in @('New-CerebralNativeBootstrapGuardHeader','New-CerebralNativeBootstrapResources',
+        'Start-CerebralNativeBootstrapReviewOperation','Get-CerebralNativeBootstrapReviewObservation',
+        'Save-CerebralNativeBootstrapReviewOutput')) {
+        $command = Get-Command -Name $name -CommandType Function -ErrorAction Stop
+        if ($null -eq $command.Module -or $command.Module.Path -cne $profileModule) {
+            throw 'The fixed native profile module must be imported by the reviewed caller.'
+        }
+    }
+    foreach ($profile in @('Main','Worker')) {
+        New-CerebralNativeBootstrapGuardHeader -Inputs $inputs -Profile $profile
+        foreach ($kind in @('Guard','Inner','Outer')) {
+            if ($kind -ceq 'Outer') {
+                New-CerebralNativeBootstrapResources -Inputs $inputs -Profile $profile -ReleaseVersion $ReleaseVersion
+            }
+            $operation = $profile + $kind
+            $id = Start-CerebralNativeBootstrapReviewOperation -Owner $owner -Operation $operation
+            $observed = Get-CerebralNativeBootstrapReviewObservation -Owner $owner `
+                -SoftDeadlineSeconds $SoftDeadlineSeconds
+            if ($observed.OperationId -ne $id -or $observed.Operation -cne $operation -or
+                $observed.State -cne 'Completed' -or $observed.ExitCode -ne 0 -or
+                $observed.StdoutTruncated -or $observed.StderrTruncated -or
+                $observed.StartError -ne 0 -or $null -ne $observed.StartCause -or
+                $observed.CleanupErrors.Count -ne 0) {
+                throw 'The original native compiler child is not confirmed completely successful.'
+            }
+            Save-CerebralNativeBootstrapReviewOutput -Owner $owner -Operation $operation
+        }
+    }
+    # These borrows are sequential: Inputs refuses a second compiler entry
+    # inside an active borrow. The returned scalars are review data only.
+    $pair = [ordered]@{ ReviewOnly = $true; Main = $null; Worker = $null }
+    foreach ($profile in @('Main','Worker')) {
+        $selectedProfile = $profile
+        $owner.WithOuterInspection($selectedProfile, $ReleaseVersion,
+            [Action[Cerebral.NativeBootstrap.V1.NativeBootstrapInputs+StructuralInspection]]{
+                param($observation)
+                $observation.RequireCurrent()
+                $pair[$selectedProfile] = [pscustomobject]@{
+                    Profile = $observation.Profile; ReleaseVersion = $observation.ReleaseVersion
+                    Machine = $observation.Machine; OuterPath = $observation.OuterPath
+                    NativeFileIdentity = $observation.NativeFileIdentity
+                    Length = $observation.Length; Sha256 = $observation.Sha256
+                    ManagedVerifierLength = $observation.ManagedVerifierLength
+                    ManagedVerifierSha256 = $observation.ManagedVerifierSha256
+                    InnerInstallerLength = $observation.InnerInstallerLength
+                    InnerInstallerSha256 = $observation.InnerInstallerSha256
+                    IdentityLength = $observation.IdentityLength; IdentitySha256 = $observation.IdentitySha256
+                }
+            })
+    }
+    if ($null -eq $pair.Main -or $null -eq $pair.Worker) {
+        throw 'The original native compiler owner did not observe both profile outers.'
+    }
+    $null = & $InspectCapturedPair ([pscustomobject]$pair)
+    # Reinspect both original held objects after the caller's synchronous
+    # review. Detached scalar metadata never becomes a final-byte grant.
+    foreach ($profile in @('Main','Worker')) {
+        $owner.WithOuterInspection($profile, $ReleaseVersion,
+            [Action[Cerebral.NativeBootstrap.V1.NativeBootstrapInputs+StructuralInspection]]{
+                param($observation) $observation.RequireCurrent()
+            })
+    }
+    if (-not [object]::ReferenceEquals(
+        [Cerebral.NativeBootstrap.V1.NativeBootstrapCompilerOwner]::FindRetained($inputs),$owner)) {
+        throw 'The original retained native owner changed during pair review.'
+    }
+    # Caller-owned references remain live on success, refusal and ambiguity.
+    # That SAME host must settle the original children and release them later.
+}
+$isolatedPublishSelected = $PSBoundParameters.ContainsKey('IsolatedPublishRoot')
+if ($isolatedPublishSelected) {
+    $deployRoot = Resolve-IsolatedPublishRoot -Candidate $IsolatedPublishRoot -ProjectRoot $projectRoot `
+        -Configuration $Configuration -Publish:$Publish -Installer:$Installer -SkipPublish:$SkipPublish `
+        -DesktopOnly:$DesktopOnly -WindowsOnly:$WindowsOnly -SignWindows:$SignWindows
+}
+$conversationCompanionSelected = $PSBoundParameters.ContainsKey('ConversationCompanionRoot')
+if ($conversationCompanionSelected) {
+    if (-not $isolatedPublishSelected -or -not $DesktopOnly) {
+        throw '-ConversationCompanionRoot requires -IsolatedPublishRoot and the coherent x64 -DesktopOnly Release publish.'
+    }
+    $ConversationCompanionRoot = Resolve-IsolatedPublishRoot -Candidate $ConversationCompanionRoot -ProjectRoot $projectRoot `
+        -Configuration $Configuration -Publish:$Publish -Installer:$Installer -SkipPublish:$SkipPublish `
+        -DesktopOnly:$DesktopOnly -WindowsOnly:$WindowsOnly -SignWindows:$SignWindows
+    if ($ConversationCompanionRoot.Equals($deployRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw '-ConversationCompanionRoot must be a distinct new build child.'
+    }
+}
+if ($Installer) {
+    # Main win-x64 and Worker win-x86 verifiers have different bytes. Each
+    # needs its own verifier-pinned x86 Unicode guard, even with the same name.
+    foreach ($guard in @(
+        @{ Directory=$MainBootstrapGuardDirectory; Sha256=$MainBootstrapGuardSha256 },
+        @{ Directory=$WorkerBootstrapGuardDirectory; Sha256=$WorkerBootstrapGuardSha256 }
+    )) {
+        if ([string]::IsNullOrWhiteSpace($guard.Directory) -or
+            [string]::IsNullOrWhiteSpace($guard.Sha256) -or
+            $guard.Sha256 -cnotmatch '^[0-9A-Fa-f]{64}$' -or
+            -not [IO.Path]::IsPathFullyQualified($guard.Directory)) {
+            throw '-Installer requires separate absolute -MainBootstrapGuardDirectory/-WorkerBootstrapGuardDirectory and exact matching Sha256 parameters.'
+        }
+        $directory = [IO.Path]::GetFullPath($guard.Directory)
+        $guardDirectoryItem = Get-Item -LiteralPath $directory -ErrorAction Stop
+        $guardPath = Join-Path $directory 'PegasusBootstrap.dll'
+        $guardItem = Get-Item -LiteralPath $guardPath -ErrorAction Stop
+        if (-not $guardDirectoryItem.PSIsContainer -or $guardItem.PSIsContainer -or
+            ($guardDirectoryItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ($guardItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            (Get-FileHash -LiteralPath $guardPath -Algorithm SHA256).Hash -cne $guard.Sha256.ToUpperInvariant()) {
+            throw 'A declared x86 Unicode bootstrap guard does not match its exact file and SHA-256 pin.'
+        }
+    }
+    $MainBootstrapGuardDirectory = [IO.Path]::GetFullPath($MainBootstrapGuardDirectory)
+    $WorkerBootstrapGuardDirectory = [IO.Path]::GetFullPath($WorkerBootstrapGuardDirectory)
+    if ($MainBootstrapGuardDirectory.Equals($WorkerBootstrapGuardDirectory, [StringComparison]::OrdinalIgnoreCase) -or
+        $MainBootstrapGuardSha256.Equals($WorkerBootstrapGuardSha256, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Main and Worker require distinct verifier-pinned guard builds.'
+    }
+    # The guarded NSIS output is an inner coordinator. Until the native outer
+    # resource/signing pipeline is bound, never publish it as Cerebral-Setup.exe.
+    throw 'The native outer bootstrap pipeline is incomplete; -Installer cannot publish an inner NSIS binary.'
+}
 # Local in-place updates need only the installed Windows applications. Keep the
 # same payload destination without building standalone Workers or an installer.
 if ($DesktopOnly -and (-not $Publish -or $Installer -or $SkipPublish)) {
@@ -52,26 +252,6 @@ if (-not $DotnetExecutable -or -not [IO.Path]::IsPathFullyQualified($DotnetExecu
     throw 'Could not locate dotnet. Supply -DotnetExecutable with an existing absolute dotnet executable path.'
 }
 $DotnetExecutable = [IO.Path]::GetFullPath($DotnetExecutable)
-
-# Resolve the same canonical feature property used by direct project/solution builds.
-# This error-only target does not build an application or publish a payload.
-$booksArguments = @('msbuild', (Join-Path $projectRoot 'src/Cerebral.Worker/Cerebral.Worker.csproj'),
-    '-nologo', '-verbosity:quiet', '-nodeReuse:false', '-target:ValidateCerebralBooksFeature',
-    '-getProperty:CerebralIncludeBooks', "-p:Configuration=$Configuration")
-if ($IncludeBooks -ne 'Auto') { $booksArguments += "-p:CerebralIncludeBooks=$($IncludeBooks.ToLowerInvariant())" }
-$booksOutput = @(& $DotnetExecutable @booksArguments)
-$booksExitCode = $LASTEXITCODE
-$booksValues = @($booksOutput | ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Where-Object { $_ -in @('true','false') })
-foreach ($line in $booksOutput) { if (([string]$line).Trim().ToLowerInvariant() -notin @('true','false')) { Write-Host $line } }
-if ($booksExitCode -ne 0) { throw 'Could not validate the Books build feature. No build or publication was started.' }
-if ($booksValues.Count -ne 1) { throw 'The Books feature query did not return one explicit boolean.' }
-$includeBooksValue = $booksValues[0]
-$includeBooksEnabled = $includeBooksValue -eq 'true'
-$booksProperty = "-p:CerebralIncludeBooks=$includeBooksValue"
-Write-Host "Books build feature: $includeBooksValue"
-if ($Installer -and -not $includeBooksEnabled) {
-    throw 'The current full installer requires Books. Use a source build or -Publish without -Installer for a no-Books payload; no installer or publication was started.'
-}
 
 function Invoke-Checked([string]$Executable, [string[]]$Arguments) {
     $start = [Diagnostics.ProcessStartInfo]::new($Executable)
@@ -195,45 +375,11 @@ function Compare-CortexReleaseVersion([string]$Left, [string]$Right) {
     return 0
 }
 
-function Assert-IsolatedPluginLayout(
-    [string]$ApplicationDirectory,
-    [ValidateSet('Service','Desktop')][string]$Kind,
-    [string]$ManifestName,
-    [string[]]$ExpectedIds
-) {
-    $application = [IO.Path]::GetFullPath($ApplicationDirectory)
-    foreach ($flattened in @('service-plugin.json','desktop-plugin.json')) {
-        if (Test-Path -LiteralPath (Join-Path $application $flattened) -PathType Leaf) {
-            throw "Plugin manifest $flattened was flattened into $application. Every plugin must publish below its isolated ID directory."
-        }
-    }
-    $pluginRoot = Join-Path $application "Plugins\$Kind"
-    if (-not (Test-Path -LiteralPath $pluginRoot -PathType Container)) {
-        throw "The $Kind plugin root is missing from $application."
-    }
-    $seen = @{}
-    foreach ($directory in Get-ChildItem -LiteralPath $pluginRoot -Directory) {
-        $manifestPath = Join-Path $directory.FullName $ManifestName
-        if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
-            throw "Plugin $($directory.Name) is missing $ManifestName in its isolated directory."
-        }
-        try { $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json }
-        catch { throw "Plugin manifest is invalid JSON: $manifestPath" }
-        if ([string]::IsNullOrWhiteSpace($manifest.id) -or $manifest.id -cne $directory.Name) {
-            throw "Plugin manifest ID must exactly match its directory: $manifestPath"
-        }
-        if ($seen.ContainsKey($manifest.id)) { throw "Duplicate plugin ID in publish output: $($manifest.id)" }
-        $seen[$manifest.id] = $true
-    }
-    foreach ($id in $ExpectedIds) {
-        if (-not $seen.ContainsKey($id)) { throw "Expected bundled plugin is missing from publish output: $id" }
-    }
-    if (-not $includeBooksEnabled) {
-        if ($seen.ContainsKey('pegasus.books')) { throw 'Books entered a no-Books payload.' }
-        foreach ($bookAssembly in @('Cerebral.Books.dll','Cerebral.BookPlugin.dll')) {
-            if (@(Get-ChildItem -LiteralPath $application -Recurse -File -Filter $bookAssembly).Count -ne 0) {
-                throw "Books assembly entered a no-Books payload: $bookAssembly"
-            }
+function Assert-CorePluginIsolation([string]$ApplicationDirectory) {
+    foreach ($relative in @('desktop-plugin.json','service-plugin.json','Plugins\\Desktop','Plugins\\Service')) {
+        $path = Join-Path $ApplicationDirectory $relative
+        if (Test-Path -LiteralPath $path) {
+            throw "Core output contains a component payload: $path. Build and package components separately."
         }
     }
 }
@@ -266,15 +412,356 @@ function Merge-PublishedApplication([string]$SourceDirectory, [string]$Destinati
     }
 }
 
-function Get-PaoNsisOutcome([string]$Message, [int]$ExitCode) {
-    try { $receipt = $Message | ConvertFrom-Json } catch { return 'unconfirmed' }
-    if ($receipt -isnot [pscustomobject] -or $receipt.op -ne 'nsis_build' -or
-        $receipt.ok -isnot [bool] -or $receipt.partial -isnot [bool] -or $receipt.partial) { return 'unconfirmed' }
-    if ($ExitCode -eq 0 -and $receipt.ok -and $receipt.state -eq 'done' -and $null -eq $receipt.err -and
-        ($receipt.exitCode -is [int] -or $receipt.exitCode -is [long]) -and $receipt.exitCode -eq 0) { return 'complete' }
-    if ($ExitCode -ne 0 -and -not $receipt.ok -and $receipt.err -eq 'svc_down' -and
-        $receipt.state -eq 'failed') { return 'unsubmitted' }
-    return 'unconfirmed'
+function Initialize-HostSqlitePackagingGate([string]$ProjectRoot) {
+    if ('Cerebral.Worker.HostSqlitePackagingCohort' -as [type]) { throw 'A packaging cohort type was loaded before its fixed source admission.' }
+    $sourceRows = @(
+        @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Worker\HostSqliteProfileAdmission.cs'); Bytes=7997; Sha='8f51ddfb8c3d90b1522f2b3342be9b2ef5c171cd65f206e0a3fa943b56c58cbc' },
+        @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Worker\HostPhysicalResourceCustody.cs'); Bytes=29664; Sha='c21236ed45a006da24e6fc9ced58a1a8f83492d8e1a7bc8942fd0c1c7f0df4b9' },
+        @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Core\CanonicalLocalPathValidation.cs'); Bytes=1844; Sha='fa30535bc4779dba8e0ef4323df18e154a0695ef4f5e168c50429f00c7dbcdc1' }
+    )
+    $sourceStreams = [Collections.Generic.List[IO.FileStream]]::new()
+    $primary = $null
+    $cleanup = [Collections.Generic.List[Exception]]::new()
+    try {
+        foreach ($row in $sourceRows) {
+            $item = Get-Item -LiteralPath $row.Path -Force -ErrorAction Stop
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                -not [string]::IsNullOrEmpty([string]$item.LinkType)) { throw 'A packaging admission source is not an ordinary file.' }
+            $sourceInput = [IO.FileStream]::new($row.Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+            $sourceStreams.Add($sourceInput)
+            if ($sourceInput.Length -ne $row.Bytes -or
+                [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($sourceInput)) -cne $row.Sha) {
+                throw 'A shared packaging admission source differs from its fixed bytes.'
+            }
+            $sourceInput.Position = 0
+        }
+        $usingLines = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+        $compilerBodies = [Collections.Generic.List[string]]::new()
+        $expectedNamespaces = @('Cerebral.Worker','Cerebral.Worker','Cerebral.Core')
+        $strictUtf8 = [Text.UTF8Encoding]::new($false,$true)
+        foreach ($index in 0..2) {
+            $sourceInput = $sourceStreams[$index]
+            $sourceInput.Position = 0
+            $originalBytes = [byte[]]::new([int]$sourceInput.Length)
+            $sourceInput.ReadExactly($originalBytes)
+            $sourceInput.Position = 0
+            $sourceText = $strictUtf8.GetString($originalBytes)
+            if ([Convert]::ToHexString($originalBytes) -cne [Convert]::ToHexString($strictUtf8.GetBytes($sourceText))) {
+                throw 'A held packaging source failed strict UTF-8 roundtrip.'
+            }
+            $header = [regex]::Match($sourceText,
+                '\A(?<imports>(?:using [A-Za-z][A-Za-z0-9_.]*;\n)+)\nnamespace (?<space>Cerebral.Worker|Cerebral.Core);\n\n(?<body>[\s\S]*)\z')
+            if (-not $header.Success -or $header.Groups['space'].Value -cne $expectedNamespaces[$index] -or
+                -not $header.Groups['body'].Value.EndsWith("`n",[StringComparison]::Ordinal)) {
+                throw 'A fixed file-scoped source header differs from its checked form.'
+            }
+            foreach ($line in $header.Groups['imports'].Value.Split([char]10)) {
+                if ($line.Length) { $null = $usingLines.Add($line) }
+            }
+            $compilerBodies.Add(('namespace ' + $expectedNamespaces[$index] + " {`n" + $header.Groups['body'].Value + "}`n"))
+        }
+        $wrapperSource = @'
+namespace Cerebral.Worker {
+public sealed class HostSqlitePackagingCohort : IDisposable {
+    private static readonly object FailureGate = new();
+    private static readonly List<IDisposable> Unresolved = new();
+    private readonly List<IDisposable> acquired;
+    private readonly List<HostPhysicalResourceCustody> custody;
+    private readonly List<FileStream> streams;
+    private readonly HostSqliteProfileAdmission.ProfileRows profile;
+    private readonly byte[] manifestBytes;
+    private bool disposed;
+    private HostSqlitePackagingCohort(List<IDisposable> acquired, List<HostPhysicalResourceCustody> custody,
+        List<FileStream> streams, HostSqliteProfileAdmission.ProfileRows profile, byte[] manifestBytes)
+    { this.acquired=acquired; this.custody=custody; this.streams=streams; this.profile=profile; this.manifestBytes=manifestBytes; }
+    public static HostSqlitePackagingCohort Open(string root, string targetRid) {
+        if (targetRid != "win-x64" || string.IsNullOrWhiteSpace(root) ||
+            !Path.IsPathFullyQualified(root) || Path.GetFullPath(root) != root)
+            throw new InvalidDataException("A fixed canonical x64 Worker payload root is required.");
+        var acquired=new List<IDisposable>(); var custody=new List<HostPhysicalResourceCustody>();
+        var streams=new List<FileStream>();
+        try {
+            FileStream Hold(string path) {
+                var native=HostPhysicalResourceCustody.OpenExistingFile(path);
+                acquired.Add(native); custody.Add(native);
+                var stream=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read);
+                acquired.Add(stream); streams.Add(stream);
+                native.RequireHeld(); return stream;
+            }
+            var manifest=Hold(Path.Combine(root,HostSqliteProfileAdmission.FileName));
+            if (manifest.Length is < 1 or > 16384) throw new InvalidDataException("Profile length differs.");
+            var bytes=new byte[checked((int)manifest.Length)]; manifest.ReadExactly(bytes); manifest.Position=0;
+            var profile=HostSqliteProfileAdmission.Parse(bytes,targetRid);
+            foreach(var row in profile.Managed.Append(profile.Native)) {
+                var path=Path.Combine(root,row.RelativePath.Replace('/',Path.DirectorySeparatorChar));
+                var file=Hold(path); HostSqliteProfileAdmission.Verify(row,file);
+            }
+            var result=new HostSqlitePackagingCohort(acquired,custody,streams,profile,bytes);
+            result.RequireCurrent(); return result;
+        } catch(Exception primary) {
+            var errors=new List<Exception>{primary};
+            for(int i=acquired.Count-1;i>=0;i--) try { acquired[i].Dispose(); }
+                catch(Exception error) { errors.Add(error); lock(FailureGate) Unresolved.Add(acquired[i]); }
+            if(errors.Count>1) throw new AggregateException("Packaging cohort admission and release failed.",errors);
+            throw;
+        }
+    }
+    public void RequireCurrent() {
+        if(disposed || streams.Count!=6 || custody.Count!=6) throw new InvalidOperationException("Packaging cohort custody is unavailable.");
+        for(int i=0;i<6;i++) custody[i].RequireHeld();
+        var manifest=streams[0]; manifest.Position=0;
+        if(manifest.Length!=manifestBytes.Length ||
+            !SHA256.HashData(manifest).SequenceEqual(SHA256.HashData(manifestBytes)))
+            throw new InvalidDataException("The held SQLite profile changed.");
+        manifest.Position=0;
+        int index=1;
+        foreach(var row in profile.Managed.Append(profile.Native))
+            HostSqliteProfileAdmission.Verify(row,streams[index++]);
+    }
+    public void Dispose() {
+        if(disposed) return;
+        var errors=new List<Exception>();
+        for(int i=acquired.Count-1;i>=0;i--) try { acquired[i].Dispose(); }
+            catch(Exception error) { errors.Add(error); lock(FailureGate) Unresolved.Add(acquired[i]); }
+        disposed=true;
+        if(errors.Count>0) throw new AggregateException("Packaging cohort release failed.",errors);
+    }
+}
+}
+'@
+        $imports = [Collections.Generic.List[string]]::new()
+        foreach ($line in $usingLines) { $imports.Add($line) }
+        $compilerText = "#nullable enable`n" + [string]::Join("`n",$imports.ToArray()) + "`n`n" +
+            [string]::Join("`n",$compilerBodies.ToArray()) + "`n" + $wrapperSource
+        Add-Type -TypeDefinition $compilerText -ErrorAction Stop
+        foreach ($index in 0..2) {
+            $sourceInput = $sourceStreams[$index];$sourceInput.Position=0
+            if ($sourceInput.Length -ne $sourceRows[$index].Bytes -or
+                [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($sourceInput)) -cne $sourceRows[$index].Sha) {
+                throw 'A shared packaging admission source changed during compilation.'
+            }
+        }
+    } catch { $primary=$_.Exception }
+    finally {
+        foreach ($sourceInput in $sourceStreams) { try { $sourceInput.Dispose() } catch { $cleanup.Add($_.Exception) } }
+    }
+    if ($null -ne $primary -or $cleanup.Count) {
+        $errors=[Collections.Generic.List[Exception]]::new()
+        if ($null -ne $primary) { $errors.Add($primary) }
+        foreach ($error in $cleanup) { $errors.Add($error) }
+        throw [AggregateException]::new('Packaging admission compilation or cleanup failed.',$errors)
+    }
+}
+function Assert-HostSqlitePackagingRoot([string]$Root) {
+    $cohort=$null;$primary=$null;$cleanup=$null
+    try {
+        $cohort=[Cerebral.Worker.HostSqlitePackagingCohort]::Open($Root,'win-x64')
+        $cohort.RequireCurrent()
+    } catch { $primary=$_.Exception }
+    finally { if ($null -ne $cohort) { try { $cohort.Dispose() } catch { $cleanup=$_.Exception } } }
+    if ($null -ne $primary -or $null -ne $cleanup) {
+        $errors=[Collections.Generic.List[Exception]]::new()
+        if ($null -ne $primary) { $errors.Add($primary) }
+        if ($null -ne $cleanup) { $errors.Add($cleanup) }
+        throw [AggregateException]::new('A fixed x64 SQLite payload or its release differs.',$errors)
+    }
+}
+function Invoke-HostSqlitePackagingCopy([string]$Source,[string]$Destination,[scriptblock]$Copy) {
+    $sourceCohort=$null;$destinationCohort=$null;$primary=$null
+    $cleanup=[Collections.Generic.List[Exception]]::new();$result=$null
+    try {
+        $sourceCohort=[Cerebral.Worker.HostSqlitePackagingCohort]::Open($Source,'win-x64')
+        $sourceCohort.RequireCurrent()
+        $result=& $Copy
+        $destinationCohort=[Cerebral.Worker.HostSqlitePackagingCohort]::Open($Destination,'win-x64')
+        $sourceCohort.RequireCurrent();$destinationCohort.RequireCurrent()
+    } catch { $primary=$_.Exception }
+    finally {
+        if ($null -ne $destinationCohort) { try { $destinationCohort.Dispose() } catch { $cleanup.Add($_.Exception) } }
+        if ($null -ne $sourceCohort) { try { $sourceCohort.Dispose() } catch { $cleanup.Add($_.Exception) } }
+    }
+    if ($null -ne $primary -or $cleanup.Count) {
+        $errors=[Collections.Generic.List[Exception]]::new()
+        if ($null -ne $primary) { $errors.Add($primary) }
+        foreach ($error in $cleanup) { $errors.Add($error) }
+        throw [AggregateException]::new('Fixed x64 SQLite payload copying or release failed.',$errors)
+    }
+    return $result
+}
+function Publish-ConversationCompanion([string]$ArtifactsRoot, [string]$WorkerStage, [string]$DestinationRoot, [string]$ProjectRoot) {
+    # This is data for a later reviewed component stage. It never admits an installer or signs a file.
+    function Open-CompanionInput([string]$Path, [long]$Maximum) {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            -not [string]::IsNullOrEmpty([string]$item.LinkType) -or $item.Length -lt 1 -or $item.Length -gt $Maximum) {
+            throw "Conversation companion input is not a bounded ordinary file: $Path"
+        }
+        $streams = @(Get-Item -LiteralPath $Path -Stream * -ErrorAction Stop)
+        if ($streams.Count -ne 1 -or $streams[0].Stream -cne ':$DATA') { throw 'Conversation companion input has an alternate stream.' }
+        return [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    }
+    function Hash-CompanionStream([IO.FileStream]$Stream) {
+        $Stream.Position = 0
+        $hash = [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($Stream))
+        $Stream.Position = 0
+        return $hash
+    }
+    function Read-CompanionText([IO.FileStream]$Stream) {
+        $bytes = [byte[]]::new([int]$Stream.Length)
+        $Stream.ReadExactly($bytes)
+        $Stream.Position = 0
+        return [Text.UTF8Encoding]::new($false, $true).GetString($bytes)
+    }
+    function Require-CompanionDirectory([string]$Path) {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            -not [string]::IsNullOrEmpty([string]$item.LinkType)) { throw "Conversation companion directory is linked: $Path" }
+    }
+    $binRoot = Join-Path $ArtifactsRoot 'bin\Cerebral.Conversation'
+    Require-CompanionDirectory $binRoot
+    $publishedPath = Join-Path $WorkerStage 'Applications\Worker\Cerebral.Conversation.dll'
+    $manifestPath = Join-Path $ProjectRoot 'src\Cerebral.Conversation\service-plugin.json'
+    $opened = [Collections.Generic.List[IO.FileStream]]::new()
+    $primary = $null
+    try {
+        $published = Open-CompanionInput $publishedPath 268435456; $opened.Add($published)
+        $publishedHash = Hash-CompanionStream $published
+        $pending = [Collections.Generic.Stack[object]]::new()
+        $pending.Push([pscustomobject]@{Path=$binRoot;Depth=0})
+        $matches = [Collections.Generic.List[object]]::new()
+        $seen = 0
+        while ($pending.Count -ne 0) {
+            $current = $pending.Pop()
+            if ($current.Depth -gt 12) { throw 'Conversation artifact depth exceeds its bound.' }
+            Require-CompanionDirectory $current.Path
+            foreach ($item in @(Get-ChildItem -LiteralPath $current.Path -Force -ErrorAction Stop)) {
+                $seen++
+                if ($seen -gt 2048 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    -not [string]::IsNullOrEmpty([string]$item.LinkType)) { throw 'Conversation artifact tree is linked or exceeds its bound.' }
+                if ($item.PSIsContainer) { $pending.Push([pscustomobject]@{Path=$item.FullName;Depth=($current.Depth+1)}); continue }
+                if ($item.Name -cne 'Cerebral.Conversation.dll') { continue }
+                $candidate = Open-CompanionInput $item.FullName 268435456
+                try {
+                    $depsPath = Join-Path $item.DirectoryName 'Cerebral.Conversation.deps.json'
+                    if ((Hash-CompanionStream $candidate) -ceq $publishedHash -and (Test-Path -LiteralPath $depsPath -PathType Leaf)) {
+                        $matches.Add([pscustomobject]@{Dll=$item.FullName;Deps=$depsPath})
+                    }
+                } finally { $candidate.Dispose() }
+            }
+        }
+        if ($matches.Count -ne 1) { throw 'Conversation DLL and companion deps are absent or ambiguous in the same Worker publish.' }
+        $dll = Open-CompanionInput $matches[0].Dll 268435456; $opened.Add($dll)
+        $deps = Open-CompanionInput $matches[0].Deps 4194304; $opened.Add($deps)
+        $manifest = Open-CompanionInput $manifestPath 65536; $opened.Add($manifest)
+        if ((Hash-CompanionStream $dll) -cne $publishedHash) { throw 'Conversation compiler and Worker publish bytes differ.' }
+        $identity = [Reflection.AssemblyName]::GetAssemblyName($matches[0].Dll)
+        $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($matches[0].Dll)
+        if ($identity.Version.ToString() -cne '1.0.21.0' -or $version.FileVersion -cne '1.0.21.0' -or
+            $version.ProductVersion -cne '1.0.21') { throw 'Conversation component version differs from the Worker publish.' }
+        $dependencies = Read-CompanionText $deps | ConvertFrom-Json -AsHashtable
+        if ($null -eq $dependencies.libraries -or -not $dependencies.libraries.ContainsKey('Cerebral.Conversation/1.0.21')) {
+            throw 'Conversation companion deps do not identify the published component.'
+        }
+        foreach ($key in @($dependencies.libraries.Keys | Where-Object { $_ -cmatch '^Cerebral\.' })) {
+            $project = $key.Split('/')[0]
+            $expected = if ($project -ceq 'Cerebral.Conversation') { '1.0.21' } elseif ($project -ceq 'Cerebral.Engine.Contracts') { '1.0.0' } else { '0.2.23' }
+            if ($key -cne "$project/$expected") { throw 'Conversation companion has a mixed Cerebral dependency version.' }
+        }
+        $manifestHash = Hash-CompanionStream $manifest
+        if ($manifestHash -cne 'f57668d5bc969415a7dcb51e50fc4a89a5c7ed96cd6a6287317cafb1daab86b9') {
+            throw 'Conversation source manifest changed from its reviewed pin.'
+        }
+        $definition = Read-CompanionText $manifest | ConvertFrom-Json -AsHashtable
+        if ($definition.schemaVersion -ne 2 -or $definition.contract -cne 'pegasus.cerebral.service' -or
+            $definition.apiVersion -ne 1 -or $definition.id -cne 'pegasus.conversation' -or
+            $definition.version -cne '1.0.21' -or $definition.assembly -cne 'Cerebral.Conversation.dll' -or
+            $definition.entryType -cne 'Cerebral.Conversation.LocalGenerationConversationServicePlugin' -or
+            @($definition.requiredHostFacets).Count -ne 1 -or
+            $definition.requiredHostFacets[0] -cne 'plugin-feature-invocation/1') {
+            throw 'Conversation source manifest identity or host facet changed.'
+        }
+        # CreateDirectoryW refuses an existing leaf; recheck the shared parent after the publishes.
+        if ((Resolve-IsolatedPublishRoot -Candidate $DestinationRoot -ProjectRoot $ProjectRoot `
+            -Configuration Release -Publish -DesktopOnly) -cne $DestinationRoot) {
+            throw 'Conversation companion destination changed after preflight.'
+        }
+        if ('CerebralBuild.CompanionDirectory' -as [type]) { throw 'Conversation directory creator type is already loaded.' }
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace CerebralBuild {
+    public static class CompanionDirectory {
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        public static extern bool CreateDirectory(string path, IntPtr securityAttributes);
+    }
+}
+'@
+        if (-not [CerebralBuild.CompanionDirectory]::CreateDirectory($DestinationRoot, [IntPtr]::Zero)) {
+            throw 'Conversation companion destination already exists or cannot be created.'
+        }
+        Require-CompanionDirectory $DestinationRoot
+        $packageRoot = Join-Path $DestinationRoot 'package'
+        if (-not [CerebralBuild.CompanionDirectory]::CreateDirectory($packageRoot, [IntPtr]::Zero)) {
+            throw 'Conversation companion package directory already exists or cannot be created.'
+        }
+        Require-CompanionDirectory $packageRoot
+        $rows = @(
+            [pscustomobject]@{Name='Cerebral.Conversation.dll';Input=$dll;Sha=$publishedHash},
+            [pscustomobject]@{Name='Cerebral.Conversation.deps.json';Input=$deps;Sha=(Hash-CompanionStream $deps)},
+            [pscustomobject]@{Name='service-plugin.json';Input=$manifest;Sha=$manifestHash}
+        )
+        foreach ($row in $rows) {
+            $target = Join-Path $packageRoot $row.Name
+            $output = [IO.FileStream]::new($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $row.Input.Position = 0; $row.Input.CopyTo($output); $output.Flush($true) } finally { $output.Dispose() }
+            if ((Get-Item -LiteralPath $target -Force).Length -ne $row.Input.Length -or
+                (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant() -cne $row.Sha) {
+                throw 'Conversation companion copy differs from its retained input.'
+            }
+        }
+        $actual = @(Get-ChildItem -LiteralPath $packageRoot -Force -ErrorAction Stop)
+        if ($actual.Count -ne 3 -or @($actual | Where-Object { $_.PSIsContainer -or $_.Name -cnotin @($rows.Name) }).Count) {
+            throw 'Conversation companion package membership changed.'
+        }
+        foreach ($row in $rows) {
+            if ((Hash-CompanionStream $row.Input) -cne $row.Sha -or
+                (Get-FileHash -LiteralPath (Join-Path $packageRoot $row.Name) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $row.Sha) {
+                throw 'Conversation companion input or output changed before report.'
+            }
+        }
+        if ((Hash-CompanionStream $published) -cne $publishedHash) { throw 'Worker publish Conversation bytes changed.' }
+        $report = [ordered]@{schema='cerebral.conversation-companion-output/1';profile='win-x64';version='1.0.21';
+            source='same-worker-publish';package=@($rows | ForEach-Object { [ordered]@{name=$_.Name;bytes=$_.Input.Length;sha256=$_.Sha} });
+            workerDllSha256=$publishedHash;requiresBuilderExitZero=$true;signingQualified=$false;installationQualified=$false}
+        $reportBytes = [Text.UTF8Encoding]::new($false).GetBytes(($report | ConvertTo-Json -Depth 5 -Compress) + "`n")
+        if ($reportBytes.Length -gt 4096) { throw 'Conversation companion report exceeds its bound.' }
+        $reportFile = [IO.FileStream]::new((Join-Path $DestinationRoot 'companion-report.json'), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $reportFile.Write($reportBytes); $reportFile.Flush($true) } finally { $reportFile.Dispose() }
+        $rootItems = @(Get-ChildItem -LiteralPath $DestinationRoot -Force -ErrorAction Stop)
+        if ($rootItems.Count -ne 2 -or @($rootItems | Where-Object {
+            ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            -not [string]::IsNullOrEmpty([string]$_.LinkType) -or
+            ($_.Name -ceq 'package' -and -not $_.PSIsContainer) -or
+            ($_.Name -ceq 'companion-report.json' -and $_.PSIsContainer) -or
+            $_.Name -cnotin @('package','companion-report.json')
+        }).Count) {
+            throw 'Conversation companion output membership changed.'
+        }
+    } catch {
+        $primary = $_.Exception
+    }
+    $failures = [Collections.Generic.List[Exception]]::new()
+    if ($null -ne $primary) { $failures.Add($primary) }
+    foreach ($stream in $opened) {
+        try { $stream.Dispose() } catch { $failures.Add($_.Exception) }
+    }
+    if ($failures.Count -eq 1) {
+        [Runtime.ExceptionServices.ExceptionDispatchInfo]::Capture($failures[0]).Throw()
+    }
+    if ($failures.Count -gt 1) {
+        throw [AggregateException]::new('Conversation companion operation and retained-input cleanup failed.',
+            [Exception[]]$failures.ToArray())
+    }
 }
 
 function Invoke-WindowsSigning([string]$PackageRoot, [string]$Scope, [string[]]$AdditionalOwnedFile = @()) {
@@ -298,17 +785,25 @@ function Invoke-WindowsSigning([string]$PackageRoot, [string]$Scope, [string[]]$
 
 # Routine development builds locally. Packaging is an explicit installation action.
 if (-not $Publish -and -not $Installer) {
-    Invoke-Checked $DotnetExecutable @('build', (Join-Path $projectRoot 'Pegasus.Cerebral.slnx'), '-c', $Configuration, $booksProperty)
+    foreach ($project in @('Cerebral.Worker','Cerebral.Integrator','Cerebral.Orchestrator')) {
+        Invoke-Checked $DotnetExecutable @('build', (Join-Path $projectRoot "src/$project/$project.csproj"), '-c', $Configuration)
+    }
     return
 }
 
 if ($Installer -and -not $SkipAcceptance) {
-    & (Join-Path $PSScriptRoot 'test-release-readiness.ps1') -Configuration $Configuration -Full -DotnetExecutable $DotnetExecutable -IncludeBooks $includeBooksValue
+    & (Join-Path $PSScriptRoot 'test-release-readiness.ps1') -Configuration $Configuration -DotnetExecutable $DotnetExecutable
 }
-New-Item -ItemType Directory -Path $deployRoot -Force | Out-Null
+Initialize-HostSqlitePackagingGate $projectRoot
+if ($isolatedPublishSelected) {
+    # The preflight requires absence; do not adopt an existing output on creation.
+    New-Item -ItemType Directory -Path $deployRoot -ErrorAction Stop | Out-Null
+} else {
+    New-Item -ItemType Directory -Path $deployRoot -Force | Out-Null
+}
 
 if (-not $SkipPublish) {
-    $restoreArguments = @($booksProperty)
+    $restoreArguments = @()
     if ($Offline) {
         # Existing packages still resolve from the user's NuGet cache. An empty,
         # local-only feed makes a missing package fail instead of downloading it.
@@ -344,7 +839,13 @@ if (-not $SkipPublish) {
                 }
             }
             $applicationDestination = if ($app -eq 'Worker') { Join-Path $windowsStage 'Applications\Worker' } else { Join-Path $windowsStage 'Applications\Desktop' }
-            Merge-PublishedApplication $applicationStage $applicationDestination $windowsStage
+            if ($app -eq 'Worker') {
+                $null = Invoke-HostSqlitePackagingCopy -Source $applicationStage -Destination $applicationDestination -Copy {
+                    Merge-PublishedApplication $applicationStage $applicationDestination $windowsStage
+                }
+            } else {
+                Merge-PublishedApplication $applicationStage $applicationDestination $windowsStage
+            }
         }
         # Keep the reusable brand package beside the installed applications as one
         # shared resource set. The desktop assembly embeds the active splash for
@@ -358,20 +859,18 @@ if (-not $SkipPublish) {
         if (Test-Path -LiteralPath $brandingDestination) { Remove-Item -LiteralPath $brandingDestination -Recurse -Force }
         New-Item -ItemType Directory -Path ([IO.Path]::GetDirectoryName($brandingDestination)) -Force | Out-Null
         Copy-Item -LiteralPath $brandingSource -Destination $brandingDestination -Recurse
-        $expectedWindowsServicePlugins = @('pegasus.browser','pegasus.programming')
-        $expectedWindowsDesktopPlugins = @('pegasus.ai-dictation','pegasus.dictation','pegasus.programming','pegasus.prompt-review','pegasus.resource-pause')
-        if ($includeBooksEnabled) {
-            $expectedWindowsServicePlugins += 'pegasus.books'
-            $expectedWindowsDesktopPlugins += 'pegasus.books'
-        }
-        Assert-IsolatedPluginLayout $windowsStage 'Service' 'service-plugin.json' $expectedWindowsServicePlugins
-        Assert-IsolatedPluginLayout $windowsStage 'Desktop' 'desktop-plugin.json' $expectedWindowsDesktopPlugins
+        Assert-CorePluginIsolation $windowsStage
         foreach ($pluginOwned in @('.playwright','playwright.ps1')) {
             if (Test-Path -LiteralPath (Join-Path $windowsStage "Applications\Worker\$pluginOwned")) {
                 throw "Browser plugin payload escaped its isolated directory: $pluginOwned"
             }
         }
         Copy-LlamaRuntime $LlamaRuntimeDirectory (Join-Path $windowsStage 'Applications\Worker\runtime')
+        if ($conversationCompanionSelected) {
+            Publish-ConversationCompanion -ArtifactsRoot $publishArtifacts -WorkerStage $windowsStage `
+                -DestinationRoot $ConversationCompanionRoot -ProjectRoot $projectRoot
+        }
+        Assert-HostSqlitePackagingRoot (Join-Path $windowsStage 'Applications\Worker')
         $windowsOutput = Join-Path $deployRoot 'win-x64'
         $previousWindows = Join-Path $publicationStage 'previous'
         $publicationRecoveryRequired = $true
@@ -380,6 +879,7 @@ if (-not $SkipPublish) {
         }
         try {
             Move-Item -LiteralPath $windowsStage -Destination $windowsOutput
+            Assert-HostSqlitePackagingRoot (Join-Path $windowsOutput 'Applications\Worker')
             $publicationRecoveryRequired = $false
         } catch {
             $publicationError = $_
@@ -406,28 +906,23 @@ if (-not $SkipPublish) {
             # the full Cerebral desktop or a preinstalled .NET runtime.
             $standaloneWorkers = Join-Path $deployRoot 'Workers'
             New-Item -ItemType Directory -Path $standaloneWorkers -Force | Out-Null
-            foreach ($rid in @('win-x64','win-arm64','win-x86')) {
+            foreach ($rid in @('win-x64','win-arm64')) {
                 $workerStage = Join-Path $publishArtifacts "workers\$rid"
                 Invoke-Checked $DotnetExecutable (@('publish', (Join-Path $projectRoot 'src\Cerebral.Worker\Cerebral.Worker.csproj'), '-c', $Configuration, '-r', $rid, '--self-contained', 'true', '--artifacts-path', $publishArtifacts, '-o', $workerStage) + $restoreArguments)
                 foreach ($pluginOwned in @('.playwright','playwright.ps1')) {
                     $leak = Join-Path $workerStage $pluginOwned
                     if (Test-Path -LiteralPath $leak) { Remove-Item -LiteralPath $leak -Recurse -Force }
                 }
-                $expectedServicePlugins = if ($rid -eq 'win-x64') { @('pegasus.browser','pegasus.programming') } else { @('pegasus.programming') }
-                if ($includeBooksEnabled) { $expectedServicePlugins += 'pegasus.books' }
-                Assert-IsolatedPluginLayout $workerStage 'Service' 'service-plugin.json' $expectedServicePlugins
-                if ($rid -ne 'win-x64' -and (Test-Path -LiteralPath (Join-Path $workerStage 'Plugins\Service\pegasus.browser'))) {
-                    throw "The x64-only Browser runtime was published into the $rid Worker package."
-                }
+                Assert-CorePluginIsolation $workerStage
                 if ($rid -eq 'win-x64') { Copy-LlamaRuntime $LlamaRuntimeDirectory (Join-Path $workerStage 'runtime') }
+                if ($rid -eq 'win-x64') { Assert-HostSqlitePackagingRoot $workerStage }
                 Move-Item -LiteralPath $workerStage -Destination (Join-Path $standaloneWorkers $rid)
+                if ($rid -eq 'win-x64') { Assert-HostSqlitePackagingRoot (Join-Path $standaloneWorkers $rid) }
             }
             if (-not $WindowsOnly) {
                 $linuxArm64Root = Join-Path $standaloneWorkers 'linux-arm64'
                 Invoke-Checked $DotnetExecutable (@('publish', (Join-Path $projectRoot 'src\Cerebral.Worker\Cerebral.Worker.csproj'), '-c', $Configuration, '-r', 'linux-arm64', '--self-contained', 'true', '--artifacts-path', $publishArtifacts, '-o', (Join-Path $linuxArm64Root 'Worker')) + $restoreArguments)
-                $expectedLinuxServicePlugins = @('pegasus.programming')
-                if ($includeBooksEnabled) { $expectedLinuxServicePlugins += 'pegasus.books' }
-                Assert-IsolatedPluginLayout (Join-Path $linuxArm64Root 'Worker') 'Service' 'service-plugin.json' $expectedLinuxServicePlugins
+                Assert-CorePluginIsolation (Join-Path $linuxArm64Root 'Worker')
                 Copy-LinuxArm64LlamaRuntime $LinuxArm64LlamaRuntimeDirectory (Join-Path $linuxArm64Root 'Worker\runtime')
                 Copy-Item -LiteralPath (Join-Path $projectRoot 'setup\install-linux.sh') -Destination (Join-Path $linuxArm64Root 'install-linux.sh') -Force
             }
@@ -451,8 +946,10 @@ if (-not $SkipPublish) {
         }
     }
 }
+Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'win-x64\Applications\Worker')
+if (-not $DesktopOnly) { Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'Workers\win-x64') }
 Invoke-WindowsSigning (Join-Path $deployRoot 'win-x64') $SigningScope
-foreach ($rid in $(if ($DesktopOnly) { @() } else { @('win-x64','win-arm64','win-x86') })) {
+foreach ($rid in $(if ($DesktopOnly) { @() } else { @('win-x64','win-arm64') })) {
     $standaloneWorkerRoot = Join-Path $deployRoot "Workers\$rid"
     if ($SigningScope -eq 'Release') {
         Invoke-WindowsSigning $standaloneWorkerRoot 'Release'
@@ -466,6 +963,8 @@ foreach ($rid in $(if ($DesktopOnly) { @() } else { @('win-x64','win-arm64','win
         )
     }
 }
+Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'win-x64\Applications\Worker')
+if (-not $DesktopOnly) { Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'Workers\win-x64') }
 if (-not $Installer) { return }
 foreach ($app in @('Worker','Integrator','Orchestrator')) {
     $group = if ($app -eq 'Worker') { 'Worker' } else { 'Desktop' }
@@ -559,134 +1058,14 @@ if ($ExcludeStarterModel) {
     Write-Warning 'No starter model package was built. Supply -StarterModelPath to create Models\Pegasus-Cerebral-Starter.CerebralLLM.'
 }
 
-# Export the current signed desktop generations as independently installable packages.
-# Plugin-owned runtimes and models are bound from relative build inputs and travel inside
-# their .CerebralPlugin package, while remaining outside the NSIS executable itself.
-& (Join-Path $PSScriptRoot 'package-desktop-plugins.ps1') `
-    -SourceRoot (Join-Path $deployRoot 'win-x64\Plugins\Desktop') `
-    -OutputRoot (Join-Path $deployRoot 'Plugins') `
-    -ProjectRoot $projectRoot `
-    -ResourceBindingsPath (Join-Path $projectRoot 'setup\plugin-package-resources.json')
-& (Join-Path $PSScriptRoot 'package-installer-features.ps1') `
-    -SourceRoot (Join-Path $deployRoot 'win-x64') `
-    -OutputRoot (Join-Path $deployRoot 'Features')
+# Prepackaged components are independent inputs. Core builds never compile,
+# overwrite or prune deploy/Plugins or the legacy deploy/Features folder.
+# The kit exposes its sibling Plugins inbox to ordinary Configuration for review.
 
 # The small installer bootstrap references these adjacent helpers at install time.
-# Keep deploy runnable for local acceptance; the installation-kit builder reproduces
-# this Support layout atomically beside the released installer.
 $supportRoot = Join-Path $deployRoot 'Support'
 New-Item -ItemType Directory -Path $supportRoot -Force | Out-Null
-foreach ($helper in @('Install-CerebralCore.ps1','Install-CerebralWorker.ps1','Install-CerebralFeature.ps1','Install-CerebralPluginResources.ps1','Register-CerebralOwnerPipe.ps1','Cache-CerebralInstallationSource.ps1','Get-CerebralInstallerState.ps1')) {
+foreach ($helper in @('Install-CerebralCore.ps1','Install-CerebralWorker.ps1','Install-CerebralFeature.ps1','Install-CerebralPluginResources.ps1','Register-CerebralOwnerPipe.ps1','Register-CerebralUserWorker.ps1','Cache-CerebralInstallationSource.ps1','Get-CerebralInstallerState.ps1')) {
     Copy-Item -LiteralPath (Join-Path $projectRoot "setup\$helper") -Destination (Join-Path $supportRoot $helper) -Force
 }
 
-# Prefer the compiler's ordinary CLI boundary. Packaging presentation and orchestration
-# belong to this script; NSIS only needs to compile one declared source file. This also
-# prevents a PAO-owned parent build from recursively submitting another PAO mutation.
-if (-not $NsisCompiler) {
-    $nsisCandidates = [Collections.Generic.List[string]]::new()
-    $nsisCommand = Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($nsisCommand) { $nsisCandidates.Add($nsisCommand.Source) }
-    $programFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
-    $programFiles64 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
-    foreach ($candidate in @(
-        (Join-Path $programFilesX86 'NSIS\makensis.exe'),
-        (Join-Path $programFiles64 'NSIS\makensis.exe'),
-        (Join-Path $projectRoot '.runtime\tools\nsis\makensis.exe')
-    )) {
-        if (-not [string]::IsNullOrWhiteSpace($candidate)) { $nsisCandidates.Add($candidate) }
-    }
-    $resolvedNsisCompiler = $nsisCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    $NsisCompiler = if ($resolvedNsisCompiler) { [string]$resolvedNsisCompiler } else { $null }
-}
-
-# When NSIS has not been installed as an ordinary tool, locate the independently
-# installed Cortex and use its fixed typed compiler operation as a compatibility path.
-$publishedWorker = Join-Path $deployRoot 'win-x64\Applications\Worker\Cerebral.Worker.exe'
-$pao = $null
-if (-not $NsisCompiler) {
-try {
-    $probe = [Diagnostics.ProcessStartInfo]::new($publishedWorker)
-    $probe.UseShellExecute = $false
-    $probe.CreateNoWindow = $true
-    $probe.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
-    $probe.RedirectStandardOutput = $true
-    $probe.RedirectStandardError = $true
-    $probe.ArgumentList.Add('manage')
-    $probe.ArgumentList.Add('cortex-locate')
-    $process = [Diagnostics.Process]::Start($probe)
-    try {
-        $output = $process.StandardOutput.ReadToEndAsync()
-        $errorOutput = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit(30000)) {
-            $process.Kill($true)
-            $process.WaitForExit(5000) | Out-Null
-            throw 'Installed Cortex discovery timed out.'
-        }
-        if ($process.ExitCode -ne 0) { throw "Installed Cortex discovery failed: $($errorOutput.GetAwaiter().GetResult())" }
-        $location = $output.GetAwaiter().GetResult() | ConvertFrom-Json
-        $pao = $location.paoPath
-        if (-not $pao -or -not [IO.Path]::IsPathFullyQualified($pao) -or -not (Test-Path -LiteralPath $pao -PathType Leaf)) {
-            throw 'Installed Cortex discovery did not return an existing absolute PAO path.'
-        }
-    } finally { $process.Dispose() }
-} catch {
-    $pao = $null
-    if (-not $NsisCompiler) { throw }
-    Write-Warning "Installed Cortex discovery is unavailable; using the explicitly supplied NSIS compiler. $($_.Exception.Message)"
-}
-}
-if ($NsisCompiler) {
-    if (-not [IO.Path]::IsPathFullyQualified($NsisCompiler) -or -not (Test-Path -LiteralPath $NsisCompiler -PathType Leaf)) {
-        throw 'Supply -NsisCompiler with an existing absolute makensis.exe path.'
-    }
-    $NsisCompiler = [IO.Path]::GetFullPath($NsisCompiler)
-}
-
-function Invoke-NsisCompilation([string]$SourcePath, [string]$OutputPath) {
-    $source = [IO.Path]::GetFullPath($SourcePath)
-    $output = [IO.Path]::GetFullPath($OutputPath)
-    if (-not $output.StartsWith($projectRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Installer output escaped the workspace.' }
-    if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Force }
-    $compiled = $false
-    if ($pao) {
-        $start = [Diagnostics.ProcessStartInfo]::new($pao)
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $start.RedirectStandardOutput = $true
-        $start.RedirectStandardError = $true
-        foreach ($argument in @('--json','nsis','build',$source,$output,"cwd=$projectRoot",'tmo=600')) { $start.ArgumentList.Add($argument) }
-        $process = [Diagnostics.Process]::Start($start)
-        try {
-            $stdout = $process.StandardOutput.ReadToEndAsync()
-            $stderr = $process.StandardError.ReadToEndAsync()
-            if (-not $process.WaitForExit(620000)) {
-                $process.Kill($true); $process.WaitForExit(5000) | Out-Null
-                throw 'Pegasus NSIS execution timed out.'
-            }
-            $exit = $process.ExitCode
-            $message = @($stdout.GetAwaiter().GetResult(), $stderr.GetAwaiter().GetResult()).Where({ -not [string]::IsNullOrWhiteSpace($_) }) -join "`n"
-        } finally { $process.Dispose() }
-        $outcome = Get-PaoNsisOutcome $message $exit
-        if ($outcome -eq 'complete' -and (Test-Path -LiteralPath $output -PathType Leaf)) { $compiled = $true }
-        else {
-            if ($outcome -ne 'unsubmitted') { throw "Pegasus NSIS build failed or its execution outcome is unconfirmed: $message" }
-            if (-not $NsisCompiler) { throw "Pegasus Cortex NSIS is unavailable. Retry after Cortex is ready or supply -NsisCompiler with an installed makensis.exe path. $message" }
-            if (Test-Path -LiteralPath $output) { throw "Pegasus NSIS left output after a failed request; inspect it before retrying. $message" }
-            Write-Warning 'Pegasus Cortex NSIS is unavailable. Using the explicitly supplied compiler; no Cortex configuration changed.'
-        }
-    }
-    if (-not $compiled) {
-        if (-not $NsisCompiler) { throw 'Pegasus Cortex NSIS is unavailable. Supply -NsisCompiler with an installed makensis.exe path.' }
-        Invoke-Checked $NsisCompiler @('/V2', "/DPAO_OUT=$output", $source)
-    }
-    if (-not (Test-Path -LiteralPath $output -PathType Leaf)) { throw "NSIS did not produce the expected installer: $output" }
-}
-
-$installerPath = Join-Path $deployRoot 'Cerebral-Setup.exe'
-$workerInstallerPath = Join-Path $deployRoot 'Cerebral-Worker-Setup.exe'
-Invoke-NsisCompilation (Join-Path $projectRoot 'setup\Cerebral.nsi') $installerPath
-Invoke-NsisCompilation (Join-Path $projectRoot 'setup\Worker.nsi') $workerInstallerPath
-Invoke-WindowsSigning $deployRoot 'Explicit' @('Cerebral-Setup.exe','Cerebral-Worker-Setup.exe')
-Write-Host "Current installer: $installerPath"
-Write-Host "Current standalone Worker installer: $workerInstallerPath"

@@ -1,6 +1,10 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using Cerebral.Client;
 using Cerebral.Core;
@@ -26,10 +30,167 @@ public static class WorkerProvisioningTests
             try { action(); return false; }
             catch (Exception error) when (error is ArgumentException or InvalidOperationException or InvalidDataException) { return true; }
         }
+        static bool RejectsAccess(Action action)
+        {
+            try { action(); return false; }
+            catch (Exception error) when (error is UnauthorizedAccessException or InvalidDataException) { return true; }
+        }
 
         try
         {
             Directory.CreateDirectory(root);
+            var unsupportedLinuxAbi = false;
+            try { _ = WorkerInvitationOutputUnix.FlagsForArchitecture(Architecture.X86); }
+            catch (PlatformNotSupportedException) { unsupportedLinuxAbi = true; }
+            Check(WorkerInvitationOutputUnix.FlagsForArchitecture(Architecture.X64) == (0x10000, 0x20000) &&
+                  WorkerInvitationOutputUnix.FlagsForArchitecture(Architecture.Arm64) == (0x4000, 0x8000) &&
+                  unsupportedLinuxAbi,
+                "Linux descriptor flags distinguish x64 and ARM64 rather than sharing unsafe values");
+            Check(WorkerInvitationOutputUnix.SupportedFileSystem(0xEF53) &&
+                  WorkerInvitationOutputUnix.SupportedFileSystem(0x58465342) &&
+                  WorkerInvitationOutputUnix.SupportedFileSystem(0x9123683E) &&
+                  WorkerInvitationOutputUnix.SupportedFileSystem(0x01021994) &&
+                  !WorkerInvitationOutputUnix.SupportedFileSystem(0x794c7630) &&
+                  !WorkerInvitationOutputUnix.SupportedFileSystem(0x6969) &&
+                  !WorkerInvitationOutputUnix.SupportedFileSystem(0x9fa0),
+                "Linux invitation output admits only the closed local filesystem profile");
+            var statx = new byte[256];
+            BinaryPrimitives.WriteUInt32LittleEndian(statx.AsSpan(0), 0x30f);
+            BinaryPrimitives.WriteUInt32LittleEndian(statx.AsSpan(16), 1);
+            BinaryPrimitives.WriteUInt32LittleEndian(statx.AsSpan(20), 1001);
+            BinaryPrimitives.WriteUInt16LittleEndian(statx.AsSpan(28), 0x81a4);
+            BinaryPrimitives.WriteUInt64LittleEndian(statx.AsSpan(32), 0x1020304050607080);
+            BinaryPrimitives.WriteUInt64LittleEndian(statx.AsSpan(40), 123);
+            BinaryPrimitives.WriteUInt32LittleEndian(statx.AsSpan(136), 8);
+            BinaryPrimitives.WriteUInt32LittleEndian(statx.AsSpan(140), 2);
+            var decoded = WorkerInvitationOutputUnix.DecodeStatx(statx);
+            BinaryPrimitives.WriteUInt32LittleEndian(statx.AsSpan(0), 0x30e);
+            var missingStatxField = false;
+            try { _ = WorkerInvitationOutputUnix.DecodeStatx(statx); }
+            catch (PlatformNotSupportedException) { missingStatxField = true; }
+            Check(decoded is { Uid: 1001, Mode: 0x81a4, Links: 1, Inode: 0x1020304050607080,
+                      Major: 8, Minor: 2, Size: 123 } && missingStatxField,
+                "Linux statx decoder uses fixed owner, mode, identity and size offsets and refuses missing fields");
+            if (OperatingSystem.IsWindows())
+            {
+                using var operatorIdentity = WindowsIdentity.GetCurrent();
+                var operatorSid = operatorIdentity.User ?? throw new InvalidOperationException("The fixture needs an operator SID.");
+                var privateDirectory = Path.Combine(root, "private-invitations");
+                var directorySecurity = new DirectorySecurity();
+                directorySecurity.SetOwner(operatorSid);
+                directorySecurity.SetAccessRuleProtection(true, false);
+                foreach (var principal in new[] { operatorSid.Value, "S-1-5-18", "S-1-5-32-544" })
+                    directorySecurity.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(principal),
+                        FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                        PropagationFlags.None, AccessControlType.Allow));
+                new DirectoryInfo(root).SetAccessControl(directorySecurity);
+                new DirectoryInfo(privateDirectory).Create(directorySecurity);
+                var output = Path.Combine(privateDirectory, "Pegasus-Fixture.CerebralWorker");
+                static byte[] Descriptor(SecurityIdentifier owner, params GenericAce[] entries)
+                {
+                    var acl = new RawAcl(2, entries.Length);
+                    for (var index = 0; index < entries.Length; index++) acl.InsertAce(index, entries[index]);
+                    var descriptor = new RawSecurityDescriptor(ControlFlags.DiscretionaryAclPresent, owner, null, null, acl);
+                    var bytes = new byte[descriptor.BinaryLength];
+                    descriptor.GetBinaryForm(bytes, 0);
+                    return bytes;
+                }
+                static CommonAce Allow(SecurityIdentifier principal, int rights, AceFlags flags = AceFlags.None,
+                    bool callback = false) => new(flags, AceQualifier.AccessAllowed, rights, principal, callback, []);
+                static CommonAce Deny(SecurityIdentifier principal, int rights) =>
+                    new(AceFlags.None, AceQualifier.AccessDenied, rights, principal, false, []);
+                var foreign = new SecurityIdentifier("S-1-5-11");
+                var ownerAllow = Allow(operatorSid, (int)FileSystemRights.FullControl);
+                var safeRead = Allow(foreign, unchecked((int)0x001200A9));
+                var safeDescriptor = Descriptor(operatorSid, Deny(foreign, 0x2), safeRead, ownerAllow);
+                WorkerInvitationOutput.RequireRawAccessDescriptor(safeDescriptor, operatorSid.Value, privateLeaf: false);
+                Check(RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(safeDescriptor,
+                          operatorSid.Value, privateLeaf: true)) &&
+                      RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                          Descriptor(operatorSid, Allow(foreign, unchecked((int)0x10000000)), ownerAllow), operatorSid.Value, false)) &&
+                      RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                          Descriptor(operatorSid, Allow(foreign, unchecked((int)0x40000000)), ownerAllow), operatorSid.Value, false)) &&
+                      RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                          Descriptor(operatorSid, Allow(foreign, 0x2), ownerAllow), operatorSid.Value, false)) &&
+                      RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                          Descriptor(operatorSid, Allow(foreign, 0x100), ownerAllow), operatorSid.Value, false)),
+                    "raw invitation ACL admits read-only ancestor access but rejects private foreign or generic mutation rights");
+                WorkerInvitationOutput.RequireRawAccessDescriptor(
+                    Descriptor(operatorSid, Allow(foreign, unchecked((int)0x10000000), AceFlags.InheritOnly), ownerAllow),
+                    operatorSid.Value, privateLeaf: false);
+                Check(RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                          Descriptor(operatorSid, Allow(foreign, 0x1, callback: true), ownerAllow), operatorSid.Value, false)) &&
+                      RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                          Descriptor(operatorSid, new ObjectAce(AceFlags.None, AceQualifier.AccessAllowed, 0x1,
+                              foreign, ObjectAceFlags.ObjectAceTypePresent, Guid.NewGuid(), Guid.Empty, false, []), ownerAllow),
+                          operatorSid.Value, false)) &&
+                      RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                          Descriptor(operatorSid, Allow(foreign, 0x02000000), ownerAllow), operatorSid.Value, false)),
+                    "raw invitation ACL refuses callback, object and unknown rights while allowing inherit-only ancestor rules");
+                foreach (var flags in new[] { ControlFlags.None, ControlFlags.DiscretionaryAclPresent })
+                {
+                    var nullAcl = new RawSecurityDescriptor(flags, operatorSid, null, null, null);
+                    var bytes = new byte[nullAcl.BinaryLength];
+                    nullAcl.GetBinaryForm(bytes, 0);
+                    Check(RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(bytes,
+                        operatorSid.Value, privateLeaf: false)),
+                        "missing or null invitation DACL never appears as an empty harmless rule list");
+                }
+                var unicodePath = @"C:\Temp\Pégasus-漢😀.CerebralWorker";
+                var nsisBytes = WorkerInvitationOutput.EncodeNsisPath(unicodePath);
+                Check(nsisBytes[0] == 'C' && nsisBytes[1] == 0 &&
+                      new UnicodeEncoding(false, false, true).GetString(nsisBytes) == unicodePath + "\r\n" &&
+                      !nsisBytes.AsSpan().StartsWith(new byte[] { 0xFF, 0xFE }) &&
+                      Rejects(() => WorkerInvitationOutput.EncodeNsisPath("bad\rpath")) &&
+                      Rejects(() => WorkerInvitationOutput.EncodeNsisPath("bad\npath")) &&
+                      Rejects(() => WorkerInvitationOutput.EncodeNsisPath("bad\0path")) &&
+                      Rejects(() => WorkerInvitationOutput.EncodeNsisPath("bad\uD800path")) &&
+                      Rejects(() => WorkerInvitationOutput.Inspect(root, "Fixture",
+                          Path.Combine(privateDirectory, "COM¹.txt.CerebralWorker"))),
+                    "installer path projection preserves Unicode without BOM and rejects superscript device aliases");
+                var closeOrder = new List<string>();
+                var closeFailure = WorkerInvitationOutput.CloseAll(
+                    () => { closeOrder.Add("stream"); throw new IOException("synthetic stream close"); },
+                    new Action[] { () => { closeOrder.Add("parent2"); throw new IOException("synthetic parent close"); },
+                        () => closeOrder.Add("parent1") });
+                Check(closeOrder.SequenceEqual(["stream", "parent2", "parent1"]) &&
+                      closeFailure is AggregateException { InnerExceptions.Count: 2 },
+                    "a stream close failure does not skip retained ancestor releases or hide cleanup uncertainty");
+                var preview = WorkerInvitationOutput.Inspect(root, "Fixture", output);
+                Check(preview is { Intent: "explicit", Location: "explicit", Ready: true } &&
+                      preview.Path == output && !File.Exists(output),
+                    "invitation preview resolves an explicit private path without creating a file");
+                var defaultName = "Fixture" + Guid.NewGuid().ToString("N");
+                var selectedDefault = WorkerInvitationOutput.Inspect(root, defaultName, null);
+                var staleDefault = Path.Combine(root, "earlier-default", "Pegasus-" + defaultName + ".CerebralWorker");
+                var stalePinRejected = false;
+                try { using var _ = WorkerInvitationOutput.Reserve(root, defaultName, null, staleDefault); }
+                catch (InvalidOperationException) { stalePinRejected = true; }
+                Check(stalePinRejected && selectedDefault.Location == "operator-profile" && !File.Exists(selectedDefault.Path),
+                    "a stale reviewed default destination refuses before creating the newly selected output");
+                using (var reserved = WorkerInvitationOutput.Reserve(root, "Fixture", output))
+                {
+                    Check(!reserved.Existing && reserved.Path == output && File.Exists(output),
+                        "invitation reservation creates one private file before any provisioning mutation");
+                    reserved.Stream.Write(Encoding.UTF8.GetBytes("fixture-only"));
+                    reserved.Stream.Flush(true);
+                }
+                using (var retained = WorkerInvitationOutput.Reserve(root, "Fixture", output))
+                {
+                    var contents = new byte[checked((int)retained.Stream.Length)];
+                    retained.Stream.ReadExactly(contents);
+                    Check(retained.Existing && Encoding.UTF8.GetString(contents) == "fixture-only",
+                        "invitation reuse retains the exact existing private file without overwrite");
+                }
+                directorySecurity.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier("S-1-5-19"),
+                    FileSystemRights.Modify, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                    PropagationFlags.None, AccessControlType.Allow));
+                new DirectoryInfo(root).SetAccessControl(directorySecurity);
+                var afterPlannedGrant = WorkerInvitationOutput.Inspect(root, defaultName, null);
+                Check(afterPlannedGrant.Path == selectedDefault.Path && afterPlannedGrant.Location == "operator-profile" &&
+                      !File.Exists(afterPlannedGrant.Path),
+                    "planned Worker service access to data leaves the private default path stable without writing it");
+            }
             var now = DateTimeOffset.UtcNow;
             var invitation = new WorkerProvisioningPackage("worker-1", "Garage % Worker = ARM64",
                 "http://garage-worker:2667", "installation-1", "provisioning-1", now.AddHours(1), new string('A', 48));

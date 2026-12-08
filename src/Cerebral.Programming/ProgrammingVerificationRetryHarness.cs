@@ -48,7 +48,7 @@ public sealed class ProgrammingVerificationRetryHarness : IAgentHarness
         ArgumentNullException.ThrowIfNull(snapshot);
         if (snapshot.Submission.DefinitionId != ProgrammingAgentHarness.Id ||
             snapshot.Submission.DefinitionVersion != Descriptor.Version)
-            return new(snapshot.State.Clone(), new CompleteWorkflow(CerebralJson.Element(new
+            return new(snapshot.State.Clone(), new CompleteWorkflow(ProgrammingJson.Element(new
                 { summary = "Verification retry protection requires the exact Develop " + Descriptor.Version + " edition." }), false));
         return policy.Advance(snapshot);
     }

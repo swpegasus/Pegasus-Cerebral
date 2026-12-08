@@ -26,6 +26,14 @@ public sealed partial class ConversationAgentHarness
     private static JsonElement GenerationActionSchema(HarnessState state)
     {
         var alternatives = new JsonArray();
+        if (state.AgentDirectoryAvailable)
+            alternatives.Add(JsonNode.Parse(AgentDirectoryActionSchema().GetRawText()));
+        if (state.ChildOutcomeAvailable)
+            alternatives.Add(JsonNode.Parse("""{"type":"object","properties":{"action":{"const":"childResult"},"runId":{"type":"string","minLength":1,"maxLength":128},"revision":{"type":"integer","minimum":1},"outcomeSha256":{"type":"string","minLength":64,"maxLength":64},"offset":{"type":"integer","minimum":0,"maximum":182272},"limit":{"type":"integer","minimum":4,"maximum":16384}},"required":["action","runId","revision","outcomeSha256","offset","limit"],"additionalProperties":false}"""));
+        if (state.TaskWorkflowAvailable)
+            alternatives.Add(JsonNode.Parse(Element(new { type = "object", properties = new
+            { action = new { @const = "taskWorkflow" }, request = Cerebral.Contracts.Collaboration.CerebralTaskWorkflowSchema.ForCapabilities(state.TaskProgressAvailable, state.TaskRetainedEvidenceAvailable) },
+                required = new[] { "action", "request" }, additionalProperties = false }).GetRawText()));
         foreach (var variant in ActionSchema.GetProperty("oneOf").EnumerateArray())
             if (variant.GetProperty("properties").GetProperty("action").GetProperty("const").GetString() != "tool")
             {
@@ -55,6 +63,10 @@ public sealed partial class ConversationAgentHarness
                         workerContextId = new { type = "string", minLength = 1, maxLength = 128,
                             description = "Omit this property for a new worker. For reuse, send only an exact host-returned workerContextId. Never send null." },
                         workerName = new { type = "string", minLength = 1, maxLength = 128 },
+                        workerLifetime = new { type = "string", @enum = new[] { "persistent", "oneOff" } },
+                        task = TaskCoordinateSchema(),
+                        nextTaskPlan = TaskCoordinateSchema(),
+                        selectJobEvidenceBeforeSubmit = new { type = "boolean", description = "Optional task-bound evidence selection before submission; default false. No automatic export." },
                         requestedReasoningTokens = new { type = "integer", minimum = 0, maximum = 32768 },
                         requestedContextTokens = new { type = "integer", minimum = 512, maximum = 1048576 },
                         requestedResponseTokens = new { type = "integer", minimum = 128, maximum = 131072 },
@@ -64,6 +76,11 @@ public sealed partial class ConversationAgentHarness
                 }).ToArray() }
             } }, required = new[] { "action", "assignments" }, additionalProperties = false
         }).GetRawText()));
+        if (!state.TaskRetainedEvidenceAvailable)
+            foreach (var branch in alternatives)
+                if (branch?["properties"]?["action"]?["const"]?.GetValue<string>() == "delegate")
+                    foreach (var helper in branch["properties"]!["assignments"]!["items"]!["oneOf"]!.AsArray())
+                        helper!["properties"]!.AsObject().Remove("selectJobEvidenceBeforeSubmit");
         // A current revision-checked mutation must not lose its generation branch to a
         // later optional schema. This prioritizes guidance only; host admission is unchanged.
         foreach (var tool in state.Selected.Where(tool => ModelToolExecutable(state, tool.Name)).Reverse().OrderBy(tool =>
@@ -215,6 +232,7 @@ public sealed partial class ConversationAgentHarness
         {
             case "answer":
             case "final": ObjectFields(action, ["action", "text"], []); RequiredText(action, "text", 32768); break;
+            case "reply": ObjectFields(action, ["action", "text"], []); RequiredText(action, "text", 32768); break;
             case "coordinate": ObjectFields(action, ["action", "instruction"], []); RequiredText(action, "instruction", 8192); break;
             case "blocked": ObjectFields(action, ["action", "reason"], []); RequiredText(action, "reason", 4000); break;
             case "reasoning":
@@ -249,8 +267,19 @@ public sealed partial class ConversationAgentHarness
                 if (action.GetProperty("arguments").ValueKind != JsonValueKind.Object)
                     throw new ArgumentException("Tool arguments must be an object.");
                 break;
+            case "agentDirectory":
+                ObjectFields(action, ["action", "request"], []);
+                _ = Cerebral.Contracts.Collaboration.AgentDirectoryContract.ParseRequest(action.GetProperty("request")); break;
+            case "childResult":
+                ObjectFields(action, ["action", "runId", "revision", "outcomeSha256", "offset", "limit"], []);
+                _ = ReadChildAction(action); break;
             case "questions":
                 ObjectFields(action, ["action", "fields"], []); _ = ReadQuestions(action.GetProperty("fields")); break;
+            case "taskWorkflow":
+                ObjectFields(action, ["action", "request"], []);
+                _ = action.GetProperty("request").Deserialize<Cerebral.Contracts.Collaboration.CerebralTaskWorkflowRequest>(Json) ??
+                    throw new ArgumentException("An exact typed task workflow request is required.");
+                break;
             case "delegate":
                 ObjectFields(action, ["action", "assignments"], []);
                 var assignments = action.GetProperty("assignments");
@@ -259,10 +288,13 @@ public sealed partial class ConversationAgentHarness
                 for (var assignmentIndex = 0; assignmentIndex < assignments.GetArrayLength(); assignmentIndex++)
                 {
                     var assignment = assignments[assignmentIndex];
-                    ObjectFields(assignment, ["profileId", "profileRevision", "instruction"], ["workerContextId", "workerName", "requestedReasoningTokens",
+                    ObjectFields(assignment, ["profileId", "profileRevision", "instruction"], ["workerContextId", "workerName", "workerLifetime", "task", "nextTaskPlan", "selectJobEvidenceBeforeSubmit", "requestedReasoningTokens",
                         "requestedContextTokens", "requestedResponseTokens", "maxContextTokens", "maxResponseTokens"]);
                     RequiredText(assignment, "profileId", 128); RequiredText(assignment, "instruction", 8192);
                     Integer(assignment.GetProperty("profileRevision"), 0, int.MaxValue);
+                    if (assignment.TryGetProperty("selectJobEvidenceBeforeSubmit", out var selectCopies) &&
+                        selectCopies.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                        throw new ArgumentException("Evidence selection opt-in must be boolean.");
                     foreach (var name in new[] { "workerContextId", "workerName" })
                         if (assignment.TryGetProperty(name, out var optionalText))
                         {
@@ -459,6 +491,14 @@ public sealed partial class ConversationAgentHarness
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public string? WorkerName { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? WorkerLifetime { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public Cerebral.Contracts.Collaboration.CerebralTaskCoordinate? Task { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public Cerebral.Contracts.Collaboration.CerebralTaskCoordinate? NextTaskPlan { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool SelectJobEvidenceBeforeSubmit { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public int? RequestedContextTokens { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public int? RequestedResponseTokens { get; init; }
@@ -474,8 +514,15 @@ public sealed partial class ConversationAgentHarness
         IReadOnlyList<HelperEntry>? Helpers = null, PluginSourceCoordinate? PluginSource = null);
     private sealed record HistoryData(ContextWindow Context, bool HasOlder, long? BeforeSequence, long SnapshotSequence)
     {
+        public bool ChildOutcomeAvailable { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool AgentDirectoryAvailable { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public MainHostActions? MainHostActions { get; init; }
+        public bool TaskWorkflowAvailable { get; init; }
+        public bool TaskProgressAvailable { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool TaskRetainedEvidenceAvailable { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public ReasoningAdjustmentPolicy? ReasoningAdjustment { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -561,10 +608,25 @@ public sealed partial class ConversationAgentHarness
     private sealed record KnownFileRevision(string Path, string Sha256, string EffectId);
     private sealed record PendingToolGeneration(ToolGenerationRequest Request, string SourceEffectId, int Attempt = 1);
     private sealed record ChildCheckFailures(bool Failed, bool Cancelled, bool Unknown = false);
-    private sealed record HarnessState
+    private sealed partial record HarnessState
     {
+        public bool ChildOutcomeAvailable { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool AgentDirectoryAvailable { get; init; }
+        public IReadOnlyList<ChildOutcomeHandle> ChildHandles { get; init; } = [];
+        public ChildOutcomeRequest? PendingChildRead { get; init; }
+        public ChildOutcomeHandle? StaleChild { get; init; }
+        public IReadOnlyList<string> ChildReads { get; init; } = [];
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public JsonElement? PendingAgentDirectory { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public IReadOnlyList<string>? AgentDirectoryReads { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public MainHostActions? MainHostActions { get; init; }
+        public bool TaskWorkflowAvailable { get; init; }
+        public bool TaskProgressAvailable { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool TaskRetainedEvidenceAvailable { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public RequiredReadDisplayState? RequiredReadDisplays { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -577,6 +639,8 @@ public sealed partial class ConversationAgentHarness
         public TaskBudgetAdmission? TaskBudget { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public TaskBudgetGenerationReceipt? PendingTaskBudgetGeneration { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public StructuredRejectionRepairState? StructuredRejectionRepair { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public int? SelectedContextTokens { get; init; }
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -682,6 +746,8 @@ public sealed partial class ConversationAgentHarness
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public JsonElement? InternetToolArguments { get; init; }
         public Cerebral.Contracts.Collaboration.CollaborationQuestionBinding? PendingCollaboration { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? PendingOwnerReplyRequestId { get; init; }
         public ReceiptRequest? PendingReceipt { get; init; }
         public IReadOnlyList<ReceiptRequest> ReceiptPages { get; init; } = [];
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]

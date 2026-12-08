@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Condition="'$(CerebralSdkDirectory)' == ''" Include="../../../src/Cerebral.Core/Cerebral.Core.csproj" Private="false" />
+    <Reference Condition="'$(CerebralSdkDirectory)' != ''" Include="Cerebral.Core"><HintPath>$(CerebralSdkDirectory)/Cerebral.Core.dll</HintPath><Private>false</Private></Reference>
+    <Compile Include="../ViewDocument.cs" Link="ViewDocument.cs" />
+    <None Update="service-plugin.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

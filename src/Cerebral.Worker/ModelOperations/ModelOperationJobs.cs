@@ -6,32 +6,6 @@ namespace Cerebral.Worker.ModelOperations;
 
 internal sealed record StoredModelOperationBatch(ModelOperationBatchStatus Status, ModelOperationSubmissionRequest Request);
 
-/// <summary>A deliberate, effect-free host admission result, distinct from an uncertain runtime failure.</summary>
-public sealed class ModelOperationAdmissionException(string code, string message, bool waiting = false) : InvalidOperationException(message)
-{
-    public string Code { get; } = code;
-    public bool Waiting { get; } = waiting;
-}
-
-/// <summary>One host-issued active-operation reservation. The host retains the separate resident instance.
-/// CompleteAsync must retain/quarantine ownership for an unknown runtime result.</summary>
-public interface IModelOperationExecutionLease : IAsyncDisposable
-{
-    ModelOperationRuntimeBinding Binding { get; }
-    IModelOperationRuntime Runtime { get; }
-    Task CompleteAsync(ModelOperationResult result, CancellationToken token);
-}
-
-/// <summary>Same Worker policy owns grants, holds, qualified codecs, current capacity and model residency.
-/// ValidateSubmission is effect-free. Prepare may load a model and must report uncertainty truthfully.</summary>
-public interface IModelOperationJobAdmission
-{
-    void ValidateSubmission(ModelOperationSubmissionRequest request, string? ownerProfileId);
-    Task<IModelOperationExecutionLease> PrepareAsync(ModelOperationSubmissionRequest batch,
-        ModelOperationSubmissionItem item, ModelOperationItemStatus identity, string? ownerProfileId,
-        CancellationToken token);
-}
-
 /// <summary>Durable asynchronous model batches, with one initial graphics operation active per Worker.
 /// This module executes only through the host's shared admission/lifecycle seam, never its own policy.</summary>
 public sealed class ModelOperationJobs
@@ -183,6 +157,8 @@ public sealed class ModelOperationJobs
                 request = ModelOperationContract.Freeze(request);
                 var latest = Read(candidate.Status.Id, null);
                 if (latest.Status.CancelRequested) { cancellation.Cancel(); cancellation.Token.ThrowIfCancellationRequested(); }
+                if (lease is IModelOperationDispatchAdmission dispatchAdmission)
+                    await dispatchAdmission.RequireDispatchAsync(request, cancellation.Token).ConfigureAwait(false);
                 UpdateItem(candidate.Status.Id, itemIndex, x => x with { State = ModelOperationState.Running, Stage = "dispatching" });
                 dispatched = true;
                 var progress = new InlineProgress<ModelOperationProgress>(value =>
@@ -206,6 +182,11 @@ public sealed class ModelOperationJobs
                 UpdateItem(candidate.Status.Id, itemIndex, x => x with { State = cancelled ? ModelOperationState.Cancelled : ModelOperationState.Queued, Stage = null });
                 Update(candidate.Status.Id, status => status with { WaitingReason = held.Code + ": " + held.Message });
                 return false;
+            }
+            catch (ModelOperationNoEffectCancellationException) when (!dispatched && lease is null && request is null)
+            {
+                UpdateItem(candidate.Status.Id, itemIndex, x => x with
+                { State = ModelOperationState.Cancelled, Stage = "cancelled-before-provider-activation" });
             }
             catch (Exception error)
             {

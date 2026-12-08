@@ -1,0 +1,37 @@
+Cerebral Books Workflow Reserve - startup handoff
+Date: 2026-10-11 (America/Los_Angeles)
+Task: 01a12d3b-607d-7370-9a51-783af39ef79c
+Workspace: C:\CodexProjects\Pegasus Cerebral
+Status: Startup ready; Books deferred. Waiting for settings change and an authorized user/coordinator resume. A settings change alone does not resume work.
+
+Ownership and contracts
+Books owns Cerebral.Books, book-specific harness, canon, Book Bible SQLite, exact export and matching tests. Shared context, scheduling, routing and frozen public SDKs remain with their existing owners. Ordinary native Windows controls remain the UI direction. Only the coordinator activates Source.
+
+Recovered evidence
+Read the Books component brief, applicable parent AGENTS.md, relevant coordination/index sections, BOOKS-WORKFLOW.md and selected DEFERRED-WORK.md sections. The live contact map matches this exact task and workspace. Coordinator: 01a12d3c-3e5c-74c0-ac4e-90757108c5a8, local.
+
+Accepted foundation
+The current backlog retains the Books SQL/canon/planning/review/export baseline. Bounded source inspection found chapter/context/repair adapters, receipt reconciliation, an owner-form canon decision and service-local exact export preparation. These are source findings, not new runtime passes.
+BOOKS-WORKFLOW.md:95-105 records disposable SQLite/Engine integration, controlled native WPF/package evidence and a 2026-09-27 real local-model acceptance: two passages, two repair passes, 429 words, five nonblocking advisories and Completed. The model lane excludes installed service/native-window acceptance. The deterministic 30-chapter/75,000-word path proves architecture; it does not prove generated-book quality.
+
+Current gaps and deferred scope
+Additional canon patch kinds and installed native/service composition remain open. The inspected manuscript export path accepts markdown/text; DOCX review round trip remains deferred. Long-form production, programming-book cross-agent use, character/emotion/audiobook modules remain deferred. Exact export proves a selected revision snapshot; workflow readiness also requires revision/context-current review status.
+
+Next action after authorized resumption
+Choose a narrow milestone with the coordinator. First close native owner/service composition and human canon-form acceptance using disposable data, including changed-target/context rejection and lost-ack reconciliation. The long-form gate is at least three consecutive live-model chapters with prior-chapter context, arc/beat and character/lexicon continuity, no accidental canon mutation, bounded retries, restart recovery, whole-manuscript audit/repair and exact-revision export. A full novel quality trial follows that gate.
+
+Continuity and verification limits
+Intended Cortex write namespace: project.pegasus-cerebral; read namespaces: project.pegasus-cerebral and knowledge.shared. Cortex MCP tools were withdrawn from this runtime before start, and the project-local .cortex/project.json is absent. No Cortex start, typed retained read, task creation or finish was executed; this local handoff is the checkpoint. No replacement binding or remote workflow was invented. Installed PAO CLI successfully performed typed local reads and this handoff write.
+No builds, test executions, inference, product-data writes, source changes, SDK edits, Source activation, installation/service/registry/security/enrollment changes were performed.
+
+Pointers
+docs/BOOKS-WORKFLOW.md:7, 91, 95-105
+docs/DEFERRED-WORK.md:80, 193, 369-385
+src/Cerebral.Books/BooksWorkflowModule.cs
+src/Cerebral.Books/BooksCanonDecisionWorkflow.cs
+src/Cerebral.Books/BookLibrary.CanonDecisions.cs
+src/Cerebral.Books/BookLibrary.Manuscript.cs
+src/Cerebral.Books/BooksServicePlugin.cs
+tests/Cerebral.Worker.Tests/BooksContextProviderWorkflowTests.cs
+tests/Cerebral.Worker.Tests/BooksCanonDecisionWorkflowTests.cs
+tests/Cerebral.Worker.Tests/BooksChapterRepairWorkflowTests.cs

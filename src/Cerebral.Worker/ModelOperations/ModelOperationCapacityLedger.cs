@@ -2,8 +2,6 @@ using Cerebral.Core;
 
 namespace Cerebral.Worker.ModelOperations;
 
-public sealed record ModelOperationMemoryDemand(string ModelId, string InstanceId, long MinimumDeviceBytes,
-    long PromisedBytes, bool Unified);
 public sealed record ModelOperationMemoryReservation(string Id, ModelOperationMemoryDemand Demand,
     long StillPromisedMb, bool Materialized, bool Unknown);
 
@@ -43,13 +41,17 @@ public sealed class ModelOperationCapacityLedger
         }
     }
 
-    public ModelOperationMemoryReservation Materialize(string id)
+    public ModelOperationMemoryReservation Materialize(string id, long remainingPromisedBytes = 0)
     {
         lock (gate)
         {
             var value = Required(id);
             if (value.Unknown) throw new InvalidOperationException("An unknown reservation requires exact-instance reconciliation.");
-            value = value with { StillPromisedMb = 0, Materialized = true }; entries[id] = value; return value;
+            if (remainingPromisedBytes < 0 || remainingPromisedBytes > value.Demand.PromisedBytes)
+                throw new ArgumentOutOfRangeException(nameof(remainingPromisedBytes));
+            var remainingMb = checked((remainingPromisedBytes + 1048575L) / 1048576L);
+            if (remainingMb > value.StillPromisedMb) throw new InvalidOperationException("Materialization cannot increase promised capacity.");
+            value = value with { StillPromisedMb = remainingMb, Materialized = true }; entries[id] = value; return value;
         }
     }
     public void Unknown(string id) { lock (gate) { var value = Required(id); entries[id] = value with { Unknown = true }; } }

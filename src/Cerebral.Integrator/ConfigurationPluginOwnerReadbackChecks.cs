@@ -155,7 +155,9 @@ internal static class ConfigurationPluginOwnerReadbackChecks
         Directory.CreateDirectory(worker);
         var endpoint = new LocalWorkerEndpoint("Pegasus.Cerebral.Fixture." + Guid.NewGuid().ToString("N"), Guid.NewGuid().ToString("N"));
         var options = ExistingWorkerDesktopOptions.FromArguments(["--attach-existing", endpoint.PipeName, endpoint.InstanceId,
-            worker, ui, "fixture-installation"])!;
+            worker, ui, "fixture-installation", "--worker-pid", "4242", "--worker-start-utc-ticks",
+            DateTime.UnixEpoch.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "--worker-executable", Path.Combine(root, "Cerebral.Worker.exe")])!;
         ConfigurationManagedPluginOwnerBinding? binding = null;
         if (managed)
         {

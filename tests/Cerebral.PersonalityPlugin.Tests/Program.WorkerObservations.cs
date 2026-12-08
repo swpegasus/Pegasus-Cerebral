@@ -241,7 +241,7 @@ internal static partial class Program
                 var path = Path.Combine(Workspace, "build", "Plugins", "SettingsPresets", "personality-environment-observation-final-checks.json");
                 NoLinks(path);
                 using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                var report = new { schemaVersion = 1, taskId = "10000000-0000-4000-8000-000000000002",
+                var report = new { schemaVersion = 1, taskId = "01a12d3b-47fb-77c2-873d-d2a3671757c8",
                     status = "passed-unit-fixtures", tier = "constructed JSON unit fixtures; no Worker/metric/provider/database/native-runtime execution",
                     assertions = labels.Count, labels, selectedSample = JsonSerializer.Deserialize<JsonElement>(selected),
                     workerCalls = 0, providerCalls = 0, databaseCalls = 0, sourcePolicyChanges = 0 };

@@ -50,16 +50,18 @@ internal sealed class IntegratorPackageActivationQueue
         var plugin = Value(args, "--import-plugin");
         var model = Value(args, "--import-model");
         var worker = Value(args, "--import-worker");
-        if (new[] { plugin, model, worker }.Count(value => value is not null) > 1)
+        var feature = Value(args, "--import-feature");
+        if (new[] { plugin, model, worker, feature }.Count(value => value is not null) > 1)
             throw new ArgumentException("Open one Cerebral package or Worker invitation at a time.");
-        if (plugin is null && model is null && worker is null) return null;
-        var kind = plugin is not null ? "plugin" : model is not null ? "model" : "worker";
-        var raw = plugin ?? model ?? worker!;
+        if (plugin is null && model is null && worker is null && feature is null) return null;
+        var kind = plugin is not null ? "plugin" : model is not null ? "model" : worker is not null ? "worker" : "feature";
+        var raw = plugin ?? model ?? worker ?? feature!;
         var path = Path.GetFullPath(raw);
         var valid = kind == "plugin"
             ? path.EndsWith(CerebralPluginPackageContract.Extension, StringComparison.OrdinalIgnoreCase)
             : kind == "model" ? ModelPackageContract.IsPackagePath(path)
-            : path.EndsWith(WorkerProvisioningPackage.Extension, StringComparison.OrdinalIgnoreCase);
+            : kind == "worker" ? path.EndsWith(WorkerProvisioningPackage.Extension, StringComparison.OrdinalIgnoreCase)
+            : path.EndsWith(ComponentPackageInbox.FeatureExtension, StringComparison.OrdinalIgnoreCase);
         if (!valid || !File.Exists(path)) throw new FileNotFoundException($"The selected Cerebral {kind} package is missing or has the wrong extension.", path);
         return new(kind, path, DateTimeOffset.UtcNow);
     }
@@ -98,6 +100,7 @@ internal sealed class IntegratorPackageActivationQueue
                     "plugin" => ["--import-plugin", request.Path],
                     "model" => ["--import-model", request.Path],
                     "worker" => ["--import-worker", request.Path],
+                    "feature" => ["--import-feature", request.Path],
                     _ => []
                 });
                 if (reparsed is null || request.RequestedAt < DateTimeOffset.UtcNow - MaximumAge)
@@ -143,13 +146,15 @@ internal sealed class IntegratorPackageActivationQueue
             var plugin = Path.Combine(root, "Fixture.CerebralPlugin");
             var model = Path.Combine(root, "Fixture.CerebralLLM");
             var worker = Path.Combine(root, "Fixture.CerebralWorker");
-            File.WriteAllText(plugin, "fixture"); File.WriteAllText(model, "fixture"); File.WriteAllText(worker, "fixture");
+            var feature = Path.Combine(root, "Fixture" + ComponentPackageInbox.FeatureExtension);
+            File.WriteAllText(plugin, "fixture"); File.WriteAllText(model, "fixture"); File.WriteAllText(worker, "fixture"); File.WriteAllText(feature, "fixture");
             var queue = new IntegratorPackageActivationQueue(Path.Combine(root, "state"));
             queue.Enqueue(Parse(["--import-plugin", plugin])!);
             queue.Enqueue(Parse(["--import-model", model])!);
             queue.Enqueue(Parse(["--import-worker", worker])!);
+            queue.Enqueue(Parse(["--import-feature", feature])!);
             var pending = queue.Pending();
-            if (pending.Count != 3 || pending.Select(x => x.Request.Kind).ToHashSet(StringComparer.Ordinal).SetEquals(["plugin", "model", "worker"]) is false)
+            if (pending.Count != 4 || pending.Select(x => x.Request.Kind).ToHashSet(StringComparer.Ordinal).SetEquals(["plugin", "model", "worker", "feature"]) is false)
                 throw new InvalidOperationException("Package activation queue did not preserve all typed requests.");
             foreach (var item in pending) queue.Complete(item);
             if (queue.Pending().Count != 0) throw new InvalidOperationException("Package activation queue did not retire reviewed requests.");
@@ -157,7 +162,9 @@ internal sealed class IntegratorPackageActivationQueue
             try { _ = Parse(["--import-plugin", model]); } catch (FileNotFoundException) { rejected = true; }
             if (!rejected) throw new InvalidOperationException("Package activation accepted a mismatched extension.");
             CheckReadinessAsync().GetAwaiter().GetResult();
-            Console.WriteLine(JsonSerializer.Serialize(new { success = true, checks = 7, kinds = new[] { "plugin", "model", "worker" } }));
+            var featureChecks = FeaturePackageOperationChecks.Run();
+            Console.WriteLine(JsonSerializer.Serialize(new { success = true, checks = 7 + featureChecks,
+                kinds = new[] { "plugin", "model", "worker", "feature" }, evidence = "controlled queue and two-step callbacks; no live Worker or plugin activation" }));
             return 0;
         }
         catch (Exception error) { Console.Error.WriteLine(error); return 1; }
@@ -214,7 +221,9 @@ public sealed partial class IntegratorWindow
             SetStatus("Reviewing " + Path.GetFileName(request.Path) + "…");
             if (request.Kind == "plugin") await ImportCerebralPluginPackage(request.Path);
             else if (request.Kind == "model") await ImportModelPackage(request.Path);
-            else await ImportProvisionedWorker(request.Path);
+            else if (request.Kind == "worker") await ImportProvisionedWorker(request.Path);
+            else if (request.Kind == "feature") await ImportCerebralFeaturePackage(request.Path);
+            else throw new ArgumentException("Unsupported component package activation kind.");
         }
         catch (Exception ex)
         {

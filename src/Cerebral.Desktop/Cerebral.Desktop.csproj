@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting></PropertyGroup>
   <ItemGroup><InternalsVisibleTo Include="Cerebral.Desktop.Tests" /></ItemGroup>
+  <ItemGroup><Compile Include="../../shared/DesktopPluginHostFacetMetadata.cs" Link="Packaging/DesktopPluginHostFacetMetadata.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../tools/SharedInstallerPublication/v1/Pegasus.DirectoryIdentity.cs" Link="Packaging/Pegasus.DirectoryIdentity.cs" /></ItemGroup>
   <ItemGroup Condition="'$(CerebralFrameworkReferenceDirectory)' == ''"><ProjectReference Include="../Cerebral.Client/Cerebral.Client.csproj" /><ProjectReference Include="../Cerebral.Contracts/Cerebral.Contracts.csproj" /><ProjectReference Include="../Cerebral.Desktop.Plugins/Cerebral.Desktop.Plugins.csproj" /></ItemGroup>
   <!-- A GUI-only update can compile against the installed framework without rebuilding its dependencies. -->
   <ItemGroup Condition="'$(CerebralFrameworkReferenceDirectory)' != ''">

@@ -368,14 +368,17 @@ public sealed partial class IntegratorWindow
         public void Dispose() => Window.Close();
     }
 
-    private static void SaveOffscreenSettingsCapture(FrameworkElement view, Size size, string path)
+    private static void SaveOffscreenSettingsCapture(FrameworkElement view, Size size, string path, bool createNew = false)
     {
         if (view is Control control) control.Background = Ui.Surface;
         else if (view is Panel panel) panel.Background = Ui.Surface;
         view.Measure(size); view.Arrange(new Rect(new Point(), size)); view.UpdateLayout();
         var image = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32); image.Render(view);
         var encoder = new PngBitmapEncoder(); encoder.Frames.Add(BitmapFrame.Create(image));
-        using var output = File.Create(path); encoder.Save(output);
+        using var output = createNew
+            ? new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+            : File.Create(path);
+        encoder.Save(output);
     }
 
 }

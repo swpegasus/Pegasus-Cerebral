@@ -5,6 +5,9 @@ using System.Windows.Controls;
 using Cerebral.Core;
 using Cerebral.Desktop;
 using Cerebral.Desktop.Plugins;
+using Cerebral.Contracts.Plugins;
+using Cerebral.Contracts.Collaboration;
+using System.Text.Json;
 
 namespace Cerebral.Orchestrator;
 
@@ -54,6 +57,19 @@ public sealed partial class OrchestratorWindow
               setResponseBalance: SetPluginResponseBalanceAsync,
               productPaths: DesktopProductPathsSnapshot);
         desktopPluginHost.ConfigureSettingsNavigation(PluginSettingsNavigationAvailability, OpenPluginSettingsAsync);
+        desktopPluginHost.ConfigureFeatureBridge(owner.InspectFeatureRequirements,
+            (origin, action, payload, boundary, token) => DispatchOwnerTaskFeatureAsync(owner.DispatchFeature, origin, action, payload, boundary,
+                () => Dispatcher.CheckAccess() ? FeatureBindingCurrent(origin) : Dispatcher.Invoke(() => FeatureBindingCurrent(origin)), token, owner.Dispatch));
+        desktopPluginHost.ConfigureFeatureRecovery((capture, boundary, token) =>
+        {
+            var runtime = desktopPlugins ?? throw new DesktopFeatureCaptureDeferredException(DesktopFeatureCaptureDisposition.Unavailable);
+            runtime.RequireFeatureCaptureOwnership(capture);
+            return CaptureAndCommitOwnerFeatureAsync(runtime, owner, capture, boundary, token);
+        });
+        bool FeatureBindingCurrent(Cerebral.Core.LocalWorkerNativeFeatureOriginV1 origin) =>
+            !Lifetime.IsCancellationRequested && !desktopPluginDisposalRequested &&
+            ReferenceEquals(desktopPluginOwner, owner) && PluginBinding().SessionId == origin.ConversationId &&
+            PluginBinding().Generation == origin.ChatGeneration;
         var host = desktopPluginHost;
         desktopPluginHost.ConfigureDefaultTextEntry(() =>
         {
@@ -68,6 +84,119 @@ public sealed partial class OrchestratorWindow
                 target?.IsAvailableForPlugin == true ? target : null;
         }, supportsDraftPresentation: true);
         ConfigureDesktopWorkspace();
+    }
+
+    private delegate Task<PluginFeatureReceiptV1> OwnerFeatureDispatch(LocalWorkerNativeFeatureOriginV1 origin,
+        string action, JsonElement payload, Action<LocalWorkerFeatureDispatchAcknowledgment>? boundary,
+        Func<bool> currentView, CancellationToken token);
+    private delegate Task<DesktopServiceCommandResult> OwnerFeatureRead(string operation, object arguments, CancellationToken token);
+    private async Task<PluginFeatureReceiptV1> DispatchOwnerTaskFeatureAsync(OwnerFeatureDispatch dispatch,
+        LocalWorkerNativeFeatureOriginV1 origin, string action, JsonElement payload,
+        Action<LocalWorkerFeatureDispatchAcknowledgment>? boundary, Func<bool> bindingCurrent, CancellationToken token,
+        OwnerFeatureRead? read = null)
+    {
+        // General data lookup never captures or inherits a selection lifetime.
+        if (action != "propose")
+            return await ObserveOwnerTaskReceiptAsync(await dispatch(origin with { OwnerChatSelection = null }, action, payload,
+                boundary, bindingCurrent, token), origin, read, bindingCurrent, token);
+        var proposal = PluginFeatureContractV1.ReadProposal(payload);
+        var service = proposal.Requirement.ProviderRuntime == "service";
+        if (service)
+        {
+            // The Worker first looks up the original, then proves a current native commitment
+            // and loaded provider-own resumable mapping. Availability or index absence is not
+            // this classification and never permits a path write or another proposal.
+            PluginFeatureReceiptV1 classified;
+            try
+            {
+                classified = await dispatch(origin with { OwnerChatSelection = null }, action, payload,
+                    boundary, bindingCurrent, token);
+            }
+            catch (Exception error) when (error is InvalidOperationException or IOException or HttpRequestException or
+                ArgumentException or JsonException or OperationCanceledException or TimeoutException)
+            {
+                return new(1, proposal.IntentKey, proposal.ProposalSha256, "unconfirmed", "owner-classification-unconfirmed",
+                    "The original action could not be classified. Inspect that same action; no owner preparation or automatic resend was performed.");
+            }
+            PluginFeatureContractV1.Validate(classified);
+            if (classified.IntentKey != proposal.IntentKey || classified.ProposalSha256 != proposal.ProposalSha256)
+                throw new InvalidDataException("The initial owner classification differs from the original proposal.");
+            if (classified.Status != "unadmitted" || classified.Code != "initial-owner-preparation-required" ||
+                classified.Admission is not null || classified.Output is not null || classified.OriginalOutcome is not null)
+                return await ObserveOwnerTaskReceiptAsync(classified, origin, read, bindingCurrent, token);
+        }
+        else
+        {
+            if (!CerebralTaskWorkflowOperationContract.IsTaskWorkflowOperation(proposal.Requirement))
+                return await dispatch(origin, action, payload, boundary, bindingCurrent, token);
+            var lookup = new PluginFeatureIntentLookupV1(1, proposal.IntentKey, proposal.ProposalSha256, proposal.ExpectedChat);
+            var original = await dispatch(origin with { OwnerChatSelection = null }, "inspect",
+                PluginFeatureContractV1.Serialize(lookup), null, bindingCurrent, token);
+            if (original.Status != "not-observed") return await ObserveOwnerTaskReceiptAsync(original, origin, read, bindingCurrent, token);
+        }
+        // Absence is not no-dispatch proof. This is the SAME immutable intent; final Worker
+        // Propose still performs authoritative original lookup/CAS before new admission.
+        Dispatcher.VerifyAccess();
+        var selected = CaptureOwnerChatSelection(origin);
+        if (selected is null)
+            return new(1, proposal.IntentKey, proposal.ProposalSha256, "unadmitted", "owner-selection-unavailable",
+                "The actual displayed owner selection is unavailable. Inspect any original intent before continuing.");
+        var capturedOrigin = origin with { OwnerChatSelection = selected.Selection };
+        using var idleAdoption = service ? CaptureOwnerFeatureIdleAdoption() : null;
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, Lifetime.Token);
+        using var selectionCancellation = selected.Token.Register(() => linked.Cancel());
+        using var idleCancellation = (idleAdoption?.Token ?? CancellationToken.None).Register(() => linked.Cancel());
+        var leafBoundary = 0;
+        bool SelectionCurrent() => OwnerChatSelectionCurrent(selected) &&
+            (idleAdoption is null || nativeChat is { } workspace && idleAdoption.Matches(workspace));
+        bool Current() => bindingCurrent() && (Volatile.Read(ref leafBoundary) != 0 ||
+            (Dispatcher.CheckAccess() ? SelectionCurrent() : Dispatcher.Invoke(() => SelectionCurrent())));
+        try
+        {
+            await PrepareInitialOwnerTaskOperationAsync(proposal, capturedOrigin, selected, linked.Token);
+            var receipt = await dispatch(capturedOrigin, action, payload, ack =>
+            {
+                // The callback is the actual mapped provider boundary: service Start, or
+                // task-v1's linked native domain leaf. It is never merely root handoff.
+                // Normal UI changes after that boundary cannot cancel already admitted work.
+                Interlocked.Exchange(ref leafBoundary, 1); selectionCancellation.Dispose(); idleCancellation.Dispose(); boundary?.Invoke(ack);
+            }, Current, linked.Token);
+            if (receipt.Admission is null && (receipt.Status is "unadmitted" or "busy" or "unsupported" or "unavailable" or "rejected") &&
+                ownerOperationPathPreparation is { State.PreparedRevision: not null } retained && retained.IntentKey == proposal.IntentKey &&
+                retained.ProposalSha256 == proposal.ProposalSha256)
+                return receipt with { Summary = "This chat’s initial setup is retained. Retry this same action on this connection, or inspect it before starting a new chat." };
+            return await ObserveOwnerTaskReceiptAsync(receipt, capturedOrigin, read, bindingCurrent, linked.Token, idleAdoption);
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or HttpRequestException or
+            ArgumentException or JsonException or OperationCanceledException or TimeoutException)
+        {
+            return new(1, proposal.IntentKey, proposal.ProposalSha256, "unconfirmed", "owner-preparation-held",
+                "This chat’s initial setup or response is held. Inspect the original action; do not resend it. After restarting, start a new chat if the original proposal is unavailable. The old setup has not been cancelled.");
+        }
+    }
+
+    private async Task<PluginFeatureReceiptV1> ObserveOwnerTaskReceiptAsync(PluginFeatureReceiptV1 receipt,
+        LocalWorkerNativeFeatureOriginV1 origin, OwnerFeatureRead? read, Func<bool> bindingCurrent, CancellationToken token,
+        OwnerFeatureIdleAdoption? idleAdoption = null)
+    {
+        if (read is null || receipt.Admission is not { } admission ||
+            admission.ProviderRuntime != "service" && (admission.ProviderRuntime != CerebralTaskWorkflowOperationContract.ProviderRuntime ||
+            admission.ProviderId != CerebralTaskWorkflowOperationContract.ProviderId || admission.Operation != CerebralTaskWorkflowOperationContract.Operation))
+            return receipt;
+        PluginFeatureContractV1.Validate(receipt);
+        try
+        {
+            if (await ObserveAcceptedOwnerTaskRunAsync(receipt, origin, read, bindingCurrent, token, idleAdoption)) return receipt;
+            if (bindingCurrent()) SetStatus("The original admission is retained. Reopen this chat to observe its accepted work; do not resend the original action.");
+            return receipt;
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or InvalidDataException or HttpRequestException or
+            ArgumentException or JsonException or OperationCanceledException or TimeoutException)
+        {
+            // Presentation failure cannot change an original execution outcome or grant retry.
+            if (bindingCurrent()) SetStatus("The original admission is retained, but its Main view could not be confirmed. Inspect the original action; do not resend it.");
+            return receipt;
+        }
     }
 
     private void InitializeDesktopInteraction()
@@ -151,6 +280,7 @@ public sealed partial class OrchestratorWindow
 
     private void ResetDesktopConversation()
     {
+        InvalidateOwnerChatSelection();
         InvalidateComposerSuggestion(); observedComposerResponse = null; composerSuggestionResponse = null;
         CloseMainChatTiming(MainChatTimingEnd.SelectionChanged);
         pluginGeneration = Guid.NewGuid().ToString("N"); presentedPluginMessages.Clear();

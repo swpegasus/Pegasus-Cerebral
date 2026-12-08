@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using Cerebral.Desktop.Plugins;
+using Cerebral.Planning;
 
 namespace Cerebral.GoalCardPlugin;
 
@@ -14,6 +15,7 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
     private readonly CancellationTokenSource lifetime = new();
     private readonly List<(Expander Expander, StackPanel Body)> views = [];
     private readonly HashSet<Window> windows = [];
+    private readonly Dictionary<StackPanel, (Expander Container, PlanningCreateViewV1 Form)> planningForms = [];
     private bool disposed;
     public IReadOnlyList<DesktopPanel> Panels => [];
     public IReadOnlyList<DesktopAction> ComposerActions => [];
@@ -24,7 +26,8 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
             "Conversation goal", CreateView),
         new DesktopMountAction(new("show-goal", DesktopMountSlots.WorkspaceActions)
             { Applicability = new() { Surfaces = DesktopMountSurfaces.Orchestrator } },
-            "Goal", _ => { ShowGoal(); return Task.CompletedTask; }, "View the original accepted request and later instructions.")
+            "Goal", _ => { ShowGoal(); return Task.CompletedTask; }, "View the original accepted request and later instructions."),
+        PlanningNativeViewsV1.Action(PlanningFeatureContractV1.Create, optional: true)
     ];
     public DesktopMessagePresentation? CreateMessagePresentation(DesktopMessageSnapshot message) => null;
 
@@ -46,7 +49,7 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
                 Padding = new Thickness(16) }, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         window.Owner = Application.Current?.Windows.OfType<Window>().FirstOrDefault(item => item.IsActive);
         windows.Add(window);
-        window.Closed += (_, _) => windows.Remove(window);
+        window.Closed += (_, _) => { windows.Remove(window); if (card.Content is StackPanel body) RetireView(card, body); };
         window.Show();
         card.IsExpanded = true;
     }
@@ -58,9 +61,15 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
         var expander = new Expander { Header = "Goal · original request and updates", Content = body };
         AutomationProperties.SetAutomationId(expander, "ConversationGoalCard");
         views.Add((expander, body));
-        expander.Loaded += (_, _) => { if (!disposed && !views.Any(item => ReferenceEquals(item.Expander, expander))) views.Add((expander, body)); };
-        expander.Expanded += async (_, _) => await RefreshAsync(body);
-        expander.Unloaded += (_, _) => views.RemoveAll(item => ReferenceEquals(item.Expander, expander));
+        expander.Loaded += (_, _) =>
+        {
+            if (disposed || views.Any(item => ReferenceEquals(item.Expander, expander))) return;
+            views.Add((expander, body));
+            if (expander.IsExpanded) _ = RefreshAsync(body);
+        };
+        expander.Expanded += async (_, args) =>
+        { if (ReferenceEquals(args.OriginalSource, expander)) await RefreshAsync(body); };
+        expander.Unloaded += (_, _) => RetireView(expander, body);
         return expander;
     }
 
@@ -79,7 +88,7 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
 
     private async Task RefreshAsync(StackPanel body)
     {
-        if (disposed || host is null) return;
+        if (disposed || host is null || !views.Any(view => ReferenceEquals(view.Body, body))) return;
         var binding = host.GetConversation().Binding;
         var ticket = new object(); body.Tag = ticket;
         body.Children.Clear();
@@ -97,12 +106,14 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
                 snapshot.LaterInstructions is null || snapshot.LaterInstructions.Length > 8)
                 throw new InvalidDataException("Goal display response has invalid ownership or bounds.");
             body.Children.Clear();
+            var planning = PlanningForm(body);
+            planning.Form.SetSelectedEntry(null);
             body.Children.Add(Text("Original accepted request", true));
-            AddEntry(body, snapshot.Original);
+            AddEntry(body, snapshot.Original, snapshot, binding, ticket, planning.Form, original: true);
             if (snapshot.LaterInstructions.Length > 0)
             {
                 body.Children.Add(Text("Later messages and corrections", true));
-                foreach (var entry in snapshot.LaterInstructions) AddEntry(body, entry);
+                foreach (var entry in snapshot.LaterInstructions) AddEntry(body, entry, snapshot, binding, ticket, planning.Form, original: false);
             }
             if (snapshot.HasOlderInstructions) body.Children.Add(Text("Showing the latest eight updates. Earlier messages remain in chat history."));
             body.Children.Add(Text("This card reads your messages. It does not infer a new objective or change the conversation."));
@@ -113,6 +124,7 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
             AutomationProperties.SetAutomationId(correct, "ConversationGoalCorrection");
             correct.Click += async (_, _) => await CorrectAsync(binding);
             actions.Children.Add(refresh); actions.Children.Add(correct); body.Children.Add(actions);
+            body.Children.Add(planning.Container);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception error)
@@ -125,7 +137,30 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
         }
     }
 
-    private static void AddEntry(Panel panel, GoalEntry entry)
+    private (Expander Container, PlanningCreateViewV1 Form) PlanningForm(StackPanel body)
+    {
+        if (planningForms.TryGetValue(body, out var existing)) return existing;
+        var form = new PlanningCreateViewV1(host!, optional: true);
+        var container = new Expander { Header = "Prepare a plan (optional)", Content = form, Margin = new Thickness(0, 8, 0, 0) };
+        var result = (container, form); planningForms.Add(body, result); return result;
+    }
+    private void RetireView(Expander expander, StackPanel body)
+    {
+        // Invalidate even before any form exists: a same-chat pending reply must
+        // not recreate subscriptions after unload/close. A reload gets a new read.
+        body.Tag = null;
+        views.RemoveAll(view => ReferenceEquals(view.Expander, expander));
+        RemovePlanningForm(body);
+        body.Children.Clear();
+    }
+    private void RemovePlanningForm(StackPanel body)
+    {
+        if (!planningForms.Remove(body, out var existing)) return;
+        existing.Form.Dispose(); existing.Container.Content = null;
+        body.Children.Remove(existing.Container);
+    }
+    private void AddEntry(StackPanel panel, GoalEntry entry, GoalSnapshot snapshot, DesktopConversationBinding binding,
+        object ticket, PlanningCreateViewV1 form, bool original)
     {
         if (entry.Text is null || entry.Text.Length > 8192 || string.IsNullOrWhiteSpace(entry.EventId) ||
             entry.EventId.Length > 128 || string.IsNullOrWhiteSpace(entry.RunId) || entry.RunId.Length > 128)
@@ -133,6 +168,26 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
         panel.Children.Add(Text((entry.Steering ? "Correction · " : "") + entry.CreatedAt.ToLocalTime().ToString("g")));
         panel.Children.Add(Text(entry.Text.Length == 0 ? "(Attachment-only request)" : entry.Text));
         if (entry.Truncated) panel.Children.Add(Text("Excerpt only. The full accepted message remains in chat history."));
+        var select = new Button { Content = original ? "Select original entry as plan reference" : "Select this update as plan reference",
+            HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 2, 0, 4),
+            IsEnabled = host is IDesktopFeatureInputHostV1 && entry.Sequence > 0 && entry.Sequence <= snapshot.Revision && entry.Text.Length <= 4096 };
+        AutomationProperties.SetAutomationId(select, "GoalSelectEntry-" + entry.Sequence);
+        select.Click += (_, _) =>
+        {
+            if (disposed || host is null || host.GetConversation().Binding != binding || !ReferenceEquals(panel.Tag, ticket)) return;
+            try
+            {
+                _ = new System.Text.UTF8Encoding(false, true).GetByteCount(entry.Text);
+                form.SetSelectedEntry(JsonSerializer.SerializeToElement(new { schemaVersion = 1,
+                    conversationId = snapshot.ConversationId, eventId = entry.EventId, runId = entry.RunId,
+                    sequence = entry.Sequence, journalRevision = snapshot.Revision, visibleText = entry.Text, truncated = entry.Truncated }));
+                if (planningForms.TryGetValue(panel, out var selectedForm)) selectedForm.Container.IsExpanded = true;
+                host.ReportStatus("One displayed journal entry selected as reference only. Enter your own plan content and acceptance criteria; nothing was created.");
+            }
+            catch (Exception error) when (PlanningNativeViewsV1.Recoverable(error))
+            { host.ReportStatus("This displayed entry cannot be selected. Refresh the goal card in the current chat."); }
+        };
+        panel.Children.Add(select);
     }
 
     private async Task CorrectAsync(DesktopConversationBinding binding)
@@ -162,10 +217,14 @@ public sealed class GoalCardPlugin : IDesktopPlugin, IDesktopMountPlugin
     public void Dispose()
     {
         if (disposed) return;
-        disposed = true; lifetime.Cancel();
+        disposed = true;
+        foreach (var view in views.ToArray()) RetireView(view.Expander, view.Body);
+        lifetime.Cancel();
         if (host is not null) { host.ConversationChanged -= Changed; host.LeadMessageCommitted -= Committed; }
         foreach (var window in windows.ToArray()) window.Close();
         windows.Clear(); views.Clear(); lifetime.Dispose(); host = null;
+        foreach (var planning in planningForms.Values) planning.Form.Dispose();
+        planningForms.Clear();
     }
 
     private sealed record GoalSnapshot(string ConversationId, long Revision, GoalEntry Original,

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Test-only topology. The public bootstrap project and its review hold are untouched. -->
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{58F5EBB2-63B1-4EBA-B9EC-CCAA1980F167}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>CerebralNativeBootstrapFunctionalFixture</RootNamespace>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <WarningLevel>Level4</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <AdditionalIncludeDirectories>$(FixtureNativeRoot);$(FixtureGeneratedRoot);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_WIN32_WINNT=0x0A00;WINVER=0x0A00;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <UACExecutionLevel>AsInvoker</UACExecutionLevel>
+      <AdditionalDependencies>advapi32.lib;shell32.lib;ole32.lib;uuid.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(FixtureKind)'=='Outer'">
+    <ClCompile><PreprocessorDefinitions>PEGASUS_TEST_STAGE_SHIM=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(FixtureKind)'=='Verifier'">
+    <ClCompile><PreprocessorDefinitions>PEGASUS_INERT_VERIFIER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(FixtureKind)'=='Verifier' And '$(FixtureOutcome)'=='Nonzero'">
+    <ClCompile><PreprocessorDefinitions>PEGASUS_INERT_NONZERO=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(FixtureKind)'=='Verifier' And '$(FixtureOutcome)'=='Crash'">
+    <ClCompile><PreprocessorDefinitions>PEGASUS_INERT_CRASH=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(FixtureKind)'=='StageRefusal'">
+    <ClCompile><PreprocessorDefinitions>PEGASUS_STAGE_REFUSAL=1;%(PreprocessorDefinitions)</PreprocessorDefinitions></ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="$(MSBuildThisFileDirectory)NativeBootstrapFunctionalFixture.cpp" />
+    <ClCompile Condition="'$(FixtureKind)'=='Outer'" Include="$(FixtureNativeRoot)\BootstrapMain.cpp" />
+    <ClCompile Condition="'$(FixtureKind)'=='Outer'" Include="$(FixtureNativeRoot)\ChildLaunch.cpp" />
+    <ClCompile Condition="'$(FixtureKind)'=='Outer'" Include="$(FixtureNativeRoot)\ResourceFile.cpp" />
+    <ClCompile Condition="'$(FixtureKind)'=='StageRefusal'" Include="$(FixtureNativeRoot)\ProtectedStage.cpp" />
+    <ResourceCompile Condition="'$(FixtureKind)'=='Outer'" Include="$(FixtureGeneratedRoot)\BootstrapResources.generated.rc" />
+  </ItemGroup>
+  <Target Name="RequireFixedFunctionalFixture" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(FixtureKind)'!='Outer' And '$(FixtureKind)'!='Verifier' And '$(FixtureKind)'!='StageRefusal'" Text="Only three fixed inert fixture kinds exist." />
+    <Error Condition="'$(FixtureKind)'=='Verifier' And '$(FixtureOutcome)'!='Success' And '$(FixtureOutcome)'!='Nonzero' And '$(FixtureOutcome)'!='Crash'" Text="Only three fixed inert child outcomes exist." />
+    <Error Condition="'$(FixtureKind)'!='Verifier' And '$(FixtureOutcome)'!=''" Text="Child outcome belongs only to the inert verifier fixture." />
+    <Error Condition="'$(Platform)'!='x64' And '$(Platform)'!='Win32'" Text="Only fixed Windows fixture architectures exist." />
+    <Error Condition="'$(FixtureNativeRoot)'=='' Or !Exists('$(FixtureNativeRoot)\BootstrapMain.cpp')" Text="The maintained native source root is required." />
+    <Error Condition="'$(FixtureKind)'=='Outer' And ('$(FixtureGeneratedRoot)'=='' Or !Exists('$(FixtureGeneratedRoot)\BootstrapIdentity.generated.h') Or !Exists('$(FixtureGeneratedRoot)\BootstrapResources.generated.rc'))" Text="The fixed inert outer requires generated test resources." />
+  </Target>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

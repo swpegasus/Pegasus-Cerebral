@@ -47,7 +47,9 @@ internal static class IntegratorAttachedWorkerChecks
                 !OwnedConfigurationPipe.AcceptsUnavailableCapacityPreview(new(ModelCapacityProtocol.ApplyOperation, acceptedPreview.Arguments)),
                 "fixture capacity admission accepts only this model's read-only default preview and refuses choices, other models and apply");
             string[] args = ["--attach-existing", fixture.Endpoint.PipeName, fixture.Endpoint.InstanceId,
-                worker, desktop, fixture.InstallationId];
+                worker, desktop, fixture.InstallationId, "--worker-pid", "4242", "--worker-start-utc-ticks",
+                DateTime.UnixEpoch.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                "--worker-executable", Path.Combine(root, "Cerebral.Worker.exe")];
             var entry = typeof(Program).GetMethod("RunWpf", BindingFlags.Static | BindingFlags.NonPublic)!;
             foreach (var flag in new[] { "--source-local", "--check-service-ui", "--inspect-desktop-instance" })
             {

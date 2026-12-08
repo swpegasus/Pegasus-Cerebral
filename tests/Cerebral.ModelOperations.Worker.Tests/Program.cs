@@ -109,6 +109,7 @@ try
     passed += await JobChecks.RunAsync(scratch);
     passed += await ArtifactSecurityChecks.RunAsync(scratch);
     passed += await CapacityChecks.RunAsync();
+    passed += await CommandChecks.RunAsync(scratch);
     Console.WriteLine(JsonSerializer.Serialize(new { state = "passed", checks = passed, evidence = "real SQLite/artifact streams and deterministic GLB/runtime fixtures; no model, container or renderer", inferencePerformed = false }));
     return 0;
 }

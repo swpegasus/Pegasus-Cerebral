@@ -255,17 +255,17 @@ public sealed partial class IntegratorWindow
         return null;
     }
 
-    private Task SetSelectedDesktopPluginsEnabled(bool enabled)
+    private async Task SetSelectedDesktopPluginsEnabled(bool enabled)
     {
         var selection = SelectedDesktopPlugins();
         var selected = selection.Where(item => item.Enabled != enabled).ToArray();
-        if (selected.Length == 0) return Task.CompletedTask;
+        if (selected.Length == 0) return;
         var manifests = (enabled ? selection : selected).ToDictionary(item => item.Id,
             item => ReadDesktopPluginBatchManifest(item, enabled), StringComparer.Ordinal);
         if (enabled) ValidateDesktopPluginEnableSelection(selection, manifests);
         var action = enabled ? "Enable" : "Disable";
         if (!Confirm($"{action} {DesktopPluginSelectionDescription(selected)}?" +
-            (enabled ? "\n\n" + DesktopPluginCatalog.NativeTrustNotice : ""))) return Task.CompletedTask;
+            (enabled ? "\n\n" + DesktopPluginCatalog.NativeTrustNotice : ""))) return;
         var ordered = OrderDesktopPluginBatch(selected, manifests, dependenciesFirst: enabled);
         var outcomes = new List<DesktopPluginBatchOutcome>();
         foreach (var item in ordered)
@@ -276,7 +276,14 @@ public sealed partial class IntegratorWindow
                 var current = desktopCatalog.List().SingleOrDefault(plugin => plugin.Id == item.Id)
                     ?? throw new InvalidOperationException("This plugin is no longer installed.");
                 if (current.Enabled == enabled) { outcomes.Add(new(item.Id, "Already " + (enabled ? "enabled" : "disabled"), DesktopPluginBatchStatus.Completed)); continue; }
-                using var admission = enabled ? configurationPlugins?.ReserveForPublication(current.ManifestPath, enabled: true) : null;
+                var runtime = configurationPlugins;
+                using var admission = enabled ? await (runtime ?? throw new InvalidOperationException("The configuration plugin runtime is unavailable."))
+                    .ReserveForPublicationAsync(current.ManifestPath, enabled: true, Lifetime.Token) : null;
+                Lifetime.Token.ThrowIfCancellationRequested();
+                var after = desktopCatalog.List().SingleOrDefault(plugin => plugin.Id == item.Id);
+                if (enabled && (!ReferenceEquals(configurationPlugins, runtime) || configurationPluginOwner?.MatchesOwner() != true ||
+                    after is null || after.Directory != current.Directory || after.Version != current.Version || after.Enabled != current.Enabled))
+                    throw new InvalidOperationException("The configuration owner or selected native package changed during preparation.");
                 desktopCatalog.SetEnabled(item.Id, enabled);
                 if (!ReloadConfigurationDesktopPlugins(admission))
                     throw new InvalidOperationException("Enablement is saved, but configuration activation needs attention.");
@@ -289,7 +296,6 @@ public sealed partial class IntegratorWindow
         }
         RefreshDesktopPluginCatalog();
         ReportDesktopPluginBatch(action, outcomes);
-        return Task.CompletedTask;
     }
 
     internal static void ValidateDesktopPluginEnableSelection(IReadOnlyList<DesktopPluginInfo> selected,

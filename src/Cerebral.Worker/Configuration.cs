@@ -100,6 +100,61 @@ public sealed partial class Configuration(StateStore store)
             store.Put("settings", "host", value); return value;
         });
     }
+
+    // Capability-only owner edits cannot use Get(): its legacy/default discovery may write
+    // settings and other profiles before the patch's final comparison. Refuse pending
+    // migrations instead. Ordinary Get and full-profile saves retain their old behavior.
+    internal HostSettings ReadExistingInitializedForCapabilityPatch() => store.Locked(() =>
+    {
+        var value = store.Get<HostSettings>("settings", "host")
+            ?? throw new InvalidOperationException("Initialize host settings before a capability-only edit.");
+        var installedProjects = RegisteredProjectsRoot(store);
+        if (string.IsNullOrWhiteSpace(value.InstallationId) || value.AllowedLogicalProcessors is null ||
+            string.IsNullOrWhiteSpace(value.ModelDirectory) || string.IsNullOrWhiteSpace(value.SharedDirectory) ||
+            string.IsNullOrWhiteSpace(value.ToolsDirectory) || string.IsNullOrWhiteSpace(value.ProjectsDirectory) ||
+            value.Executables is null ||
+            installedProjects is not null && !string.Equals(value.ProjectsDirectory, installedProjects,
+                ScopedFilePolicy.PathComparison) ||
+            string.IsNullOrWhiteSpace(value.LlamaServerPath) && File.Exists(ConventionalRuntimePath()) ||
+            DiscoverStandardExecutables(value.ToolsDirectory).Any(executable =>
+                !value.Executables.Any(item => item.Id.Equals(executable.Id, StringComparison.Ordinal))))
+            throw new InvalidOperationException("Host settings need normal initialization before a capability-only edit.");
+
+        var profiles = store.List<AgentProfile>("agent");
+        if (profiles.Any(profile => profile.Role == "lead" &&
+                profile.Name.Equals("Orchestrator", StringComparison.OrdinalIgnoreCase)) ||
+            string.IsNullOrWhiteSpace(value.DefaultModelId) && profiles.Any(profile => profile.Role == "lead") ||
+            WouldReplaceConfiguredProjectRoot(profiles, Path.Combine(store.DirectoryPath, "Projects"),
+                value.ProjectsDirectory) ||
+            installedProjects is not null && profiles.Any(profile => profile.WorkerId == "local" &&
+                !profile.AllowedRoots.Any(root => string.Equals(
+                    Path.TrimEndingDirectorySeparator(root), installedProjects, ScopedFilePolicy.PathComparison))))
+            throw new InvalidOperationException("Saved agents need normal initialization before a capability-only edit.");
+        return value;
+    });
+
+    private static bool WouldReplaceConfiguredProjectRoot(IReadOnlyList<AgentProfile> profiles,
+        string? previous, string? current)
+    {
+        if (string.IsNullOrWhiteSpace(previous) || string.IsNullOrWhiteSpace(current)) return false;
+        string before, after;
+        try
+        {
+            before = Path.TrimEndingDirectorySeparator(Path.GetFullPath(previous));
+            after = Path.TrimEndingDirectorySeparator(Path.GetFullPath(current));
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+        { return false; }
+        var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        if (comparer.Equals(before, after)) return false;
+        return profiles.Where(profile => profile.WorkerId == "local").Any(profile => profile.AllowedRoots.Any(root =>
+        {
+            var normalized = root;
+            try { normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)); }
+            catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) { }
+            return comparer.Equals(normalized, before);
+        }));
+    }
     private static string ConventionalRuntimePath() => Path.Combine(AppContext.BaseDirectory, "runtime", OperatingSystem.IsWindows() ? "llama-server.exe" : "llama-server");
     internal static void EnsureMutableDirectories(HostSettings value, string dataRoot)
     {
@@ -158,6 +213,8 @@ public sealed partial class Configuration(StateStore store)
                 throw new InvalidOperationException("Service settings changed while this copy was open. Refresh and apply the intended change again.");
             if (current is not null)
             {
+                // Old clients omit this optional policy; omission and null preserve the saved value.
+                value.OwnedContextAdmissionLimit ??= current.OwnedContextAdmissionLimit;
                 // Old clients do not know InstallationId. They may preserve an ordinary installation, but they
                 // cannot clear or rewrite standalone-Worker ownership state by omitting newer fields.
                 if (string.IsNullOrWhiteSpace(value.InstallationId)) value.InstallationId = current.InstallationId;
@@ -171,6 +228,8 @@ public sealed partial class Configuration(StateStore store)
             }
             if (value.StandaloneWorker && value.Coordinator)
                 throw new ArgumentException("A standalone Worker cannot own the lead conversation.");
+            if (value.OwnedContextAdmissionLimit is <= 0)
+                throw new ArgumentException("Owned-context admission limit must be positive.");
             if (!Uri.TryCreate(value.ListenUrl, UriKind.Absolute, out var uri) || uri.Scheme != "http") throw new ArgumentException("Listen URL must be an absolute HTTP URL.");
             if (!value.AllowLan && !uri.IsLoopback) throw new ArgumentException("Enable LAN access before binding a non-loopback address.");
             if (value.AccessKey.Length < 24) throw new ArgumentException("Use an installation access key of at least 24 characters.");

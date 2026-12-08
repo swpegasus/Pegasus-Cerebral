@@ -1,0 +1,121 @@
+Cerebral Books reserve - read-only responsibility and contract review
+Date: 2026-10-11 (America/Los_Angeles)
+Exact task: 01a12d3b-607d-7370-9a51-783af39ef79c
+Workspace: C:\CodexProjects\Pegasus Cerebral
+Status: Review complete; Books remains RESERVE. Earlier go concerned reasoning settings. No feature kickoff.
+
+Applicable scope
+Recovered current parent AGENTS.md and the current COMPONENT-COORDINATION.md:82-88 review phase, audit-routing.md relevant all-owner rows, and familiarization.md. The current phase supersedes historical settings-pause wording. This review inventories files and inspects selected interfaces/paths; it does not claim a full implementation audit or any new test pass.
+
+Owned Books domain files (paths relative to the exact workspace)
+src\Cerebral.Books\BookLibrary.Audience.cs
+src\Cerebral.Books\BookLibrary.CanonDecisions.cs
+src\Cerebral.Books\BookLibrary.Chapters.cs
+src\Cerebral.Books\BookLibrary.Continuity.cs
+src\Cerebral.Books\BookLibrary.Manuscript.cs
+src\Cerebral.Books\BookLibrary.Production.cs
+src\Cerebral.Books\BookLibrary.Story.cs
+src\Cerebral.Books\BookLibrary.WorkflowContext.cs
+src\Cerebral.Books\BookLibrary.WorkflowRepair.cs
+src\Cerebral.Books\BookLibrary.WorkflowReview.cs
+src\Cerebral.Books\BookLibrary.WorkflowWrites.cs
+src\Cerebral.Books\BookLibrary.cs
+src\Cerebral.Books\BookToolExtension.cs
+src\Cerebral.Books\BooksCanonDecisionWorkflow.cs
+src\Cerebral.Books\BooksChapterWorkflow.cs
+src\Cerebral.Books\BooksServicePlugin.cs
+src\Cerebral.Books\BooksWorkflowContextProvider.cs
+src\Cerebral.Books\BooksWorkflowContracts.cs
+src\Cerebral.Books\BooksWorkflowModule.cs
+src\Cerebral.Books\BooksWorkflowRepairContracts.cs
+src\Cerebral.Books\BooksWorkflowReviewContracts.cs
+src\Cerebral.Books\Cerebral.Books.csproj
+src\Cerebral.Books\Reference\StoryArchitectureLibrary.db
+src\Cerebral.Books\StoryReferenceLibrary.cs
+src\Cerebral.Books\StoryReferenceToolExtension.cs
+src\Cerebral.Books\service-plugin.json
+tests\Cerebral.Worker.Tests\BookWorkflowRepairTests.cs
+tests\Cerebral.Worker.Tests\BookWorkflowReviewTests.cs
+tests\Cerebral.Worker.Tests\BooksCanonDecisionWorkflowTests.cs
+tests\Cerebral.Worker.Tests\BooksChapterRepairWorkflowTests.cs
+tests\Cerebral.Worker.Tests\BooksChapterWorkflowTests.cs
+tests\Cerebral.Worker.Tests\BooksContextProviderWorkflowTests.cs
+tests\Cerebral.Worker.Tests\BooksDuplicateFeedbackTests.cs
+tests\Cerebral.Worker.Tests\BooksWorkflowOutputTests.cs
+tests\Cerebral.Worker.Tests\BooksWorkflowWriteTests.cs
+docs\BOOKS-WORKFLOW.md
+docs\component-chats\books.md
+The bundled StoryArchitectureLibrary.db is a Books package asset; its contents and all owner Book Bibles were not opened or changed.
+
+Book-specific native files, coordinated with Plugins/Configurator
+examples\Cerebral.BookPlugin\BookCanonWorkflow.cs
+examples\Cerebral.BookPlugin\BookChapterContextPicker.cs
+examples\Cerebral.BookPlugin\BookChapterWorkflow.cs
+examples\Cerebral.BookPlugin\BookPlugin.cs
+examples\Cerebral.BookPlugin\BookPluginDiagnostics.cs
+examples\Cerebral.BookPlugin\Cerebral.BookPlugin.csproj
+examples\Cerebral.BookPlugin\desktop-plugin.json
+Books owns domain semantics/caller inputs; Plugins owns lifecycle/mounts and Configurator owns shared Windows settings behavior. No reservation or edit claim is made on shared integration files.
+
+Shared files and contracts requiring their owners
+tests\Cerebral.Worker.Tests\Program.cs
+tests\Cerebral.Worker.Tests\Cerebral.Worker.Tests.csproj
+tests\Cerebral.Worker.Tests\ServicePluginTests.cs (Books portions only)
+tests\Cerebral.Worker.Tests\CoreConfigurationTests.cs (private workflow context portions)
+tests\Cerebral.Worker.Tests\WorkflowContextTests.cs
+Directory.Build.props; Directory.Build.targets; package/deploy outputs
+src\Cerebral.Core\ServicePlugins.cs (IServicePlugin/host/tool command surface)
+src\Cerebral.Contracts\Workflows\WorkflowContracts.cs
+src\Cerebral.Contracts\Context\ContextProviderContracts.cs
+src\Cerebral.Contracts\Context\ContextContracts.cs
+src\Cerebral.Desktop.Plugins\DesktopPluginContract.cs (native submission/binding and owner UI facets)
+Worker/Engine workflow runtime, admission, grants, owner questions and inference belong to their owners. Scheduling, generic context, cross-agent routing and public SDK changes are outside Books.
+
+Frozen
+Cerebral.Core, Cerebral.Contracts, Cerebral.Desktop.Plugins, Cerebral.Engine.Contracts project sources and accepted host DLLs are read-only to this lane. Exact future build-reference binary paths/hashes remain a coordinator compatibility question, not an invented reference set. Source activation belongs solely to coordinator.
+
+Current inspected source behavior
+Service manifest: pegasus.books 1.11.6; desktop manifest: 1.11.7. Both advertise API version 1; this difference is observed, not classified as a defect. Service project source-references Core/Contracts; desktop source-references Desktop.Plugins with Private=false.
+BooksServicePlugin.cs:21-27 selects host-owned DataDirectory and a separate bundled reference library. BookLibrary.cs:21-39 creates each Books/<opaque-id>/BookBible.db. No new service or scheduler is implemented by Books.
+BooksWorkflowModule.cs:10-23 registers chapter.write 1.3.6 and canon.decide 1.0.0 plus context/draft/review/repair/canon effects. Write reconciliation at 80-104 reads original receipts; canon effects at 184-268 require exact workflow/run binding. CanonDecisions supports replace-section.
+BooksWorkflowContextProvider.cs:28-69 rereads one exact chapter/selected-source binding and rejects changed source identities/revisions. ValidateWindow compares normalized host context before inference. Books stores domain data; host owns token admission and general ContextWindow behavior.
+BookCanonWorkflow.cs:18-32 stages an exact target/revision and says the shared Work question is sole accept/reject authority. BookChapterWorkflow.cs:13-94 handles binding changes, accepted/uncertain submission and missing native host/grants without inventing authorization.
+BookLibrary.WorkflowReview.cs:17-62 binds review readiness to one chapter revision and exact context. BookLibrary.Continuity.cs:95-195 separately returns a deterministic whole-book audit including cross-chapter similarity. BookLibrary.Manuscript.cs:51-85 prepares exact export revision manifests; BooksServicePlugin.cs:144-160 prepares owner manifests internally. Formats are markdown/text (Manuscript.cs:461-464). Exact export is a snapshot, not a whole-book production-completion gate.
+
+Evidence level
+This turn: source/config/test-definition inspection only. No build, test execution, network/model/native-window/installed-service acceptance.
+Inspected matching harness entries in Program.cs:115-129; deterministic context tests explicitly use fixture host/model and real disposable SQLite/Engine (BooksContextProviderWorkflowTests.cs:14-86); canon test definitions contain durable owner-form/restart cases; ServicePluginTests contains fixture service export/API checks. These were not run.
+Existing BOOKS-WORKFLOW.md:95-105 reports historical disposable-SQLite integration, controlled native package/WPF diagnostics and 2026-09-27 two-scene Qwen/SQLite/Engine acceptance (429 words, five nonblocking advisories). That live harness can answer up to three clarification forms itself (BooksChapterWorkflowTests.cs:109-120), so it does not prove human author-form interaction. Current manifest/package identities and installed composition were not exercised here.
+
+Questions for grouped advisor recovery (all future-facing; no implementation requested)
+1. Which accepted Books service/desktop pair and exact frozen SDK binary paths/hashes/reference recipe should future private Books builds use? Sources: service-plugin.json:7, desktop-plugin.json:7, Cerebral.Books.csproj:4-7, Cerebral.BookPlugin.csproj:10, COMPONENT-COORDINATION.md:9, audit-routing.md:13. Need: confirmed compatibility identity set, including whether desktop 1.11.7 is already accepted or staged. Consequence: avoid rebuilding frozen SDK sources or attributing older WPF evidence to a different package graph. Smallest later acceptance: pin/hash the approved graph, then one isolated native/service smoke without replacing Source.
+
+2. Is there newer accepted evidence for actual shown Books/native-service composition and a real human owner canon/clarification answer after the documented September acceptance? Sources: BOOKS-WORKFLOW.md:7,97,103-105; BookCanonWorkflow.cs:18-32; BooksChapterWorkflowTests.cs:109-120. Need: exact bounded artifacts and which owner/grant/Work-form/restart/export cases passed. Consequence: retain later accepted work if it exists; otherwise keep these separate gaps instead of promoting fixture or harness answers. Smallest later acceptance: one disposable book, selected native chapter/context, human accept/reject with stale-target rejection, restart recovery and exact-revision export through the owner service.
+
+3. For the deferred three-chapter milestone, what exact whole-book readiness contract is intended beyond per-chapter context-bound review plus deterministic manuscript audit? Sources: BookLibrary.WorkflowReview.cs:17-62; BookLibrary.Continuity.cs:95-195; BookLibrary.Manuscript.cs:51-85; DEFERRED-WORK.md:369-373. Need: whether aggregate chapter review/static audit is sufficient or an additional persisted semantic cross-chapter audit must bind the full manuscript and selected canon/audience revisions. Consequence: prevent chapter Completed or successful exact export from being reported as novel-quality acceptance. Smallest later acceptance: three consecutive chapter snapshots with a recorded cross-chapter audit outcome; a subsequent canon/context edit invalidates production readiness while draft export remains explicitly distinguishable.
+
+Edits, reservations and active operations
+No source/config/test/product-data edits, builds, inference, content/database tests or installation/security/registry/publication changes. No source-file reservations, new subagents, task-owned product processes or model leases. Completed PAO reads only. Earlier startup handoff remains intact; this report is the only new local continuity file.
+Cortex semantic tools remain absent from this runtime and the project-local .cortex/project.json remains absent. Intended namespace: project.pegasus-cerebral; reads add knowledge.shared. No Cortex start/task/write/finish was executed or claimed; local checkpoint only. Do not repair registration/services from this reserve review.
+Next action: coordinator groups advisor questions, reconciles evidence and keeps Books in reserve until explicitly scheduled.
+
+Coding-guidance reconciliation - 2026-10-11
+Read current docs/CODING-GUIDANCE.md (84 lines) and refreshed familiarization.md. No startup recovery was repeated.
+
+Clarified seams: guidance:26 makes Books authoritative for its domain data/rules and the host authoritative for grants, effects, durable execution and resource ownership; guidance:76 says Books SQL/effect receipts remain execution authority and Cortex summaries do not replace them. This matches the inspected BooksWorkflowModule receipt reconciliation, BooksWorkflowContextProvider contract and owner-form canon flow. The native Books caller/service boundary uses selected supported SDK facets; general lifecycle/mount/configuration behavior stays with the named owners. Guidance:28/36 keeps accepted SDK identities frozen and requires independently staged components against actual selected identities. Hot replacement remains a target where supported, not proof of WPF collection or installed Books composition. No current-source conflict was established by this bounded review.
+
+Question status update: original question 1 is now a coordinator verification dependency, not a repeated advisor request for baseline pointers. Coordinator reports recovery of host-update-plan guards and component-split baseline/preservation evidence and is verifying selected hashes without rebuild. Books has not independently verified that graph here. Await its exact selected SDK reference set/build-binding recipe and classification of desktop 1.11.7 versus service 1.11.6; source version strings/private candidates do not establish accepted generation.
+Only remaining advisor questions are original questions 2 and 3: recover any later actual shown native/service/human Work-form acceptance; clarify the future three-chapter whole-book readiness/audit contract versus existing per-chapter review plus static manuscript audit. Full source references, consequences and smallest acceptance remain above.
+
+Guidance:78 confirms Codex MCP availability is distinct from Cerebral's supported native Cortex route. Local project binding and semantic tools remain unavailable here; this task-local addendum is the checkpoint, with no Cortex write claimed. Guidance:82 active-helper cap is one for this owner; no helper work started. Guidance:84 retains the read-only phase. No source/config/product-data edits, builds/tests/model calls/activation or service/security changes. Books remains RESERVE.
+
+Advisor-answer reconciliation - 2026-10-11
+Canonical recovery evidence remains docs/component-chats/advisor-contract-answers-20261011.md:5-13,65-67; coordinator's familiarization ledger remains the shared status authority. This is a task-local evidence checkpoint, not a separate contract ledger.
+
+Resolved: advisor reports no newer verified shown Books/native-service/human-owner Work-form artifact in known accepted checkpoints. This is a bounded knowledge result, not proof that no other artifact exists. SDK baseline paths/hashes were supplied by coordinator verification; private versions/candidates are not accepted identities. Service/Desktop version difference alone is not a defect. Earlier advisor questions are closed; no material factual mismatch remains after source reconciliation.
+
+Current gap: human native/service composition, stale owner decision, restart and exact export remain an unexecuted disposable reserve acceptance. Current source still has chapter/context-bound GetWorkflowReviewStatus (WorkflowReview.cs:17-31), a separate deterministic AuditManuscript report (Continuity.cs:95-197), and revision-manifest export preparation (Manuscript.cs:51-85). The live harness still answers clarification forms itself (BooksChapterWorkflowTests.cs:109-120); that does not establish human interaction.
+
+Proposal: a persisted semantic cross-chapter verdict bound to manuscript/canon/audience revisions is a future Books design proposal. It is not an accepted implemented contract, and per-chapter review plus deterministic audit does not prove whole-book semantic readiness. Draft export remains distinct.
+
+Deferred: Books feature/model/content/database work, disposable human acceptance, three-chapter quality trial and the cross-chapter proposal remain unstarted. No source/build/test/inference/load/activation, new helpers or product-data writes. Only this local checkpoint addendum; no Cortex central write claimed.

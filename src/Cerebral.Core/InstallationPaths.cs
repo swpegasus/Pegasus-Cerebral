@@ -9,7 +9,35 @@ public static class InstallationPaths
 
     private static readonly Lazy<string?> PortableRoot = new(() => ResolvePortableRoot(AppContext.BaseDirectory));
 
-    private enum RegistrationState { Absent, Complete, Partial, Unavailable }
+    public enum RegistrationState { Absent, Complete, Partial, Unavailable }
+
+    /// <summary>Read-only startup classification; it never grants enrollment or creates a data root.</summary>
+    public sealed record RegistrationSnapshot(int Version, RegistrationState State, string? InstallDirectory,
+        string? BaseDirectory, string? DataDirectory, string? UserDataDirectory);
+
+    public sealed record InstallationDefaults(string InstallDirectory, string BaseDirectory, string DataDirectory,
+        string UserDataDirectory, string ProjectsDirectory, string ModelsDirectory, string ToolsDirectory, string SharedDirectory);
+
+    /// <summary>Installer worksheet defaults, not an implicit migration of existing local data.</summary>
+    public static InstallationDefaults SetupDefaults
+    {
+        get
+        {
+            var program = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Pegasus", "Cerebral");
+            var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Pegasus", "Cerebral");
+            var drive = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+            if (string.IsNullOrEmpty(drive)) drive = Path.GetPathRoot(Path.GetFullPath(program)) ?? Path.DirectorySeparatorChar.ToString();
+            return new(program, data, data, Path.Combine(data, "Users"), Path.Combine(drive, "CerebralProjects"),
+                Path.Combine(data, "Models"), Path.Combine(data, "Tools"), Path.Combine(data, "Shared"));
+        }
+    }
+
+    public static RegistrationSnapshot InspectRegistration()
+    {
+        var current = ReadRegistration();
+        return new(1, current.State, current.InstallDirectory, current.BaseDirectory,
+            current.DataDirectory, current.UserDataDirectory);
+    }
 
     private sealed record RegistrationProjection(RegistrationState State, string? InstallDirectory,
         string? BaseDirectory, string? DataDirectory, string? UserDataDirectory);
@@ -51,8 +79,11 @@ public static class InstallationPaths
             using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
             using var key = machine.OpenSubKey(@"Software\Pegasus\Cerebral", false);
             if (key is null) return null;
-            return ResolveRegisteredProjectsDirectory(key.GetValue("InstallDir"), key.GetValue("DataDir"),
+            MachineRegistryProtection.RequireMachinePathKey(key.Handle);
+            var selected = ResolveRegisteredProjectsDirectory(key.GetValue("InstallDir"), key.GetValue("DataDir"),
                 key.GetValue("ProjectsDir"), installDirectory, dataDirectory);
+            MachineRegistryProtection.RequireMachinePathKey(key.Handle);
+            return selected;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException)
         {
@@ -146,9 +177,9 @@ public static class InstallationPaths
         if (unavailable) return new(RegistrationState.Unavailable, null, null, null, null);
         if (!keyPresent)
         {
-            var program = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Pegasus", "Cerebral");
-            var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Pegasus", "Cerebral");
-            return new(RegistrationState.Absent, program, data, data, Path.Combine(data, "Users"));
+            var defaults = SetupDefaults;
+            return new(RegistrationState.Absent, defaults.InstallDirectory, defaults.BaseDirectory,
+                defaults.DataDirectory, defaults.UserDataDirectory);
         }
         var registeredInstall = NormalizeRegisteredRoot(install);
         var registeredBase = NormalizeRegisteredRoot(baseDirectory);
@@ -164,10 +195,15 @@ public static class InstallationPaths
         if (value is not string raw || string.IsNullOrWhiteSpace(raw) || raw.Length > 2048 ||
             raw.Any(character => char.IsControl(character) || character is '"' or '<' or '>' or '|' or '?' or '*') ||
             raw.StartsWith(@"\\", StringComparison.Ordinal)) return null;
+        // Windows also recognizes // as UNC; admit only ordinary drive syntax.
+        if (OperatingSystem.IsWindows() && (raw.Length < 3 || !char.IsAsciiLetter(raw[0]) ||
+                raw[1] != ':' || raw[2] is not ('\\' or '/'))) return null;
         try
         {
             if (!Path.IsPathFullyQualified(raw) || raw.AsSpan(2).Contains(':')) return null;
             var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(raw));
+            if (OperatingSystem.IsWindows() && (full.Length < 3 || !char.IsAsciiLetter(full[0]) ||
+                    full[1] != ':' || full[2] != '\\')) return null;
             return full.Equals(Path.TrimEndingDirectorySeparator(Path.GetPathRoot(full)!), StringComparison.OrdinalIgnoreCase)
                 ? null : full;
         }
@@ -185,18 +221,19 @@ public static class InstallationPaths
         {
             using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
             using var key = machine.OpenSubKey(@"Software\Pegasus\Cerebral", false);
+            if (key is null) return ProjectRegistration(false, null, null, null, null);
+            MachineRegistryProtection.RequireMachinePathKey(key.Handle);
             string? ReadRoot(string name)
             {
-                if (key is null) return null;
                 var value = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
                 return value is null ? null : RegisteredStringValue(key.GetValueKind(name), value);
             }
-            return key is null
-                ? ProjectRegistration(false, null, null, null, null)
-                : ProjectRegistration(true, ReadRoot("InstallDir"), ReadRoot("BaseDir"),
-                    ReadRoot("DataDir"), ReadRoot("UserDataDir"));
+            var registration = ProjectRegistration(true, ReadRoot("InstallDir"), ReadRoot("BaseDir"),
+                ReadRoot("DataDir"), ReadRoot("UserDataDir"));
+            MachineRegistryProtection.RequireMachinePathKey(key.Handle);
+            return registration;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException)
+        catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException)
         { return ProjectRegistration(false, null, null, null, null, unavailable: true); }
     }
 

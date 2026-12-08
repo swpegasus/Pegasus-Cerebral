@@ -224,7 +224,15 @@ public sealed class LocalWorkerPipeServer : BackgroundService, IAsyncDisposable
                     request = await LocalWorkerProtocol.ReadAsync<LocalWorkerRequest>(frameReader, requestDeadline.Token);
                     LocalWorkerProtocol.ValidateRequest(request);
                 }
-                if (request.Kind == "command" && request.Command is { } command)
+                if (request.Kind == "feature" && request.Feature is { } feature)
+                {
+                    disconnected = ObserveDisconnectAsync(pipe, lifetime);
+                    if (commands is IWorkerPluginFeatureIngressDispatcher featureDispatcher)
+                        await WorkerPluginFeatureIngress.ServeAsync(pipe, feature, endpoint.InstanceId, featureDispatcher, lifetime.Token);
+                    else
+                        await LocalWorkerProtocol.WriteAsync(pipe, new LocalWorkerFeatureReplyV1("unavailable", "unsupported"), lifetime.Token);
+                }
+                else if (request.Kind == "command" && request.Command is { } command)
                 {
                     disconnected = ObserveDisconnectAsync(pipe, lifetime);
                     CommandResult result;

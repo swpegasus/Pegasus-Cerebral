@@ -45,7 +45,7 @@ For the current development bridge, direct hosting of Cortex's internal composit
 
 ## Build and run locally
 
-From `C:\Development\Pegasus-Cerebral`:
+From `C:\CodexProjects\Pegasus Cerebral`:
 
 ```powershell
 dotnet build tools/SharedMcp/SharedMcp.slnx

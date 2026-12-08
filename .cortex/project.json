@@ -1,0 +1,12 @@
+{
+  "schema": "pegasus.cortex.file-project/2.0",
+  "projectId": "pegasus-cerebral",
+  "writeNamespace": "project.pegasus-cerebral",
+  "readNamespaces": [
+    "project.pegasus-cerebral",
+    "knowledge.shared"
+  ],
+  "hotMaximumUtf8Bytes": 4096,
+  "chunkMaximumRecords": 32,
+  "chunkMaximumUtf8Bytes": 65536
+}

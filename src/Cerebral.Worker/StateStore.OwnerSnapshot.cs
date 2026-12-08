@@ -24,7 +24,7 @@ public sealed partial class StateStore
             token.ThrowIfCancellationRequested();
             using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
             {
-                DataSource = Path.Combine(DirectoryPath, "cerebral.db"), Mode = SqliteOpenMode.ReadOnly,
+                DataSource = DatabasePath, Mode = SqliteOpenMode.ReadOnly,
                 Pooling = false, DefaultTimeout = 1
             }.ToString());
             connection.Open();

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Cerebral.Core;
 
 namespace Cerebral.Worker.Tests;
@@ -67,8 +68,23 @@ internal static class LlamaCapacityFitterTests
         automatic.VisionProjectorPath = null;
         automatic.Path = Path.Combine("fixture model", "model's.gguf");
         var companionArguments = LlamaCapacityFitter.CompanionArguments(automatic, 3_260)!;
-        Check(companionArguments.SequenceEqual(new[] { "--model", automatic.Path, "--parallel", "2", "--fit", "on", "--fit-target", "3260", "--fit-ctx", "32768" }),
+        Check(companionArguments.SequenceEqual(new[] { "--model", automatic.Path, "--parallel", "2", "--n-gpu-layers", "auto", "--fit", "on", "--fit-target", "3260", "--fit-ctx", "32768" }),
             "text-only fitting sends a separately bounded model path, calibrated reserve and total two-slot context");
+        foreach (var placement in new[] { (Layers: 0, Expected: "0"), (Layers: 17, Expected: "17"), (Layers: -1, Expected: "auto") })
+        {
+            automatic.GpuLayers = placement.Layers;
+            companionArguments = LlamaCapacityFitter.CompanionArguments(automatic, 3_260)!;
+            serverArguments = ModelRuntime.ServerArguments(automatic, 26_267, 3_260);
+            var serverPlacementIndex = serverArguments.ToList().IndexOf("--n-gpu-layers");
+            Check(companionArguments.SequenceEqual(new[]
+                {
+                    "--model", automatic.Path, "--parallel", "2", "--n-gpu-layers", placement.Expected,
+                    "--fit", "on", "--fit-target", "3260", "--fit-ctx", "32768"
+                }) && serverPlacementIndex >= 0 && serverPlacementIndex + 1 < serverArguments.Count &&
+                serverArguments[serverPlacementIndex + 1] == placement.Expected &&
+                serverArguments.Count(argument => argument == "--n-gpu-layers") == 1,
+                $"companion placement {placement.Expected} matches the actual server while retaining reserve and total context arguments");
+        }
         automatic.MaximumContextTokens = 8_192;
         companionArguments = LlamaCapacityFitter.CompanionArguments(automatic, 2_560)!;
         Check(companionArguments[companionArguments.ToList().IndexOf("--fit-ctx") + 1] == "16384",
@@ -90,6 +106,83 @@ internal static class LlamaCapacityFitterTests
         Check(LlamaProcessEnvironment.ComposeLibraryPath(runtimeDirectory, $"other|{runtimeDirectory}|more", '|') == $"{runtimeDirectory}|other|more",
             "the bundled native runtime directory is first and deduplicated ahead of inherited library paths");
 
-        Console.WriteLine($"Llama capacity fitter: {assertions} deterministic checks passed (argument, fitting-entry-point and captured-text fixtures; no companion process, model, GPU or inference)." );
+        CheckNativeLayerObservations(Check);
+
+        Console.WriteLine($"Llama capacity fitter: {assertions} deterministic checks passed (argument, fitting-entry-point, captured-text and numeric telemetry retention fixtures; no companion process, model, GPU or inference)." );
+    }
+
+    private static void CheckNativeLayerObservations(Action<bool, string> check)
+    {
+        var log = new ConcurrentQueue<string>();
+        var layers = new ModelRuntime.NativeLayerObservation();
+        check(layers.Snapshot is null, "numeric layer telemetry starts unobserved");
+        ModelRuntime.AppendNativeLog(log, layers, null);
+        ModelRuntime.AppendNativeLog(log, layers, "--n-gpu-layers 0");
+        check(layers.Snapshot is null && log.Count == 1,
+            "null output and requested CPU placement never fabricate an observed zero");
+        ModelRuntime.AppendNativeLog(log, layers, "load_tensors: offloaded 0/41 layers to GPU");
+        check(layers.Snapshot is { Resolved: 0, Total: 41 },
+            "captured native-format zero is retained as an observed numeric pair");
+        ModelRuntime.AppendNativeLog(log, layers, "LOAD_TENSORS: OFFLOADED\t17 / 41\tLAYERS to GPU");
+        check(layers.Snapshot is { Resolved: 17, Total: 41 },
+            "numeric telemetry preserves the existing case and whitespace parser behavior");
+
+        var retained = layers.Snapshot;
+        ModelRuntime.AppendNativeLog(log, layers, null);
+        check(ReferenceEquals(layers.Snapshot, retained),
+            "a null stream terminator cannot clear an already observed numeric pair");
+        foreach (var line in new[]
+        {
+            "unrelated diagnostic", "offloaded nope/41 layers", "offloaded -1/41 layers",
+            "offloaded 1/-41 layers", "offloaded 2147483648/2147483648 layers",
+            "offloaded 1/2147483648 layers", "offloaded 42/41 layers", "offloaded 0/0 layers"
+        })
+        {
+            ModelRuntime.AppendNativeLog(log, layers, line);
+            check(ReferenceEquals(layers.Snapshot, retained),
+                $"invalid captured layer text cannot overwrite a valid observation: {line}");
+        }
+
+        for (var index = 0; index < 96; index++)
+            ModelRuntime.AppendNativeLog(log, layers, $"later unrelated diagnostic {index}");
+        check(log.Count == 60 && log.All(line => !line.Contains("offloaded", StringComparison.OrdinalIgnoreCase)) &&
+            ReferenceEquals(layers.Snapshot, retained),
+            "numeric telemetry survives actual shared-ingress eviction from the unchanged sixty-line ring");
+        ModelRuntime.AppendNativeLog(log, layers, "offloaded 31/73 layers to GPU");
+        check(layers.Snapshot is { Resolved: 31, Total: 73 } && !ReferenceEquals(layers.Snapshot, retained),
+            "a later actual-format observation replaces the complete numeric pair");
+
+        var otherLog = new ConcurrentQueue<string>();
+        var other = new ModelRuntime.NativeLayerObservation();
+        check(other.Snapshot is null, "a separate instance holder starts unobserved after another holder has data");
+        ModelRuntime.AppendNativeLog(otherLog, other, "offloaded 0/41 layers to GPU");
+        check(other.Snapshot is { Resolved: 0, Total: 41 } && layers.Snapshot is { Resolved: 31, Total: 73 },
+            "two instance holders cannot reuse or overwrite one another's layer observation");
+        var replacement = new ModelRuntime.NativeLayerObservation();
+        check(replacement.Snapshot is null, "replacement-instance telemetry never inherits the previous numeric pair");
+
+        var boundedLog = new ConcurrentQueue<string>();
+        var bounded = new ModelRuntime.NativeLayerObservation();
+        ModelRuntime.AppendNativeLog(boundedLog, bounded, new string('x', 1000) + " offloaded 0/41 layers");
+        check(bounded.Snapshot is null && boundedLog.Single().Length == 1000,
+            "text beyond the unchanged thousand-character ingress bound cannot manufacture telemetry");
+        ModelRuntime.AppendNativeLog(boundedLog, bounded, new string('x', 970) + " offloaded 0/41 layers");
+        check(bounded.Snapshot is { Resolved: 0, Total: 41 } && boundedLog.All(line => line.Length <= 1000),
+            "a complete native-format observation within the existing line bound remains readable");
+
+        var concurrentLog = new ConcurrentQueue<string>();
+        var concurrent = new ModelRuntime.NativeLayerObservation();
+        ModelRuntime.AppendNativeLog(concurrentLog, concurrent, "offloaded 0/41 layers");
+        var coherent = 1;
+        Parallel.For(0, 2048, index =>
+        {
+            ModelRuntime.AppendNativeLog(concurrentLog, concurrent,
+                index % 2 == 0 ? "offloaded 17/43 layers" : "offloaded 31/73 layers");
+            var snapshot = concurrent.Snapshot;
+            if (snapshot is not ({ Resolved: 0, Total: 41 } or { Resolved: 17, Total: 43 } or { Resolved: 31, Total: 73 }))
+                Interlocked.Exchange(ref coherent, 0);
+        });
+        check(coherent == 1 && concurrentLog.Count <= 60,
+            "concurrent captured-text append/read operations expose only complete observed pairs and bounded raw history");
     }
 }

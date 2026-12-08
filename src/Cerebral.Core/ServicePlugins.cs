@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text;
+using Cerebral.Contracts.Plugins;
 
 namespace Cerebral.Core;
 
@@ -13,6 +14,7 @@ public static class ServicePluginContract
     public const int MaxDependencies = 32;
     public const int MaxPortableSettings = 64;
     public const int MaxRequiredHostFacets = 8;
+    public const string DependencyAvailabilityHostFacetV1 = PluginDependencyAvailabilityContract.HostFacet;
     public const string ScalarGenerationHostFacetV1 = "cerebral.service.scalar-generation/1";
 }
 
@@ -31,9 +33,62 @@ public sealed class ServicePluginManifest
     /// <summary>Schema 2 only. An absent list preserves legacy admission; each named host facet is required before plugin code loads.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<string>? RequiredHostFacets { get; set; }
+    /// <summary>Schema 2 opt-in compatibility declarations only; no provider presence or grant is implied.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<PluginFeatureRequirementV1>? FeatureRequirements { get; set; }
     /// <summary>Schema 2 only. Declared fields are explicitly nonsecret and eligible for portable configuration backup.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ServicePluginPortableSettings? PortableSettings { get; set; }
+}
+
+/// <summary>One bounded cross-runtime requirement projection shared by inspectors and hosts.
+/// This validates declarations, not host support, live provider readiness or permission.</summary>
+public static class PluginFeatureRequirementsPolicy
+{
+    public const int MaximumRequirements = 32;
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    {
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+        PropertyNameCaseInsensitive = false, NumberHandling = JsonNumberHandling.Strict,
+        RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true, MaxDepth = 16
+    };
+    public static IReadOnlyList<PluginFeatureRequirementV1> Read(JsonElement value)
+    {
+        if (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() > MaximumRequirements)
+            throw new InvalidDataException("Feature requirements must be a bounded array.");
+        // Canonical encoding rejects duplicate aliases and bounds actual serialized bytes/nodes.
+        _ = PluginFeatureContractV1.CanonicalBytes(value);
+        try
+        {
+            return Freeze(value.Deserialize<PluginFeatureRequirementV1[]>(Json) ??
+                throw new InvalidDataException("Feature requirements are missing."));
+        }
+        catch (JsonException error)
+        { throw new InvalidDataException("Feature requirements contain invalid or unknown fields.", error); }
+    }
+    public static IReadOnlyList<PluginFeatureRequirementV1> Freeze(IEnumerable<PluginFeatureRequirementV1> source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        var values = new List<PluginFeatureRequirementV1>();
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in source)
+        {
+            if (values.Count >= MaximumRequirements || item is null || !keys.Add(item.Key))
+                throw new InvalidDataException("Feature requirement keys must be unique and bounded.");
+            PluginFeatureContractV1.Validate(item);
+            values.Add(item);
+        }
+        _ = PluginFeatureContractV1.CanonicalBytes(JsonSerializer.SerializeToElement(values, Json));
+        return Array.AsReadOnly(values.ToArray());
+    }
+    public static void RequireManifestFacet(int schema, int featureSchema,
+        IReadOnlyList<PluginFeatureRequirementV1>? requirements, IReadOnlyList<string>? facets)
+    {
+        if (requirements is null) return;
+        if (schema != featureSchema || facets?.Contains(PluginFeatureContractV1.RequiredHostFacet, StringComparer.Ordinal) != true)
+            throw new InvalidDataException("Feature requirements require the opt-in schema and explicit feature host facet.");
+        _ = Freeze(requirements);
+    }
 }
 
 public sealed class ServicePluginPortableSettings

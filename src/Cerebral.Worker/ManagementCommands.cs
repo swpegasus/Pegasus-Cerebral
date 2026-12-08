@@ -20,7 +20,10 @@ public static class ManagementCommands
     public const string ServiceName = "PegasusCerebral";
     internal const string ServiceStartMode = "delayed-auto";
 
-    public static async Task<int?> TryRunAsync(string[] args)
+    public static Task<int?> TryRunAsync(string[] args) => TryRunWithAdmissionAsync(args, null, null);
+
+    internal static async Task<int?> TryRunWithAdmissionAsync(string[] args,
+        Action<string>? beforeSelectedData, Action? beforeUnknownTarget)
     {
         if (args.Length == 0 || args[0] != "manage") return null;
         try
@@ -28,9 +31,15 @@ public static class ManagementCommands
             string action = args.ElementAtOrDefault(1) ?? "help";
             string? Option(string name) => args.SkipWhile(x => x != name).Skip(1).FirstOrDefault();
             bool Flag(string name) => args.Contains(name, StringComparer.Ordinal);
+            string Selected(string data)
+            {
+                var selected = ProductDataPath(data);
+                beforeSelectedData?.Invoke(selected);
+                return selected;
+            }
             if (action == "help")
             {
-                Console.WriteLine("manage status|start|stop|install|deploy|uninstall|remote|download-installer|verify\n" +
+                Console.WriteLine("manage status|start|stop|install|deploy|uninstall|remote|download-installer|verify|database-location-status|database-location-select\n" +
                     "deploy/install --installer PATH (or --url URL) [--directory PATH] [--portable] [--silent] [--wait]\n" +
                     "uninstall [--directory PATH] [--portable] [--silent]\n" +
                     "download-installer --url URL [--destination PATH]\nverify --data PATH [--url URL] [--expected-version VERSION]\n" +
@@ -38,21 +47,26 @@ public static class ManagementCommands
                     "pair-worker --profile worker.json (imports one scoped peer connection through the installed owner pipe)\n" +
                     "peer-smoke --id WORKER-ID [--remote-profile PROFILE-ID] (creates/updates one mapped helper and runs a bounded assignment)\n" +
                     "provision-standalone --data PATH --name NAME --listen-url http://0.0.0.0:PORT [--auto-port] (stopped service, installer bootstrap)\n" +
-                    "finalize-standalone --data PATH --advertised-host HOST --output FILE.CerebralWorker (pins selected port and writes a one-time invitation)\n" +
+                    "inspect-invitation-output --data PATH --name NAME [--output FILE.CerebralWorker] [--format nsis-path] (read-only destination preview)\n" +
+                    "finalize-standalone --data PATH --advertised-host HOST [--output FILE.CerebralWorker] [--expected-output PATH] (pins selected port and writes a private one-time invitation)\n" +
                     "register-http-service --data PATH (elevated Windows standalone Worker service registration)\n" +
                     "configure-firewall --data PATH|remove-firewall (elevated, private-profile local-subnet Worker rule)\n" +
                     "connector --action status|start|stop|provision [--connector-data PATH] [--worker PATH] [--settings PATH --key-file PATH]\n" +
                     "cortex-locate\ncortex-prerequisite [--directory PATH] [--data-directory PATH]\n" +
                     "inspect-engine-packages --directory PATH (read-only static engine package validation; no plugin loading)\n" +
                     "installation-paths (read-only resolved core locations)\n" +
+                    "database-location-status --data PATH (offline core DB status; owner + data/root leases)\n" +
+                    "database-location-select --data PATH --database-directory PATH --expected-selection-sha256 TOKEN --admission fresh|existing (offline only; no move/copy/delete)\n" +
                     "project-path --data PATH --directory PATH [--projects PATH] (read-only)\n" +
-                    "set-project-path --data PATH --directory PATH [--projects PATH] [--models PATH] [--tools PATH] [--shared PATH] (stopped service, installer only)\n" +
+                    "set-project-path --data PATH --directory PATH [--projects PATH] [--models PATH] [--tools PATH] [--shared PATH] [--resident-owner confirmed] (stopped Worker, installer only)\n" +
                     "prepare-user-data --directory PATH (installer only)\n" +
                     "install-model-package --data PATH --package PATH (running service; package must be staged below data)\n" +
                     "require-model --data PATH (running service; verifies at least one usable registered model)\n" +
                     "launch-configuration|inspect-configuration-launch --directory PATH\n" +
                     "inspect-owner-pipe --owner-sid SID --data PATH (read-only setup preview)\n" +
                     "register-owner-pipe --owner-sid SID --confirmed-owner-sid SID --data PATH (elevated, stopped service)\n" +
+                    "inspect-user-worker --owner-sid SID --data PATH (read-only resident setup preview)\n" +
+                    "register-user-worker --owner-sid SID --confirmed-owner-sid SID --data PATH (same-owner elevated resident enrollment; no SCM changes)\n" +
                     "Deployment uses NSIS; register/remove-service remain legacy lifecycle hooks for installations predating the protected owner pipe.");
                 return 0;
             }
@@ -98,27 +112,81 @@ public static class ManagementCommands
                 if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Configuration requires Windows.");
                 if (args.Length != 4 || args[2] != "--directory" || string.IsNullOrWhiteSpace(args[3]))
                     throw new ArgumentException("Use launch-configuration or inspect-configuration-launch with one --directory path and no application arguments.");
+                if (action == "launch-configuration") beforeUnknownTarget?.Invoke();
                 object result = action == "launch-configuration" ? WindowsUserLaunch.OpenConfiguration(args[3]) : WindowsUserLaunch.Inspect(args[3]);
                 Console.WriteLine(JsonSerializer.Serialize(result, CerebralJson.Options)); return 0;
             }
-            if (action is "project-path" or "set-project-path") return await ProjectPathAsync(action, args);
+            if (action is "project-path" or "set-project-path") return await ProjectPathAsync(action, args, beforeSelectedData);
+            if (action == "database-location-status")
+            {
+                var options = ExactOptions(args, ["--data"], [], "Database-location management");
+                Console.WriteLine(JsonSerializer.Serialize(DatabaseLocationManagement.StatusOffline(Selected(options["--data"])), CerebralJson.Options));
+                return 0;
+            }
+            if (action == "database-location-select")
+            {
+                var options = ExactOptions(args, ["--data", "--database-directory", "--expected-selection-sha256", "--admission"], [],
+                    "Database-location management");
+                Console.WriteLine(JsonSerializer.Serialize(DatabaseLocationManagement.SelectOffline(Selected(options["--data"]),
+                    options["--database-directory"], options["--expected-selection-sha256"], options["--admission"]), CerebralJson.Options));
+                return 0;
+            }
             if (action is "inspect-owner-pipe" or "register-owner-pipe")
-                return await OwnerPipeRegistrationAsync(action, args);
-            if (action == "prepare-user-data") return await PrepareUserDataAsync(
-                Option("--directory") ?? throw new ArgumentException("Provide --directory for the per-user data root."));
-            if (action == "install-model-package") return await InstallModelPackageAsync(
-                Option("--data") ?? throw new ArgumentException("Provide --data for the installed service."),
-                Option("--package") ?? throw new ArgumentException("Provide --package with the staged Cerebral model package."));
-            if (action == "require-model") return await RequireModelAsync(
-                Option("--data") ?? throw new ArgumentException("Provide --data for the installed service."));
-            if (action == "connector") return await ConnectorAsync(Option("--action") ?? "status", Option("--connector-data"), Option("--settings"), Option("--key-file"), Option("--worker"));
+                return await OwnerPipeRegistrationAsync(action, args, beforeSelectedData);
+            if (action is "inspect-user-worker" or "register-user-worker")
+                return ResidentWorkerRegistration(action, args, beforeSelectedData);
+            if (action == "prepare-user-data")
+            {
+                var options = ExactOptions(args, ["--directory"], [], "Per-user data preparation");
+                var directory = InstalledWorkerBinding.CanonicalLocalPath(options["--directory"], directory: true);
+                beforeSelectedData?.Invoke(directory);
+                return await PrepareUserDataAsync(options["--directory"]);
+            }
+            if (action == "install-model-package")
+            {
+                var options = ExactOptions(args, ["--data", "--package"], [], "Model package management");
+                return await InstallModelPackageAsync(Selected(options["--data"]), options["--package"]);
+            }
+            if (action == "require-model")
+            {
+                var options = ExactOptions(args, ["--data"], [], "Model requirement");
+                return await RequireModelAsync(Selected(options["--data"]));
+            }
+            if (action == "connector")
+            {
+                var options = ExactOptions(args, [], [], "Connector management",
+                    ["--action", "--connector-data", "--settings", "--key-file", "--worker"]);
+                var connectorAction = options.GetValueOrDefault("--action") ?? "status";
+                if (connectorAction is not ("status" or "start" or "stop" or "provision"))
+                    throw new ArgumentException("Connector action must be status, provision, start or stop.");
+                if (connectorAction == "provision" &&
+                    (options.GetValueOrDefault("--settings") is not { } settings ||
+                     options.GetValueOrDefault("--key-file") is not { } key ||
+                     !Path.IsPathFullyQualified(settings) || !Path.IsPathFullyQualified(key)))
+                    throw new ArgumentException("Connector provisioning requires absolute settings and key paths.");
+                beforeUnknownTarget?.Invoke();
+                return await ConnectorAsync(connectorAction, options.GetValueOrDefault("--connector-data"),
+                    options.GetValueOrDefault("--settings"), options.GetValueOrDefault("--key-file"),
+                    options.GetValueOrDefault("--worker"));
+            }
             if (action == "remote") return await RemoteAsync(Option("--profile"), Option("--action") ?? "status", Option("--source"), Flag("--sudo"));
-            if (action == "pair-worker") return await PairWorkerAsync(Option("--profile"));
-            if (action == "peer-smoke") return await PeerSmokeAsync(Option("--id"), Option("--remote-profile"));
-            if (action == "provision-standalone") return ProvisionStandalone(args);
-            if (action == "finalize-standalone") return FinalizeStandalone(args);
-            if (action == "register-http-service") return await RegisterHttpServiceAsync(args);
-            if (action == "configure-firewall") return ConfigureFirewall(args);
+            if (action == "pair-worker")
+            {
+                var options = ExactOptions(args, ["--profile"], [], "Owner peer import");
+                beforeUnknownTarget?.Invoke();
+                return await PairWorkerAsync(options["--profile"]);
+            }
+            if (action == "peer-smoke")
+            {
+                var options = ExactOptions(args, ["--id"], [], "Peer smoke", ["--remote-profile"]);
+                beforeUnknownTarget?.Invoke();
+                return await PeerSmokeAsync(options["--id"], options.GetValueOrDefault("--remote-profile"));
+            }
+            if (action == "provision-standalone") return ProvisionStandalone(args, beforeSelectedData);
+            if (action == "inspect-invitation-output") return InspectInvitationOutput(args, beforeSelectedData);
+            if (action == "finalize-standalone") return FinalizeStandalone(args, beforeSelectedData);
+            if (action == "register-http-service") return await RegisterHttpServiceAsync(args, beforeSelectedData);
+            if (action == "configure-firewall") return ConfigureFirewall(args, beforeSelectedData);
             if (action == "remove-firewall") return RemoveFirewall(args);
             if (action == "download-installer")
             {
@@ -128,7 +196,8 @@ public static class ManagementCommands
             }
             if (action == "verify")
             {
-                await VerifyHealthAsync(Option("--data") ?? throw new ArgumentException("Provide --data for the installed service."), Option("--url"), Option("--expected-version"));
+                var options = ExactOptions(args, ["--data"], [], "Worker verification", ["--url", "--expected-version"]);
+                await VerifyHealthAsync(Selected(options["--data"]), options.GetValueOrDefault("--url"), options.GetValueOrDefault("--expected-version"));
                 return 0;
             }
             if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Local service management uses Windows. On Linux use systemctl or setup/install-linux.sh.");
@@ -162,6 +231,8 @@ public static class ManagementCommands
             }
             if (action is "stop" or "start" or "remove-service")
             {
+                if (args.Length != 2) throw new ArgumentException("Service management accepts no extra arguments.");
+                if (action == "start") beforeUnknownTarget?.Invoke();
                 using var service = new ServiceController(ServiceName);
                 try
                 {
@@ -188,8 +259,10 @@ public static class ManagementCommands
             }
             if (action == "register")
             {
-                var data = Path.GetFullPath(Option("--data") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Pegasus", "Cerebral"));
+                var options = ExactOptions(args, [], [], "Service registration", ["--data"]);
+                var data = Path.GetFullPath(options.GetValueOrDefault("--data") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Pegasus", "Cerebral"));
                 if (data == Path.GetPathRoot(data)) throw new ArgumentException("A product-specific data folder is required.");
+                beforeSelectedData?.Invoke(data);
                 Directory.CreateDirectory(data);
                 // LocalService needs only the product's mutable state, not machine-wide privileges.
                 var acl = await RunAsync(Path.Combine(Environment.SystemDirectory, "icacls.exe"), [data, "/grant", "*S-1-5-19:(OI)(CI)M"]);
@@ -213,10 +286,11 @@ public static class ManagementCommands
         }
     }
 
-    private static int ProvisionStandalone(string[] args)
+    private static int ProvisionStandalone(string[] args, Action<string>? beforeSelectedData)
     {
         var options = ExactOptions(args, ["--data", "--name", "--listen-url"], ["--auto-port"]);
         var data = ProductDataPath(options["--data"]);
+        beforeSelectedData?.Invoke(data);
         RequireInstallerAuthority();
         RequireStoppedServiceIfWindows();
         var configuration = new Configuration(new StateStore(data));
@@ -234,10 +308,32 @@ public static class ManagementCommands
         return 0;
     }
 
-    private static int FinalizeStandalone(string[] args)
+    private static int InspectInvitationOutput(string[] args, Action<string>? beforeSelectedData)
     {
-        var options = ExactOptions(args, ["--data", "--advertised-host", "--output"], []);
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Installer invitation preview is available on Windows only.");
+        var options = ExactOptions(args, ["--data", "--name"], [],
+            "Invitation output inspection", ["--output", "--format"]);
+        if (options.TryGetValue("--format", out var format) && format != "nsis-path")
+            throw new ArgumentException("Invitation output format must be nsis-path.");
+        beforeSelectedData?.Invoke(ProductDataPath(options["--data"]));
+        var preview = WorkerInvitationOutput.Inspect(ProductDataPath(options["--data"]),
+            options["--name"], options.GetValueOrDefault("--output"));
+        if (format == "nsis-path")
+        {
+            var bytes = WorkerInvitationOutput.EncodeNsisPath(preview.Path);
+            Console.OpenStandardOutput().Write(bytes);
+        }
+        else Console.WriteLine(JsonSerializer.Serialize(preview, CerebralJson.Options));
+        return 0;
+    }
+
+    private static int FinalizeStandalone(string[] args, Action<string>? beforeSelectedData)
+    {
+        var options = ExactOptions(args, ["--data", "--advertised-host"], [],
+            "Standalone Worker finalization", ["--output", "--expected-output"]);
         var data = ProductDataPath(options["--data"]);
+        beforeSelectedData?.Invoke(data);
         RequireInstallerAuthority();
         var configuration = new Configuration(new StateStore(data));
         var status = configuration.ManagementStatus();
@@ -251,12 +347,10 @@ public static class ManagementCommands
             }, CerebralJson.Options));
             return 0;
         }
-        var output = Path.GetFullPath(options["--output"]);
-        if (!output.EndsWith(WorkerProvisioningPackage.Extension, StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Provisioning output must use the .CerebralWorker extension.");
-        var parent = Path.GetDirectoryName(output);
-        if (string.IsNullOrWhiteSpace(parent) || !Directory.Exists(parent))
-            throw new DirectoryNotFoundException("Provisioning output folder does not exist.");
+        var current = configuration.Get();
+        if (!current.StandaloneWorker || string.IsNullOrEmpty(current.ProvisioningId) ||
+            current.ProvisioningExpiresAt is null || current.ProvisioningExpiresAt <= DateTimeOffset.UtcNow)
+            throw new InvalidOperationException("The Worker has no active standalone invitation to finalize.");
         var host = options["--advertised-host"].Trim();
         if (Uri.CheckHostName(host) is not (UriHostNameType.Dns or UriHostNameType.IPv4) ||
             host is "0.0.0.0" or "127.0.0.1" or "localhost")
@@ -267,46 +361,83 @@ public static class ManagementCommands
             ?? throw new InvalidDataException("The Worker endpoint receipt is empty.");
         if (!Uri.TryCreate(selected, UriKind.Absolute, out var listener) || listener.Host != "0.0.0.0" || listener.Port is < 1 or > 65535)
             throw new InvalidDataException("The Worker endpoint receipt is not a standalone LAN listener.");
-        var saved = configuration.PinStandaloneEndpoint(listener.GetLeftPart(UriPartial.Authority));
-        var provisioningId = saved.ProvisioningId ?? throw new InvalidOperationException("The standalone Worker is already assigned.");
-        var expires = saved.ProvisioningExpiresAt ?? throw new InvalidOperationException("The standalone Worker has no active provisioning invitation.");
-        var package = new WorkerProvisioningPackage("worker-" + saved.InstallationId[..12], saved.Name,
-            $"http://{host}:{listener.Port}/", saved.InstallationId, provisioningId, expires, saved.AccessKey);
-        if (File.Exists(output))
+        var expected = new WorkerProvisioningPackage("worker-" + current.InstallationId[..12], current.Name,
+            $"http://{host}:{listener.Port}/", current.InstallationId, current.ProvisioningId,
+            current.ProvisioningExpiresAt.Value, current.AccessKey);
+        var encoded = new UTF8Encoding(false).GetBytes(expected.Serialize());
+        if (encoded.Length is 0 or > WorkerProvisioningPackage.MaximumBytes)
+            throw new InvalidDataException("The invitation payload is not bounded.");
+        var reservation = WorkerInvitationOutput.Reserve(data, current.Name,
+            options.GetValueOrDefault("--output"), options.GetValueOrDefault("--expected-output"));
+        var reused = reservation.With(held =>
         {
-            var existing = WorkerProvisioningPackage.Parse(File.ReadAllBytes(output));
-            if (existing != package)
-                throw new IOException("The provisioning output already exists for different Worker state. Choose a new output name or remove the obsolete invitation explicitly.");
+            var stage = "existing-content admission";
+            try
+            {
+                if (held.Existing)
+                {
+                    var length = checked((int)held.Stream.Length);
+                    if (length is 0 or > WorkerProvisioningPackage.MaximumBytes)
+                        throw new InvalidDataException("The existing invitation has an invalid size.");
+                    var bytes = new byte[length];
+                    held.Stream.ReadExactly(bytes);
+                    if (WorkerProvisioningPackage.Parse(bytes) != expected)
+                        throw new IOException("The provisioning output already exists for different Worker state. Choose a new output name or remove the obsolete invitation explicitly.");
+                }
+                stage = "Worker endpoint pin";
+                held.RequireCurrentCoordinates();
+                var saved = configuration.PinStandaloneEndpoint(listener.GetLeftPart(UriPartial.Authority));
+                if (saved.ProvisioningId != current.ProvisioningId || saved.AccessKey != current.AccessKey ||
+                    saved.InstallationId != current.InstallationId || saved.Name != current.Name ||
+                    saved.ProvisioningExpiresAt != current.ProvisioningExpiresAt)
+                    throw new InvalidOperationException("The Worker invitation state changed during finalization; the reserved output was not published.");
+                if (!held.Existing)
+                {
+                    stage = "invitation write and flush";
+                    held.Stream.Write(encoded);
+                    held.Stream.Flush(true);
+                }
+                stage = "output coordinate recheck";
+                held.RequireCurrentCoordinates();
+            }
+            catch (Exception error)
+            {
+                var state = held.Existing ? "existing file retained" : "partial-or-unknown private output retained";
+                if (!held.Existing)
+                    try { if (held.Stream.Length == 0) state = "empty private reservation retained"; }
+                    catch (IOException) { }
+                throw new IOException("Invitation finalization stopped at " + stage + "; " + state + " at " +
+                    held.Path + ". Inspect the exact output and Worker state before retrying.", error);
+            }
+            return held.Existing;
+        });
+        try
+        {
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 finalized = true,
-                invitation = output,
-                endpoint = package.Url,
-                expiresAt = package.ExpiresAt,
-                containsBearerCredential = true,
-                reused = true
+                invitation = reservation.Path,
+                endpoint = expected.Url,
+                expiresAt = expected.ExpiresAt,
+                reused,
+                outputPinned = options.ContainsKey("--expected-output"),
+                containsBearerCredential = true
             }, CerebralJson.Options));
-            return 0;
         }
-        using (var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-        using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
-            writer.Write(package.Serialize());
-        Console.WriteLine(JsonSerializer.Serialize(new
+        catch (Exception error)
         {
-            finalized = true,
-            invitation = output,
-            endpoint = package.Url,
-            expiresAt = package.ExpiresAt,
-            containsBearerCredential = true
-        }, CerebralJson.Options));
+            throw new IOException("Invitation output was retained at " + reservation.Path +
+                ", but the completion reply is uncertain. Inspect the exact output and Worker state before retrying.", error);
+        }
         return 0;
     }
 
-    private static async Task<int> RegisterHttpServiceAsync(string[] args)
+    private static async Task<int> RegisterHttpServiceAsync(string[] args, Action<string>? beforeSelectedData)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows service registration is available only on Windows.");
         var options = ExactOptions(args, ["--data"], []);
         var data = ProductDataPath(options["--data"]);
+        beforeSelectedData?.Invoke(data);
         RequireInstallerAuthority();
         var configuration = new Configuration(new StateStore(data));
         var settings = configuration.Get();
@@ -336,11 +467,12 @@ public static class ManagementCommands
         return 0;
     }
 
-    private static int ConfigureFirewall(string[] args)
+    private static int ConfigureFirewall(string[] args, Action<string>? beforeSelectedData)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows Firewall provisioning is available only on Windows.");
         var options = ExactOptions(args, ["--data"], []);
         var data = ProductDataPath(options["--data"]);
+        beforeSelectedData?.Invoke(data);
         RequireInstallerAuthority();
         var settings = new Configuration(new StateStore(data)).Get();
         if (!settings.StandaloneWorker || settings.Coordinator || !settings.AllowLan)
@@ -381,23 +513,24 @@ public static class ManagementCommands
     }
 
     private static Dictionary<string, string> ExactOptions(string[] args, IReadOnlyCollection<string> required,
-        IReadOnlyCollection<string> flags)
+        IReadOnlyCollection<string> flags, string operation = "Standalone Worker provisioning",
+        IReadOnlyCollection<string>? optional = null)
     {
-        var allowed = required.Concat(flags).ToHashSet(StringComparer.Ordinal);
+        var allowed = required.Concat(flags).Concat(optional ?? []).ToHashSet(StringComparer.Ordinal);
         var flagSet = flags.ToHashSet(StringComparer.Ordinal);
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var index = 2; index < args.Length; index++)
         {
             var name = args[index];
             if (!allowed.Contains(name) || values.ContainsKey(name))
-                throw new ArgumentException("Standalone Worker provisioning received an unknown or duplicate option: " + name);
+                throw new ArgumentException(operation + " received an unknown or duplicate option: " + name);
             if (flagSet.Contains(name)) { values[name] = "true"; continue; }
             if (++index >= args.Length || string.IsNullOrWhiteSpace(args[index]) || args[index].StartsWith("--", StringComparison.Ordinal))
-                throw new ArgumentException("Standalone Worker provisioning option requires a value: " + name);
+                throw new ArgumentException(operation + " option requires a value: " + name);
             values[name] = args[index];
         }
         if (required.Any(name => !values.ContainsKey(name)))
-            throw new ArgumentException("Standalone Worker provisioning requires: " + string.Join(", ", required));
+            throw new ArgumentException(operation + " requires: " + string.Join(", ", required));
         return values;
     }
 
@@ -428,7 +561,37 @@ public static class ManagementCommands
         catch (InvalidOperationException error) when (error.InnerException is Win32Exception { NativeErrorCode: 1060 }) { }
     }
 
-    private static async Task<int> OwnerPipeRegistrationAsync(string action, string[] args)
+    private static int ResidentWorkerRegistration(string action, string[] args, Action<string>? beforeSelectedData)
+    {
+        var apply = action == "register-user-worker";
+        var allowed = new HashSet<string>(apply
+            ? ["--owner-sid", "--confirmed-owner-sid", "--data"] : ["--owner-sid", "--data"], StringComparer.Ordinal);
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var index = 2; index < args.Length; index += 2)
+            if (index + 1 >= args.Length || !allowed.Contains(args[index]) ||
+                !options.TryAdd(args[index], args[index + 1]) || string.IsNullOrWhiteSpace(args[index + 1]))
+                throw new ArgumentException(action + " requires each documented option exactly once and accepts no other arguments.");
+        if (options.Count != allowed.Count) throw new ArgumentException(action + " requires each documented option exactly once.");
+        beforeSelectedData?.Invoke(ProductDataPath(options["--data"]));
+        var ownerSid = options["--owner-sid"];
+        if (apply && options["--confirmed-owner-sid"] != ownerSid)
+            throw new UnauthorizedAccessException("The confirmed resident owner does not match the previewed owner.");
+        var worker = Path.Combine(AppContext.BaseDirectory, "Cerebral.Worker.exe");
+        var plan = InstalledUserWorkerEnrollment.Inspect(ownerSid, worker, options["--data"]);
+        var owner = InstalledWorkerEnrollment.ResolveOwner(ownerSid);
+        var binding = apply ? InstalledUserWorkerEnrollment.WriteRegistered(plan, options["--confirmed-owner-sid"]) : plan.Binding;
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ready = true, registered = apply, owner = owner.DisplayName, ownerSid = binding.OwnerSid,
+            worker = binding.WorkerExecutable, data = binding.DataDirectory, bindingId = binding.BindingId,
+            preservesBindingId = plan.PreservesBindingId, changesMachine = apply && plan.ExpectedUser is null,
+            started = false, serviceChanged = false, transport = "installed-user-pipe",
+            disposition = apply ? plan.ExpectedUser is null ? "registered" : "unchanged" : "preview"
+        }, CerebralJson.Options));
+        return 0;
+    }
+
+    private static async Task<int> OwnerPipeRegistrationAsync(string action, string[] args, Action<string>? beforeSelectedData)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Installed owner-pipe registration requires Windows.");
         var allowed = action == "inspect-owner-pipe"
@@ -446,6 +609,7 @@ public static class ManagementCommands
             throw new InvalidOperationException("The confirmed Cerebral owner SID does not match the previewed owner.");
         var data = Path.GetFullPath(options["--data"]);
         if (data == Path.GetPathRoot(data)) throw new ArgumentException("A product-specific data folder is required.");
+        beforeSelectedData?.Invoke(data);
         var worker = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "Cerebral.Worker.exe"));
         var existing = InstalledWorkerBindingStore.ReadRegistered();
         var plan = InstalledWorkerRegistration.Prepare(ownerSid, worker, data, existing);
@@ -511,21 +675,34 @@ public static class ManagementCommands
         return 0;
     }
 
-    private static async Task<int> ProjectPathAsync(string action, string[] args)
+    private static async Task<int> ProjectPathAsync(string action, string[] args, Action<string>? beforeSelectedData)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Installer project-path commands require Windows.");
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var index = 2; index < args.Length; index += 2)
-            if (index + 1 >= args.Length || args[index] is not ("--data" or "--directory" or "--projects" or "--models" or "--tools" or "--shared") ||
+            if (index + 1 >= args.Length || args[index] is not ("--data" or "--directory" or "--projects" or "--models" or "--tools" or "--shared" or "--resident-owner") ||
                 !options.TryAdd(args[index], args[index + 1]) || string.IsNullOrWhiteSpace(args[index + 1]))
                 throw new ArgumentException("Use project-path or set-project-path with one explicit --data, --directory and optional --projects, --models, --tools and --shared paths.");
         if (!options.TryGetValue("--data", out var dataValue) || !options.TryGetValue("--directory", out var installValue))
             throw new ArgumentException("Both --data and --directory are required.");
+        beforeSelectedData?.Invoke(ProductDataPath(dataValue));
+        var resident = options.TryGetValue("--resident-owner", out var confirmation);
+        if (resident && (action != "set-project-path" || confirmation != "confirmed"))
+            throw new ArgumentException("Use --resident-owner confirmed only for the resident installer setter.");
         var cortex = InstalledCortexDiscovery.ReadRegistered() ?? throw new InvalidDataException("Install Pegasus Cortex before configuring Cerebral installation paths.");
         var install = InstalledCortexDiscovery.ValidateLocalDirectory(InstalledCortexDiscovery.ValidateSeparateDirectory(cortex, installValue));
         var data = InstalledCortexDiscovery.ValidateLocalDirectory(InstalledCortexDiscovery.ValidateSeparateDirectory(cortex, dataValue));
         if (DirectoryInside(data, install) || DirectoryInside(install, data))
             throw new ArgumentException("Service data must remain separate from replaceable program files.");
+        if (resident)
+        {
+            using var residentIdentity = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(residentIdentity).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new UnauthorizedAccessException("Resident folder setup requires the enrolled owner's elevated installer.");
+            var enrollment = InstalledUserWorkerEnrollment.Inspect(residentIdentity.User!.Value,
+                Path.Combine(AppContext.BaseDirectory, "Cerebral.Worker.exe"), data);
+            if (enrollment.ExpectedUser is null) throw new UnauthorizedAccessException("Protected resident enrollment is required before configuring its folders.");
+        }
         var previous = ReadInstallerSettings(data);
         var requested = options.GetValueOrDefault("--projects") ??
             InstallationPaths.RegisteredProjectsDirectory(install, data) ?? previous?.ProjectsDirectory;
@@ -565,7 +742,10 @@ public static class ManagementCommands
         Directory.CreateDirectory(models);
         Directory.CreateDirectory(tools);
         Directory.CreateDirectory(shared);
-        foreach (var (path, label) in new[] { (projects, "project"), (models, "model"), (tools, "portable tool"), (shared, "shared") })
+        if (resident)
+            InstalledUserWorkerEnrollment.GrantInstallerMutableRoots(Path.Combine(AppContext.BaseDirectory, "Cerebral.Worker.exe"),
+                data, [projects, models, tools, shared]);
+        else foreach (var (path, label) in new[] { (projects, "project"), (models, "model"), (tools, "portable tool"), (shared, "shared") })
         {
             var acl = await RunAsync(Path.Combine(Environment.SystemDirectory, "icacls.exe"), [path, "/grant", "*S-1-5-19:(OI)(CI)M"]);
             if (acl != 0) throw new IOException($"Could not grant the worker access to the selected {label} folder. The prior saved locations are unchanged.");
@@ -750,7 +930,7 @@ public static class ManagementCommands
 
     private static HostSettings? ReadInstallerSettings(string data)
     {
-        var database = Path.Combine(data, "cerebral.db");
+        var database = DatabaseLocations.Resolve(data, DatabaseLocationManagement.DataOwnerIdForComposition(data)).DatabasePath;
         if (!File.Exists(database)) return null;
         using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
@@ -853,7 +1033,7 @@ public static class ManagementCommands
         }
 
         HostSettings? settings = null;
-        var database = Path.Combine(directory, "cerebral.db");
+        var database = DatabaseLocations.Resolve(directory, DatabaseLocationManagement.DataOwnerIdForComposition(directory)).DatabasePath;
         if (File.Exists(database))
         {
             using var connection = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = database, Mode = SqliteOpenMode.ReadOnly }.ToString());

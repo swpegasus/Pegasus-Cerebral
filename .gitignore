@@ -21,6 +21,7 @@
 /.artifacts/
 /.acceptance/
 /.codex-work/
+/.codex-attachments/
 /.codex-remote-attachments/
 /.reference/
 /.runtime/

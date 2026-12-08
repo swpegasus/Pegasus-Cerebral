@@ -43,7 +43,7 @@ public static class ServicePackageLifecycleTests
             RemoveObservedInactive(repository, data, store, deactivated.Status);
             Check(Directory.Exists(Path.Combine(data, "example.review")),
                 "package removal preserves package-owned data");
-            Check(ServicePackageLifecycle.OperationDescriptors.Count == 6 &&
+            Check(ServicePackageLifecycle.OperationDescriptors.Count == 7 &&
                   ServicePackageLifecycle.OperationDescriptors.All(operation => operation.OwnerOnly),
                 "all service package lifecycle transport operations are owner-only");
         }
@@ -186,20 +186,22 @@ public static class ServicePackageLifecycleTests
         new(id, conversationId, "owner", "example.review:review", "1.0.0", "Review this passage.", null,
             WorkflowContract.EmptyObject, CerebralJson.Element(new { packageBindings = bindings }));
 
-    private static List<WeakReference> PackageContexts(string repository) => AssemblyLoadContext.All
+    internal static List<WeakReference> PackageContexts(string repository) => AssemblyLoadContext.All
         .Where(context => context.IsCollectible && context.Assemblies.Any(assembly =>
             !string.IsNullOrEmpty(assembly.Location) && assembly.Location.StartsWith(repository + Path.DirectorySeparatorChar,
                 StringComparison.OrdinalIgnoreCase)))
         .Select(context => new WeakReference(context)).ToList();
 
-    private static void WaitForUnload(IReadOnlyList<WeakReference> contexts, WeakReference runtime)
+    internal static void WaitForUnload(IReadOnlyList<WeakReference> contexts, WeakReference runtime,
+        Action<bool, string>? assertion = null)
     {
         for (var attempt = 0; attempt < 20 && contexts.Any(context => context.IsAlive); attempt++)
         {
             GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
             if (contexts.Any(context => context.IsAlive)) Thread.Sleep(25);
         }
-        Check(!runtime.IsAlive && contexts.All(context => !context.IsAlive),
+        Action<bool, string> verify = assertion ?? Check;
+        verify(!runtime.IsAlive && contexts.All(context => !context.IsAlive),
             "the previous service package generation unloaded before lifecycle cleanup (runtimeAlive=" + runtime.IsAlive + ")");
     }
 

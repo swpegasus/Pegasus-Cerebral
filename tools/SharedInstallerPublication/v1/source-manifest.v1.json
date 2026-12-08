@@ -1,0 +1,8 @@
+{
+  "schema": "pegasus.shared-installer-publication.source-manifest/1",
+  "sourceVersion": "1.0.0-source",
+  "files": [
+    { "path": "Pegasus.DirectoryIdentity.cs", "bytes": 11123, "sha256": "a7ef40af89cc3449636ec45011ca7a53be766471851016be9306f8ee04b7b50d" },
+    { "path": "Pegasus.InstallerPublication.psm1", "bytes": 10073, "sha256": "c5c2a6bc8cbcbffe83083d4634a231366e0f53927602f22485d1a189cf478ff1" }
+  ]
+}

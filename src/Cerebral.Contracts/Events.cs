@@ -19,6 +19,7 @@ public static class CerebralEventTypes
     public const string ServiceUpdate = "service.update";
     public const string WorkflowTransition = "workflow.transition";
     public const string ContextCompactionRequested = "context.compaction.requested";
+    public const string WorkflowHostOperation = "workflow.host-operation";
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<EventActorKind>))]

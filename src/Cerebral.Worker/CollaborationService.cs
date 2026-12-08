@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using Cerebral.Contracts;
 using Cerebral.Contracts.Collaboration;
 using Cerebral.Contracts.Workflows;
+using Cerebral.Conversation;
 using Cerebral.Core;
 using Cerebral.Engine.Persistence;
 using Cerebral.Tools;
@@ -87,11 +88,18 @@ internal sealed class WorkerCollaborationWorkflowGateway(
     {
         if (!ConversationRolePolicy.IsMain(source))
             throw new UnauthorizedAccessException("Only the accepted Main workflow can create its coordinator context.");
+        var accepted = workflows.Store.Get(source.RequestId).Submission;
+        if (accepted.ConversationId != source.ConversationId || accepted.ProfileId != source.ProfileId ||
+            accepted.ProjectId != source.ProjectId || accepted.DefinitionId != source.DefinitionId ||
+            accepted.DefinitionVersion != source.DefinitionVersion || !ConversationRolePolicy.IsMain(accepted))
+            throw new UnauthorizedAccessException("The accepted Main source changed.");
         var main = Main(source.ConversationId);
         var root = workflows.OwnedContexts.Read(main.Id, main.ProfileId, main.ProjectId);
         var existing = root.Members.SingleOrDefault(x => x.Role == "coordinator");
         var member = workflows.OwnedContexts.Reserve(main.Id, main.ProfileId, main.ProjectId,
-            main.ProfileId, ConversationWorkflowModule.DefinitionId, ConversationWorkflowModule.DefinitionVersion,
+            main.ProfileId, ConversationWorkflowModule.DefinitionId,
+            existing?.DefinitionVersion ?? (NativeConversationEditionPolicy.IsNewEdition(accepted.DefinitionId,
+                accepted.DefinitionVersion) ? accepted.DefinitionVersion : ConversationWorkflowModule.DefinitionVersion),
             "coordinator", "Coordinator", existing?.ContextId);
         // Called only after host reservation; Engine separately proves a fresh native owned target.
         collaboration.RegisterOwnedCoordinator(source.RequestId, member.ConversationId, member.ProfileId);
@@ -196,12 +204,23 @@ internal sealed class WorkerCollaborationWorkflowGateway(
             var directory = CoordinationWorkflowBinding.CollaborationDirectory(source, task.TargetProjectId, target);
             if (directory is not null) input["workingDirectory"] = directory;
         }
+        var targetVersion = ConversationWorkflowModule.DefinitionVersion;
+        if (IsOwnedCoordinator(task.Request.SourceConversationId, task.Request.TargetConversationId))
+        {
+            var member = workflows.OwnedContexts.Owner(task.Request.TargetConversationId) ??
+                throw new UnauthorizedAccessException("The reserved Coordinator is unavailable.");
+            if (member.Role != "coordinator" || member.ProfileId != task.TargetProfileId ||
+                member.ProjectId != task.TargetProjectId || member.DefinitionId != ConversationWorkflowModule.DefinitionId ||
+                !NativeConversationEditionPolicy.IsSupportedEdition(member.DefinitionId, member.DefinitionVersion))
+                throw new UnauthorizedAccessException("The reserved Coordinator workflow changed.");
+            targetVersion = member.DefinitionVersion;
+        }
         var request = new SubmitWorkflowRequest(
             task.AttemptId,
             task.Request.TargetConversationId,
             task.TargetProfileId,
             ConversationWorkflowModule.DefinitionId,
-            ConversationWorkflowModule.DefinitionVersion,
+            targetVersion,
             task.Request.Instruction,
             "Complete the delegated work using only this target conversation's context and admitted capabilities. Return a compact result, typed resource revisions, evidence, and unresolved findings. Do not request or infer the source transcript, hidden prompts, paths, plugin settings, or owner authority.",
             CerebralJson.Element(input),
@@ -223,16 +242,21 @@ internal sealed class WorkerCollaborationWorkflowGateway(
                 return profile;
             };
         }
+        var initialTaskOperation = false;
         if (IsOwnedCoordinator(task.Request.SourceConversationId, task.Request.TargetConversationId))
         {
             var sourceRunId = task.SourceRunId ?? throw new UnauthorizedAccessException("An owned coordinator requires its exact source run.");
-            var frozen = new CoordinatorSourceBinding(task.AttemptId, sourceRunId, task.Request.SourceConversationId);
+            var frozen = new CoordinatorSourceBinding(task.AttemptId, sourceRunId, task.Request.SourceConversationId)
+                { InitialOperation = workflows.InitialCoordinatorOperationLink(task) };
+            initialTaskOperation = frozen.InitialOperation is not null;
             workflows.BindCoordinatorSource(frozen);
             var originalRestrict = restrict;
             restrict = profile => WorkerWorkflows.IntersectCoordinationPolicy(
                 originalRestrict is null ? profile : originalRestrict(profile),
-                workflows.CoordinationSourcePolicy(sourceRunId));
+                workflows.CoordinationSourcePolicy(sourceRunId, forNewInstance: true));
         }
+        if (initialTaskOperation)
+            return workflows.SubmitInitialTaskCoordinatorAsync(request, task, restrict, cancellationToken);
         return workflows.SubmitServiceAsync(request, "cerebral.collaboration", restrict, cancellationToken);
     }
 
@@ -728,7 +752,10 @@ public sealed class CollaborationService
             coordinator.Submission.ProfileId != task.TargetProfileId ||
             coordinator.Submission.ProjectId != task.TargetProjectId ||
             coordinator.Submission.DefinitionId != ConversationWorkflowModule.DefinitionId ||
-            coordinator.Submission.DefinitionVersion != ConversationWorkflowModule.DefinitionVersion ||
+            (coordinator.Submission.DefinitionVersion != ConversationWorkflowModule.DefinitionVersion &&
+             !(NativeConversationEditionPolicy.IsNewEdition(coordinator.Submission.DefinitionId, coordinator.Submission.DefinitionVersion) &&
+               gateway is IMainOwnedCollaborationGateway coordinatorOwner &&
+               coordinatorOwner.IsOwnedCoordinator(task.Request.SourceConversationId, coordinator.Submission.ConversationId))) ||
             coordinator.Submission.ParentRunId is not null ||
             coordinator.Submission.Caller is not { Kind: EventActorKind.Service, Id: "cerebral.collaboration" })
             return Incomplete("coordinator-lineage-changed");
@@ -749,7 +776,10 @@ public sealed class CollaborationService
                 child.Submission.ParentRunId != coordinator.Id ||
                 child.Submission.ProjectId != task.TargetProjectId ||
                 child.Submission.DefinitionId != ConversationWorkflowModule.DefinitionId ||
-                child.Submission.DefinitionVersion != ConversationWorkflowModule.DefinitionVersion ||
+                (child.Submission.DefinitionVersion != ConversationWorkflowModule.DefinitionVersion &&
+                 !(NativeConversationEditionPolicy.IsNewEdition(child.Submission.DefinitionId, child.Submission.DefinitionVersion) &&
+                   gateway is IMainOwnedCollaborationGateway childOwner &&
+                   childOwner.IsOwnedWorker(task.Request.SourceConversationId, child.Submission))) ||
                 child.Submission.Caller is not { Kind: EventActorKind.Service, Id: "cerebral.coordination" } ||
                 !conversations.Add(child.Submission.ConversationId) &&
                     !(gateway is IMainOwnedCollaborationGateway owned &&
@@ -779,7 +809,35 @@ public sealed class CollaborationService
         RequireCommunication(task.Request.SourceConversationId, task.Request.TargetConversationId);
         var run = gateway.TryGet(task.AttemptId) ??
             await gateway.SubmitAsync(task, cancellationToken).ConfigureAwait(false);
-        var attached = store.AttachAttempt(task.Id, task.Revision, run);
+        CollaborationTask attached;
+        if (run.Submission.InitialHostOperation is not null &&
+            run.Submission.DefinitionId == ConversationWorkflowModule.DefinitionId &&
+            run.Submission.DefinitionVersion == ConversationWorkflowModule.DefinitionVersion)
+        {
+            (string Mode, InitialTaskOperationLink? Link) context;
+            if (ConversationInitialServiceOperation.IsServiceContext(run.Submission))
+            {
+                var service = ConversationInitialServiceOperation.ReadContext(run.Submission);
+                context = (service.Mode, service.Link);
+            }
+            else
+            {
+                var original = ConversationInitialHostOperation.ReadContext(run.Submission);
+                context = (original.Mode, original.Link);
+            }
+            attached = store.Get(task.Id);
+            if (context.Mode != "coordinator" || context.Link is not { } link ||
+                link.TaskId != task.Id || link.AttemptId != task.AttemptId || link.TargetRunId != run.Id ||
+                attached.AttemptId != task.AttemptId || attached.TargetRunId != run.Id ||
+                attached.SourceRunId != task.SourceRunId || attached.SourceProfileId != task.SourceProfileId ||
+                attached.SourceProjectId != task.SourceProjectId ||
+                !JsonElement.DeepEquals(CerebralJson.Element(attached.Request), CerebralJson.Element(task.Request)) ||
+                attached.TargetProfileId != run.Submission.ProfileId || attached.TargetProjectId != run.Submission.ProjectId ||
+                attached.Request.TargetConversationId != run.Submission.ConversationId ||
+                run.Id != task.AttemptId)
+                throw new WorkflowConflictException("The original initial Coordinator attempt was not atomically attached.");
+        }
+        else attached = store.AttachAttempt(task.Id, task.Revision, run);
         Publish(attached);
         return attached;
     }

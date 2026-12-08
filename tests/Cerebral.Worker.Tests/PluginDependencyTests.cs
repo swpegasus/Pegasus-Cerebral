@@ -1,8 +1,11 @@
 using System.Runtime.CompilerServices;
+using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Cerebral.Core;
+using Cerebral.Contracts.Plugins;
+using Cerebral.Contracts.Collaboration;
 
 namespace Cerebral.Worker.Tests;
 
@@ -15,19 +18,181 @@ public static class PluginDependencyTests
         try
         {
             var contexts = RunScope(root);
+            contexts.AddRange(OverlaySnapshotScope(root));
+            contexts.AddRange(FeatureRequirementScope(root));
             for (var attempt = 0; attempt < 10 && contexts.Any(x => x.IsAlive); attempt++)
             {
                 GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
                 if (contexts.Any(x => x.IsAlive)) Thread.Sleep(25);
             }
             if (contexts.Any(x => x.IsAlive)) throw new Exception("Dependency fixture context remained alive after disposal.");
-        }
-        finally
-        {
             GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
-            if (Directory.Exists(root)) Directory.Delete(root, true);
+            var tempParent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+            var scratch = Path.GetFullPath(root);
+            const string prefix = "cerebral-plugin-dependencies-";
+            var name = Path.GetFileName(scratch);
+            if (!string.Equals(Path.GetDirectoryName(scratch), tempParent,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
+                !name.StartsWith(prefix, StringComparison.Ordinal) ||
+                !Guid.TryParseExact(name[prefix.Length..], "N", out _) ||
+                (File.GetAttributes(tempParent) & FileAttributes.ReparsePoint) != 0 ||
+                (File.GetAttributes(scratch) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("Refusing cleanup outside the exact owned dependency fixture root.");
+            Directory.Delete(scratch, recursive: true);
+        }
+        catch
+        {
+            Console.Error.WriteLine("Dependency fixture failed; retained owned scratch: " + root);
+            throw;
         }
         await ServicePackageLifecycleTests.RunAsync();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static List<WeakReference> OverlaySnapshotScope(string root)
+    {
+        var contexts = new List<WeakReference>();
+        foreach (var supersededId in new[] { "overlay.provider", "overlay.consumer" })
+        {
+            var caseRoot = Path.Combine(root, supersededId);
+            var primary = Path.Combine(caseRoot, "primary");
+            var bundled = Path.Combine(caseRoot, "bundled");
+            var data = Path.Combine(caseRoot, "data");
+            Directory.CreateDirectory(primary);
+            void Package(string repository, string id)
+            {
+                var directory = Path.Combine(repository, id); Directory.CreateDirectory(directory);
+                var assembly = Path.GetFileName(typeof(DependencyFixturePlugin).Assembly.Location);
+                File.Copy(typeof(DependencyFixturePlugin).Assembly.Location, Path.Combine(directory, assembly));
+                File.WriteAllText(Path.Combine(directory, ServicePluginRuntime.ManifestFileName), JsonSerializer.Serialize(
+                    new ServicePluginManifest { SchemaVersion = 2, Id = id, Name = "Overlay observation fixture", Version = "1.0.0",
+                        Assembly = assembly, EntryType = typeof(DependencyFixturePlugin).FullName!,
+                        RequiredHostFacets = ["dependency-availability/1"],
+                        Dependencies = id == "overlay.consumer" ? [new() { Id = "overlay.provider", ExactVersion = "1.0.0" }] : [] },
+                    CerebralJson.Options));
+            }
+            Package(bundled, "overlay.provider"); Package(bundled, "overlay.consumer");
+            using (var runtime = new ServicePluginRuntime(primary, data, new EventHub(), null, bundled))
+            {
+                var observer = runtime.CommandFor("overlay.consumer.observe") ?? throw new Exception("Missing fixture observer.");
+                var before = JsonSerializer.SerializeToElement(observer.ExecuteAsync("overlay.consumer.observe",
+                    JsonSerializer.SerializeToElement(new { }), default).GetAwaiter().GetResult(), CerebralJson.Options);
+                if (before.GetProperty("dependencies")[0].GetProperty("code").GetString() != "available")
+                    throw new Exception("Initial bundled dependency was not observed.");
+                var starts = File.ReadAllLines(Path.Combine(data, "order.log")).Length;
+                Package(primary, supersededId);
+                var selected = ServicePackageLifecycle.ObserveRepository(primary, bundled, [supersededId]).Single();
+                if (selected.Generation != "legacy" || !selected.Directory.Equals(Path.Combine(primary, supersededId), ScopedFilePolicy.PathComparison))
+                    throw new Exception("Overlay fixture did not supersede the selected legacy directory.");
+                var refused = false;
+                try { observer.ExecuteAsync("overlay.consumer.observe", JsonSerializer.SerializeToElement(new { }), default).GetAwaiter().GetResult(); }
+                catch (TargetInvocationException error) when (error.InnerException is InvalidOperationException) { refused = true; }
+                if (!refused || File.ReadAllLines(Path.Combine(data, "order.log")).Length != starts || runtime.PackageBindings.Any(item => !item.Loaded))
+                    throw new Exception("The old snapshot retargeted or loaded a legacy overlay instead of refusing it.");
+                contexts.AddRange(AssemblyLoadContext.All.Where(context => context.IsCollectible && context.Assemblies.Any(assembly =>
+                    assembly.Location.StartsWith(caseRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                    .Select(context => new WeakReference(context)));
+                Console.WriteLine("PASS: " + supersededId + " bundled-to-primary legacy selection refuses the captured observer without loading a replacement.");
+            }
+        }
+        return contexts;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static List<WeakReference> FeatureRequirementScope(string root)
+    {
+        var caseRoot = Path.Combine(root, "features");
+        var packages = Path.Combine(caseRoot, "packages");
+        var data = Path.Combine(caseRoot, "data");
+        var requirement = FeatureFixturePlugin.Requirement;
+        if (ServicePluginRuntime.ReferencesFeatureSdkSurface(typeof(DependencyFixturePlugin).Assembly.Location) ||
+            !ServicePluginRuntime.ReferencesFeatureSdkSurface(typeof(FeatureFixturePlugin).Assembly.Location))
+            throw new Exception("Old-surface fixture and evolved feature fixture must have distinct actual SDK metadata footprints.");
+        void Package(string id, List<PluginFeatureRequirementV1>? requirements = null, bool facet = true,
+            bool dependency = false)
+        {
+            var directory = Path.Combine(packages, id); Directory.CreateDirectory(directory);
+            var entry = id is "feature.legacy" or "feature.helper-loader" ? typeof(DependencyFixturePlugin) : typeof(FeatureFixturePlugin);
+            var assembly = Path.GetFileName(entry.Assembly.Location);
+            File.Copy(entry.Assembly.Location, Path.Combine(directory, assembly));
+            File.WriteAllText(Path.Combine(directory, ServicePluginRuntime.ManifestFileName), JsonSerializer.Serialize(
+                new ServicePluginManifest { SchemaVersion = 2, Id = id, Name = "Feature admission fixture", Version = "1.0.0",
+                    Assembly = assembly, EntryType = entry.FullName!, FeatureRequirements = requirements,
+                    RequiredHostFacets = facet ? [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet] : null,
+                    Dependencies = dependency ? [new() { Id = requirement.ProviderId, ExactVersion = "1.0.0" }] : [] },
+                CerebralJson.Options));
+        }
+        Package("feature.provider");
+        Package("feature.consumer", [requirement], dependency: true);
+        Package("feature.missing", [requirement with { ProviderId = "feature.absent" }]);
+        Package("feature.optional", [requirement with { ProviderId = "feature.absent", Optional = true }]);
+        Package("feature.bad-facet", [requirement], facet: false);
+        Package("feature.unmarked-provider", facet: false);
+        Package("feature.legacy", facet: false);
+        Package("feature.helper-loader", facet: false);
+        File.Copy(typeof(FeatureFixturePlugin).Assembly.Location,
+            Path.Combine(packages, "feature.helper-loader", Path.GetFileName(typeof(FeatureFixturePlugin).Assembly.Location)));
+        // Exceeds only the feature/portable fingerprint closure count. The unmarked legacy
+        // loader never needed to hash unrelated package files, and must keep that behavior.
+        for (var index = 0; index < 513; index++)
+            File.WriteAllText(Path.Combine(packages, "feature.legacy", "unrelated-" + index + ".txt"), "fixture");
+        var contexts = new List<WeakReference>();
+        var loadedAssemblies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        AssemblyLoadEventHandler observeLoad = (_, args) =>
+        {
+            if (args.LoadedAssembly.IsDynamic) return;
+            var path = args.LoadedAssembly.Location;
+            if (path.StartsWith(packages + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                lock (loadedAssemblies) loadedAssemblies.Add(path);
+        };
+        AppDomain.CurrentDomain.AssemblyLoad += observeLoad;
+        try
+        {
+            using (var runtime = new ServicePluginRuntime(packages, data, new EventHub()))
+            {
+                if (!runtime.Status.Single(x => x.Id == "feature.consumer").Loaded ||
+                    !runtime.Status.Single(x => x.Id == "feature.optional").Loaded ||
+                    !runtime.Status.Single(x => x.Id == "feature.legacy").Loaded ||
+                    runtime.Status.Single(x => x.Id == "feature.missing").Loaded ||
+                    runtime.Status.Single(x => x.Id == "feature.bad-facet").Loaded ||
+                    runtime.Status.Single(x => x.Id == "feature.unmarked-provider").Loaded ||
+                    runtime.Status.Single(x => x.Id == "feature.helper-loader").Loaded ||
+                    Directory.Exists(Path.Combine(data, "feature.missing")) || Directory.Exists(Path.Combine(data, "feature.bad-facet")) ||
+                    Directory.Exists(Path.Combine(data, "feature.unmarked-provider")))
+                    throw new Exception("Required feature/facet admission must precede construction, while optional absence stays local.");
+                var constructors = File.ReadAllLines(Path.Combine(caseRoot, "construct.log"));
+                if (constructors.Contains("feature.missing") || constructors.Contains("feature.bad-facet") || constructors.Contains("feature.unmarked-provider"))
+                    throw new Exception("A rejected feature package constructor executed.");
+                var featureAssemblyName = Path.GetFileName(typeof(FeatureFixturePlugin).Assembly.Location);
+                lock (loadedAssemblies)
+                    if (loadedAssemblies.Contains(Path.Combine(packages, "feature.unmarked-provider", featureAssemblyName)) ||
+                        loadedAssemblies.Contains(Path.Combine(packages, "feature.helper-loader", featureAssemblyName)) ||
+                        !loadedAssemblies.Contains(Path.Combine(packages, "feature.helper-loader", Path.GetFileName(typeof(DependencyFixturePlugin).Assembly.Location))) ||
+                        !loadedAssemblies.Contains(Path.Combine(packages, "feature.provider", featureAssemblyName)))
+                        throw new Exception("SDK metadata refusal must precede unmarked entry/helper loading, while old entries and marked providers load normally.");
+                if (runtime.Status.Single(x => x.Id == "feature.unmarked-provider").Error?.Contains("references the feature SDK", StringComparison.Ordinal) != true)
+                    throw new Exception("The missing facet must be refused by the raw SDK metadata boundary.");
+                var provider = runtime.FindFeatureProvider(requirement, out var code);
+                if (provider is null || code != "available" || runtime.InspectFeatureRequirement(requirement) is not
+                        { Available: true, Code: "available", ProviderVersion: "1.0.0", ProviderGeneration: "legacy" } ||
+                    runtime.InspectFeatureRequirement(requirement with { ExactVersion = "2.0.0" }).Code != "incompatible" ||
+                    runtime.InspectFeatureRequirement(requirement with { ProviderId = "feature.absent" }).Code != "missing")
+                    throw new Exception("Feature compatibility must report exact current provider facts and fixed observation codes.");
+                var held = runtime.AcquireFeatureProvider(provider);
+                contexts.AddRange(AssemblyLoadContext.All.Where(context => context.IsCollectible && context.Assemblies.Any(assembly =>
+                        assembly.Location.StartsWith(packages + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                    .Select(context => new WeakReference(context)));
+                runtime.Dispose();
+                if (provider.Lifetime.IsCurrent || File.Exists(Path.Combine(data, "feature.provider", "disposed")))
+                    throw new Exception("Retirement must reject new admission and retain the already leased original provider.");
+                held.Dispose();
+                if (!File.Exists(Path.Combine(data, "feature.provider", "disposed")))
+                    throw new Exception("Confirmed final lease release must dispose the original provider.");
+            }
+        }
+        finally { AppDomain.CurrentDomain.AssemblyLoad -= observeLoad; }
+        Console.WriteLine("PASS: SDK metadata guards new-surface entry/helper loads; old-surface payload, optional absence and original provider retirement remain bounded.");
+        return contexts;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -54,6 +219,29 @@ public static class PluginDependencyTests
                 .All(value => !PluginVersion.TryParse(value, out _)) && PluginVersion.TryParse("1.2.3-alpha.99999999999999999999+001", out _),
             "package versions reject malformed and unbounded numeric cores without truncating long prerelease numbers");
 
+        var observationRoot = Path.Combine(root, "selection-observation");
+        var lifecycleRoot = Path.Combine(observationRoot, ".lifecycle"); Directory.CreateDirectory(lifecycleRoot);
+        void Selection(string id, bool active, string? desired, string? staged) =>
+            File.WriteAllText(Path.Combine(lifecycleRoot, id + ".json"), JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1, id, revision = 1L, desiredActive = active,
+                desiredVersion = desired is null ? null : "1.0.0", desiredGeneration = desired,
+                stagedVersion = staged is null ? null : "2.0.0", stagedGeneration = staged
+            }, CerebralJson.Options));
+        Directory.CreateDirectory(Path.Combine(observationRoot, "fixture.active"));
+        Selection("fixture.disabled", false, null, null);
+        Selection("fixture.active", true, "legacy", "staged-only");
+        Selection("fixture.blocked", true, "missing-generation", null);
+        File.WriteAllText(Path.Combine(lifecycleRoot, "fixture.unknown.json"), "{invalid");
+        var observations = ServicePackageLifecycle.ObserveRepository(observationRoot, null);
+        Check(observations.Single(item => item.Id == "fixture.disabled").ObservationCode == "disabled" &&
+            ServicePackageLifecycle.ResolveRepository(observationRoot).All(item => item.Id != "fixture.disabled"),
+            "Disabled observations do not become executable load candidates.");
+        Check(observations.Single(item => item.Id == "fixture.active") is { Error: null, ObservationCode: null, Generation: "legacy" },
+            "Staging a new generation alone preserves the selected active generation.");
+        Check(observations.Single(item => item.Id == "fixture.blocked").ObservationCode == "blocked" &&
+            observations.Single(item => item.Id == "fixture.unknown").ObservationCode == "unknown",
+            "Missing selected generation and unreadable selection are blocked/unknown rather than guessed load failures.");
         var packages = Path.Combine(root, "packages");
         var data = Path.Combine(root, "data");
         void Package(string id, string version = "1.0.0", params ServicePluginDependency[] dependencies)
@@ -187,6 +375,14 @@ public static class PluginDependencyTests
             Check(plugins.Status.Single(x => x.Id == "a.consumer").Loaded &&
                   packageBindings.Single(x => x.Id == "a.consumer").Dependencies.Single() is { Available: true, ResolvedVersion: "1.2.0-beta.1" },
                 "required range resolution records the exact loaded prerelease version");
+            using var availableSnapshot = JsonDocument.Parse(File.ReadAllText(Path.Combine(data, "a.consumer", "dependency-availability.json")));
+            Check(availableSnapshot.RootElement.GetProperty("contractVersion").GetInt32() == 1 &&
+                availableSnapshot.RootElement.GetProperty("dependencies")[0].GetProperty("code").GetString() == "available",
+                "The actual service host exposes a copied version-one observation during initialization.");
+            using var optionalSnapshot = JsonDocument.Parse(File.ReadAllText(Path.Combine(data, "b.optional", "dependency-availability.json")));
+            var codes = optionalSnapshot.RootElement.GetProperty("dependencies").EnumerateArray()
+                .Select(item => item.GetProperty("code").GetString()).ToArray();
+            Check(codes.Contains("missing") && codes.Contains("incompatible"), "Optional service missing/incompatible outcomes are typed.");
             var optional = packageBindings.Single(x => x.Id == "b.optional");
             Check(optional.Loaded && optional.Dependencies.Count == 2 && optional.Dependencies.All(x => !x.Available && x.Optional && x.Reason is not null) &&
                   optional.Dependencies.Single(x => x.Id == "z.base").ResolvedVersion == "1.2.0-beta.1" &&
@@ -231,27 +427,51 @@ public static class PluginDependencyTests
     }
 }
 
-/// <summary>Host-neutral fixture exercises actual collectible loading and dependency availability.</summary>
-public sealed class DependencyFixturePlugin : IServicePlugin
+/// <summary>Loaded through the actual service package boundary; no host internals or provider I/O.</summary>
+public sealed class FeatureFixturePlugin : IServicePlugin, IServicePluginFeatureModuleV1, IToolExtension
 {
-    private string? pluginId;
-    private string? log;
-    public IReadOnlyList<IToolExtension> ToolExtensions => [];
+    private IServicePluginHost? host;
+    public static JsonElement Schema
+    {
+        get
+        {
+            // Do not put a collectible fixture CLR type in the process-wide serializer cache.
+            using var document = JsonDocument.Parse("""{"type":"object","additionalProperties":false}""");
+            return document.RootElement.Clone();
+        }
+    }
+    public static PluginFeatureOperationV1 Operation => new("fixture.echo", "fixture.echo", 1,
+        PluginFeatureContractV1.ComputeSchemaSha256(Schema), PluginFeatureContractV1.ComputeSchemaSha256(Schema));
+    public static PluginFeatureRequirementV1 Requirement => new("echo", "service", "feature.provider", "1.0.0", null, null, false, Operation);
+    public static JsonElement TaskOutput
+    {
+        get
+        {
+            using var document = JsonDocument.Parse("""{"type":"object"}""");
+            return document.RootElement.Clone();
+        }
+    }
+    public static PluginFeatureOperationV1 TaskOperation => new("fixture.task-list", "fixture.task-list", 1,
+        PluginFeatureContractV1.ComputeSchemaSha256(CerebralTaskWorkflowSchema.Request), PluginFeatureContractV1.ComputeSchemaSha256(TaskOutput));
+    public static PluginFeatureRequirementV1 TaskRequirement => new("task-list", "service", "feature.task-provider", "1.0.0", null, null, false, TaskOperation);
+    public FeatureFixturePlugin()
+    {
+        var package = Path.GetDirectoryName(typeof(FeatureFixturePlugin).Assembly.Location)!;
+        File.AppendAllLines(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(package))!, "construct.log"), [Path.GetFileName(package)]);
+    }
+    public IReadOnlyList<IToolExtension> ToolExtensions => host?.PluginId == "feature.provider" ? [this] : [];
     public IReadOnlyList<IServiceCommandExtension> CommandExtensions => [];
-    public void Initialize(IServicePluginHost host)
+    public IReadOnlyList<PluginFeatureDeclarationV1> Features => host?.PluginId switch
     {
-        pluginId = host.PluginId;
-        log = Path.Combine(Path.GetDirectoryName(host.DataDirectory)!, "order.log");
-        File.AppendAllLines(log, ["start " + pluginId]);
-        if (pluginId == "f.failure") throw new InvalidOperationException("Deliberate dependency fixture initialization failure.");
-        if (pluginId == "x.private-binding") _ = PrivateHostAssembly();
-        File.WriteAllLines(Path.Combine(host.DataDirectory, "dependency-state.txt"),
-            host.Dependencies.Select(x => x.Id + ":" + x.Available + ":" + x.ResolvedVersion));
-    }
-    public void Dispose()
-    {
-        if (log is not null) File.AppendAllLines(log, ["stop " + pluginId]);
-    }
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static string PrivateHostAssembly() => typeof(Cerebral.Tools.ToolDispatcher).FullName!;
+        "feature.provider" => [new(Operation, "tool", "feature.echo", 1)],
+        "feature.task-provider" => [new(TaskOperation, "workflow-command", CerebralTaskWorkflowSchema.CommandId, 1)],
+        _ => []
+    };
+    public IReadOnlyList<ToolDescriptor> Tools => [new("feature.echo", "Fixture echo", Schema, "files")
+        { Feature = new(Operation, Schema) }];
+    public void Initialize(IServicePluginHost value) => host = value;
+    public Task<ToolResult> ExecuteAsync(ToolCall call, ToolExecutionContext context, CancellationToken token) =>
+        Task.FromResult(new ToolResult(true, "{}"));
+    public void Dispose() { if (host is not null) File.WriteAllText(Path.Combine(host.DataDirectory, "disposed"), "disposed"); }
 }
+

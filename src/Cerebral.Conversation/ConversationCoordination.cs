@@ -155,6 +155,14 @@ public sealed partial class ConversationAgentHarness
             new WaitForWorkflowRuns(ids));
     }
 
+    private static string Prefix(string text, int bytes)
+    {
+        var length = Math.Min(text.Length, bytes);
+        while (length > 0 && Encoding.UTF8.GetByteCount(text.AsSpan(0, length)) > bytes) length--;
+        if (length > 0 && char.IsHighSurrogate(text[length - 1])) length--;
+        return text[..length];
+    }
+
     // Upper roles get explicit bounded excerpts and durable full-result coordinates, never raw pages/logs.
     // Coverage and original statuses are independent of whether a textual excerpt fits.
     internal static string ProjectJoinedOutcomes(JsonElement signal)
@@ -162,13 +170,6 @@ public sealed partial class ConversationAgentHarness
         if (signal.ValueKind != JsonValueKind.Object || !signal.TryGetProperty("children", out var children) ||
             children.ValueKind != JsonValueKind.Array || children.GetArrayLength() is < 1 or > 8)
             throw new ArgumentException("A bounded exact child-result set is required.");
-        string Prefix(string text, int bytes)
-        {
-            var length = Math.Min(text.Length, bytes);
-            while (length > 0 && Encoding.UTF8.GetByteCount(text.AsSpan(0, length)) > bytes) length--;
-            if (length > 0 && char.IsHighSurrogate(text[length - 1])) length--;
-            return text[..length];
-        }
         for (var excerptBytes = 1024; excerptBytes >= 0; excerptBytes = excerptBytes == 0 ? -1 : excerptBytes / 2)
         {
             var items = new List<object>();
@@ -312,12 +313,19 @@ public sealed partial class ConversationAgentHarness
 
     private static JsonElement MainConversationActionSchema(Input input, HarnessState state, JsonElement schema)
     {
+        if (state.PendingOwnerReplyRequestId is not null)
+            return Element(new { oneOf = new object[] { new
+            {
+                type = "object", properties = new { action = new { @const = "reply" },
+                    text = new { type = "string", minLength = 1, maxLength = 32768 } },
+                required = new[] { "action", "text" }, additionalProperties = false
+            } } });
         if (!input.UseMainConversation) return schema;
         var variants = new System.Text.Json.Nodes.JsonArray();
         foreach (var variant in schema.GetProperty("oneOf").EnumerateArray())
         {
             var action = variant.GetProperty("properties").GetProperty("action").GetProperty("const").GetString();
-            if (action == "delegate") continue;
+            if (action is "delegate" or "taskWorkflow") continue;
             if (action == "final" && (!state.MainCoordinatorWork || state.MainResult?.Successful != true))
                 continue;
             variants.Add(System.Text.Json.Nodes.JsonNode.Parse(variant.GetRawText()));

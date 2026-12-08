@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Reflection;
+using Cerebral.Contracts.Plugins;
 using Cerebral.Contracts.Workflows;
 using Cerebral.Core;
 using Microsoft.Data.Sqlite;
@@ -40,7 +41,7 @@ internal static class SourceBoundHostSettingsLeaseChecks
                 .Single();
             var host = constructor.Invoke([
                 "fixture.source-bound", root, root, Array.Empty<ServicePluginDependencyBinding>(),
-                new EventHub(), access, null
+                new EventHub(), access, null, null, null
             ]);
             try
             {
@@ -102,7 +103,7 @@ internal static class SourceBoundHostSettingsLeaseChecks
             var untrusted = new CountingSettings();
             var other = constructor.Invoke([
                 "fixture.source-bound", root, root, Array.Empty<ServicePluginDependencyBinding>(),
-                new EventHub(), untrusted, null
+                new EventHub(), untrusted, null, null, null
             ]);
             try
             {
@@ -124,6 +125,8 @@ internal static class SourceBoundHostSettingsLeaseChecks
             File.WriteAllText(Path.Combine(package, ServicePluginRuntime.ManifestFileName),
                 System.Text.Json.JsonSerializer.Serialize(new ServicePluginManifest
                 {
+                    SchemaVersion = 2,
+                    RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
                     Id = packageId, Name = "Refresh-only lifetime fixture", Version = "1.0.0",
                     Assembly = Path.GetFileName(assembly),
                     EntryType = typeof(SourceBoundRefreshOnlyFixturePlugin).FullName!
@@ -180,6 +183,8 @@ internal static class SourceBoundHostSettingsLeaseChecks
         File.WriteAllText(Path.Combine(package, ServicePluginRuntime.ManifestFileName),
             System.Text.Json.JsonSerializer.Serialize(new ServicePluginManifest
             {
+                SchemaVersion = 2,
+                RequiredHostFacets = [PluginFeatureContractV1.RequiredHostFacet, PluginFeatureWorkflowV1.RequiredHostFacet],
                 Id = packageId, Name = "Actual input gate fixture", Version = "1.0.0",
                 Assembly = Path.GetFileName(assembly),
                 EntryType = typeof(SourceBoundRuntimeGateFixturePlugin).FullName!

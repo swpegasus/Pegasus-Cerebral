@@ -28,10 +28,18 @@ public sealed partial class WorkerWorkflowEffects
     }
     public sealed record AgentAssignment(string ProfileId, int ProfileRevision, string Instruction)
     {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool SelectJobEvidenceBeforeSubmit { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? WorkerContextId { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public string? WorkerName { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? WorkerLifetime { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public Cerebral.Contracts.Collaboration.CerebralTaskCoordinate? Task { get; init; }
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public Cerebral.Contracts.Collaboration.CerebralTaskCoordinate? NextTaskPlan { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public int? RequestedReasoningTokens { get; init; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -64,11 +72,12 @@ public sealed partial class WorkerWorkflowEffects
         {
             try
             {
-                var binding = host.ResolveHelperWorkflow(profile, submission.ProjectId);
+                var binding = host.ResolveHelperWorkflow(profile, submission.ProjectId, submission);
                 var description = host.Registry.GetDefinition(binding.DefinitionId, binding.DefinitionVersion).Descriptor.Description;
                 helpers.Add(new(profile.Id, profile.Revision, Clip(profile.Name, 128), Clip(profile.Purpose, 256))
                 {
-                    Workflow = profile.PluginSettings.ContainsKey(CoordinationWorkflowBinding.SettingsKey)
+                    Workflow = profile.PluginSettings.ContainsKey(CoordinationWorkflowBinding.SettingsKey) ||
+                        NativeConversationEditionPolicy.IsNewEdition(binding.DefinitionId, binding.DefinitionVersion)
                         ? new(binding.DefinitionId, binding.DefinitionVersion, Clip(description, 256)) : null,
                     ReasoningAdjustment = DescribeHelperReasoningPolicy(profile, binding),
                     ConfiguredContextTokens = profile.ContextTokens,
@@ -91,8 +100,7 @@ public sealed partial class WorkerWorkflowEffects
 
     private HelperReasoningPolicy? DescribeHelperReasoningPolicy(AgentProfile profile, CoordinationWorkflowBinding binding)
     {
-        if (binding.DefinitionId != ConversationWorkflowModule.DefinitionId ||
-            binding.DefinitionVersion != ConversationWorkflowModule.DefinitionVersion ||
+        if (!NativeConversationEditionPolicy.IsSupportedEdition(binding.DefinitionId, binding.DefinitionVersion) ||
             !profile.AllowReasoningAdjustment)
             return new(false, 0, 0, 0);
         // Remote model capacity is not a synchronous catalog fact. Omit it rather than
@@ -123,7 +131,7 @@ public sealed partial class WorkerWorkflowEffects
     {
         public WorkflowCommandDescriptor Descriptor { get; } = new(DelegateCommand, 1,
             "Create bounded isolated child contexts from admitted helper profiles; the parent subsequently yields its slot.",
-            Schema("""{"type":"object","properties":{"assignments":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"profileId":{"type":"string","minLength":1,"maxLength":128},"profileRevision":{"type":"integer","minimum":0},"instruction":{"type":"string","minLength":1,"maxLength":8192},"workerContextId":{"type":"string","minLength":1,"maxLength":128},"workerName":{"type":"string","minLength":1,"maxLength":128},"requestedReasoningTokens":{"type":"integer","minimum":0,"maximum":32768},"requestedContextTokens":{"type":"integer","minimum":512,"maximum":1048576},"requestedResponseTokens":{"type":"integer","minimum":128,"maximum":131072},"maxContextTokens":{"type":"integer","minimum":512,"maximum":1048576},"maxResponseTokens":{"type":"integer","minimum":128,"maximum":131072}},"required":["profileId","profileRevision","instruction"],"additionalProperties":false}}},"required":["assignments"],"additionalProperties":false}"""),
+            Schema("""{"type":"object","properties":{"assignments":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"profileId":{"type":"string","minLength":1,"maxLength":128},"profileRevision":{"type":"integer","minimum":0},"instruction":{"type":"string","minLength":1,"maxLength":8192},"workerContextId":{"type":"string","minLength":1,"maxLength":128},"workerName":{"type":"string","minLength":1,"maxLength":128},"workerLifetime":{"type":"string","enum":["persistent","oneOff"]},"task":{"type":"object","properties":{"namespace":{"type":"string","maxLength":256},"recordType":{"enum":["task"]},"recordId":{"type":"string","minLength":1,"maxLength":128},"revision":{"type":"integer","minimum":1}},"required":["namespace","recordType","recordId","revision"],"additionalProperties":false},"nextTaskPlan":{"type":"object","properties":{"namespace":{"type":"string","maxLength":256},"recordType":{"enum":["task"]},"recordId":{"type":"string","minLength":1,"maxLength":128},"revision":{"type":"integer","minimum":1}},"required":["namespace","recordType","recordId","revision"],"additionalProperties":false},"selectJobEvidenceBeforeSubmit":{"type":"boolean"},"requestedReasoningTokens":{"type":"integer","minimum":0,"maximum":32768},"requestedContextTokens":{"type":"integer","minimum":512,"maximum":1048576},"requestedResponseTokens":{"type":"integer","minimum":128,"maximum":131072},"maxContextTokens":{"type":"integer","minimum":512,"maximum":1048576},"maxResponseTokens":{"type":"integer","minimum":128,"maximum":131072}},"required":["profileId","profileRevision","instruction"],"additionalProperties":false}}},"required":["assignments"],"additionalProperties":false}"""),
             Schema("""{"type":"object","properties":{"workerContexts":{"type":"array","maxItems":8},"runIds":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string"}}},"required":["runIds"],"additionalProperties":false}"""),
             // Owned lineage and independent profile delegation are alternative authorities.
             // ValidateAssignments and child commit both recheck the applicable exact route.
@@ -154,6 +162,18 @@ public sealed partial class WorkerWorkflowEffects
                 throw new AdmissionException("A helper revision changed or the bounded assignment is invalid. Refresh the helper catalog.");
             if (item.WorkerName is { } label && (string.IsNullOrWhiteSpace(label) || label.Length > 128 || label.Any(char.IsControl)))
                 throw new AdmissionException("Worker names must be bounded readable labels.");
+            if (item.WorkerLifetime is not (null or "persistent" or "oneOff") ||
+                item.WorkerContextId is not null && item.WorkerLifetime == "oneOff" ||
+                item.WorkerLifetime == "persistent" && item.WorkerName is null && item.WorkerContextId is null)
+                throw new AdmissionException("Persistent workers need a name or exact reusable context; one-offs cannot reuse a context.");
+            if (item.SelectJobEvidenceBeforeSubmit && (item.Task is null && item.NextTaskPlan is null ||
+                workflowHost!().TaskWorkflow?.SupportsRetainedEvidenceSchema(submission) != true))
+                throw new AdmissionException("Evidence selection requires a task-bound assignment and accepted safe-copy contract.");
+            if (item.Task is not null && item.NextTaskPlan is not null)
+                throw new AdmissionException("Select an exact task or an atomic next-task plan, never both.");
+            if ((item.Task is not null || item.NextTaskPlan is not null) && ownedCoordinator is null)
+                throw new AdmissionException("A task-bound worker requires the actual Main-owned Coordinator.");
+            OwnedConversationContext? reusedMember = null;
             if (item.WorkerContextId is { } handle)
             {
                 if (ownedCoordinator is null || !selectedContexts.Add(handle))
@@ -161,21 +181,27 @@ public sealed partial class WorkerWorkflowEffects
                 var root = workflowHost!().Store.GetConversation(ConversationWorkflowModule.DefinitionId, ownedCoordinator.MainConversationId) ??
                     throw new AdmissionException("The owning Main is unavailable.");
                 var member = workflowHost().OwnedContexts.Require(root.Id, root.ProfileId, root.ProjectId, handle);
-                if (member.Role != "worker" || member.ProfileId != helper.Id)
+                workflowHost().TaskWorkflow?.RequireReusableInstance(member);
+                reusedMember = member;
+                if (member.Role != "worker" || member.ProfileId != helper.Id ||
+                    member.Retired || member.Lifetime != "persistent")
                     throw new AdmissionException("The worker context has a different admitted profile or role.");
             }
             else if (ownedCoordinator is null && item.WorkerName is not null)
                 throw new AdmissionException("Named persistent workers require an explicitly Main-owned coordinator.");
-            var binding = workflowHost!().ResolveHelperWorkflow(helper, submission.ProjectId)
+            var binding = workflowHost!().ResolveHelperWorkflow(helper, submission.ProjectId, submission)
                 .InheritConversationWorkingDirectory(submission);
+            // A default for a fresh context cannot retarget an already reserved instance.
+            if (reusedMember is not null && !helper.PluginSettings.ContainsKey(CoordinationWorkflowBinding.SettingsKey))
+                binding = binding with { DefinitionId = reusedMember.DefinitionId,
+                    DefinitionVersion = reusedMember.DefinitionVersion };
             WorkflowSchema.Validate(binding.Input, workflowHost().Registry
                 .GetDefinition(binding.DefinitionId, binding.DefinitionVersion).Descriptor.InputSchema);
             if (item.RequestedReasoningTokens is not null || item.RequestedContextTokens is not null ||
                 item.RequestedResponseTokens is not null || item.MaxContextTokens is not null ||
                 item.MaxResponseTokens is not null)
             {
-                if (binding.DefinitionId != ConversationWorkflowModule.DefinitionId ||
-                    binding.DefinitionVersion != ConversationWorkflowModule.DefinitionVersion)
+                if (!NativeConversationEditionPolicy.IsSupportedEdition(binding.DefinitionId, binding.DefinitionVersion))
                     throw new AdmissionException("Typed child budget requests require the built-in Conversation workflow.");
                 var fields = binding.Input.EnumerateObject().ToDictionary(field => field.Name,
                     field => (object)field.Value.Clone(), StringComparer.Ordinal);
@@ -203,8 +229,7 @@ public sealed partial class WorkerWorkflowEffects
     internal static int? ChildRequestedReasoningTokens(AgentAssignment item, CoordinationWorkflowBinding binding)
     {
         if (item.RequestedReasoningTokens is { } selected) return selected;
-        return binding.DefinitionId == ConversationWorkflowModule.DefinitionId &&
-            binding.DefinitionVersion == ConversationWorkflowModule.DefinitionVersion &&
+        return NativeConversationEditionPolicy.IsSupportedEdition(binding.DefinitionId, binding.DefinitionVersion) &&
             binding.Input.TryGetProperty("requestedReasoningTokens", out var configured)
                 ? configured.GetInt32() : null;
     }
@@ -300,7 +325,9 @@ public sealed partial class WorkerWorkflowEffects
                     root.ProjectId, item.ProfileId, bindings[index].DefinitionId, bindings[index].DefinitionVersion,
                     "worker", item.WorkerName ?? (item.WorkerContextId is { } handle
                         ? host.OwnedContexts.Require(root.Id, root.ProfileId, root.ProjectId, handle).DisplayName
-                        : "Worker"), item.WorkerContextId)).ToArray();
+                        : "Worker"), item.WorkerContextId,
+                    item.WorkerLifetime ?? (item.WorkerContextId is not null || item.WorkerName is not null
+                        ? "persistent" : "oneOff"))).ToArray();
             }
             var plan = new PreparedAgentPlan(parent.Id, planned.ToArray(), bindings, contexts);
             store.Put("coordination-plan", context.EffectId, plan);
@@ -412,9 +439,26 @@ public sealed partial class WorkerWorkflowEffects
                         throw new AdmissionException("The committed worker context identity changed.");
                     conversationId = frozen.ConversationId;
                 }
+                var instruction = assignment.Instruction;
+                if (assignment.Task is { } fullTask)
+                {
+                    var member = prepared.Contexts?[index] ??
+                        throw new AdmissionException("Task dispatch requires a frozen actual worker context.");
+                    instruction += "\n\n" + await (host.TaskWorkflow ??
+                        throw new AdmissionException("The task workflow bridge is unavailable."))
+                        .PrepareAssignmentAsync(context.Submission, id, member, fullTask, token, assignment.SelectJobEvidenceBeforeSubmit).ConfigureAwait(false);
+                }
+                if (assignment.NextTaskPlan is { } nextPlan)
+                {
+                    var member = prepared.Contexts?[index] ??
+                        throw new AdmissionException("Atomic next-task dispatch requires an actual frozen worker context.");
+                    instruction += "\n\n" + await (host.TaskWorkflow ??
+                        throw new AdmissionException("The task workflow bridge is unavailable."))
+                        .PrepareNextAssignmentAsync(context.Submission, id, member, nextPlan, token, assignment.SelectJobEvidenceBeforeSubmit).ConfigureAwait(false);
+                }
                 // Normal admission applies this helper's own policy and time limit independently of the parent.
                 var child = await host.SubmitChildAsync(new(id, conversationId, assignment.ProfileId,
-                    binding.DefinitionId, binding.DefinitionVersion, assignment.Instruction,
+                    binding.DefinitionId, binding.DefinitionVersion, instruction,
                     "Complete only this bounded assignment with your own role and context. Return a compact result with actual evidence and unresolved findings. Do not infer the parent transcript or delegate recursively.", binding.Input,
                     WorkflowContract.MaximumSteps), parentId, assignment.ProfileRevision, token).ConfigureAwait(false);
                 ids.Add(child.Id);
@@ -428,7 +472,16 @@ public sealed partial class WorkerWorkflowEffects
         {
             // Once a child may exist, an unconfirmed wave cannot be reported as an ordinary failed retry.
             var any = prepared is not null && Enumerable.Range(0, prepared.Assignments.Count)
-                .Any(index => host.Store.TryGet("child-" + context.EffectId + "-" + index) is not null);
+                .Any(index => host.Store.TryGet("child-" + context.EffectId + "-" + index) is not null ||
+                    host.TaskWorkflow?.MayHaveClaimedTask("child-" + context.EffectId + "-" + index) == true);
+            if (!any && prepared?.Contexts is { } unused)
+                foreach (var member in unused.Where(value => value.Lifetime == "oneOff"))
+                {
+                    var main = host.Store.GetConversation(ConversationWorkflowModule.DefinitionId, member.MainConversationId)!;
+                    var current = host.OwnedContexts.Owner(member.ConversationId);
+                    if (current is { Retired: false })
+                        host.OwnedContexts.Retire(main.Id, main.ProfileId, main.ProjectId, current.ContextId);
+                }
             return new(any ? WorkflowEffectState.Unknown : token.IsCancellationRequested ? WorkflowEffectState.Cancelled : WorkflowEffectState.Failed,
                 Error: any ? "Partial delegation retained for reconciliation: " + error.Message : error.Message,
                 ProviderReceiptId: prepared is null ? null : context.EffectId);
@@ -439,12 +492,12 @@ public sealed partial class WorkerWorkflowEffects
         IReadOnlyList<AgentAssignment> planned)
     {
         var remaining = requested.GroupBy(item => (item.ProfileId, item.ProfileRevision,
-                item.Instruction, item.WorkerContextId, item.WorkerName, item.RequestedReasoningTokens, item.RequestedContextTokens,
+                item.Instruction, item.WorkerContextId, item.WorkerName, item.WorkerLifetime, item.Task, item.NextTaskPlan, item.SelectJobEvidenceBeforeSubmit, item.RequestedReasoningTokens, item.RequestedContextTokens,
                 item.RequestedResponseTokens, item.MaxContextTokens, item.MaxResponseTokens))
             .ToDictionary(group => group.Key, group => group.Count());
         foreach (var item in planned)
         {
-            var key = (item.ProfileId, item.ProfileRevision, item.Instruction, item.WorkerContextId, item.WorkerName, item.RequestedReasoningTokens,
+            var key = (item.ProfileId, item.ProfileRevision, item.Instruction, item.WorkerContextId, item.WorkerName, item.WorkerLifetime, item.Task, item.NextTaskPlan, item.SelectJobEvidenceBeforeSubmit, item.RequestedReasoningTokens,
                 item.RequestedContextTokens, item.RequestedResponseTokens, item.MaxContextTokens, item.MaxResponseTokens);
             if (!remaining.TryGetValue(key, out var count) || count == 0) return false;
             remaining[key] = count - 1;

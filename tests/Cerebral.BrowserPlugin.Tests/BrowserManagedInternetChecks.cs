@@ -207,7 +207,77 @@ public static class BrowserManagedInternetChecks
             Check(broker.Calls.Count == 8 && job.Network.ResponseBytes == 64L * 1024 * 1024 && excess.Aborted,
                 "Buffered broker results retain the aggregate session byte ceiling without an extra send.");
         }
+        checks += await PublicProviderChecksAsync();
         return checks;
+    }
+
+    // Explicit test authority only: this never captures a real Main, policy decision or socket.
+    internal static ToolExecutionContext WithFakeInternet(ToolExecutionContext context, string tool,
+        Func<ManagedInternetRequest, CancellationToken, Task<ManagedInternetResponse>> handle) =>
+        context with { Internet = new FakeBroker
+        {
+            Authority = new(1, "synthetic-installation", "synthetic-main", null, context.SessionId,
+                context.JobId, context.EffectId ?? throw new ArgumentException("A synthetic effect is required."), tool, new string('a', 64)),
+            Handle = handle
+        } };
+
+    private static async Task<int> PublicProviderChecksAsync()
+    {
+        var checks = 0;
+        void Check(bool value, string label) { if (!value) throw new InvalidOperationException(label); checks++; }
+        var profile = new AgentProfile { Id = "profile", Capabilities = ["browser.read"] };
+        profile.PluginSettings[BrowserServicePlugin.Id] = BrowserJson.Element(new BrowserPolicy { AllowedDomains = ["allowed.invalid"], MinimumActionDelayMilliseconds = 100 });
+        var context = new ToolExecutionContext(profile, "conversation", "run", EffectId: "effect-one");
+        var call = new ToolCall("browser.request", BrowserJson.Element(new { requestId = "public-entry", url = "https://allowed.invalid/source" }));
+        using var plugin = new BrowserServicePlugin(null, () => null);
+        plugin.Initialize(new FakeHost());
+        var refusal = 0;
+        async Task<string?> Code(ToolExecutionContext selected)
+        {
+            var effect = "refusal-" + ++refusal;
+            var invocation = selected with { EffectId = effect };
+            if (invocation.Internet is FakeBroker fake) fake.Authority = fake.Authority with { EffectId = effect };
+            var refusedCall = new ToolCall("browser.request", BrowserJson.Element(new { requestId = effect, url = "https://allowed.invalid/source" }));
+            var result = await plugin.ExecuteAsync(refusedCall, invocation, default);
+            using var document = System.Text.Json.JsonDocument.Parse(result.Content);
+            Check(!result.Success && result.EffectiveOutcome == ToolExecutionOutcome.Rejected, "Unadmitted public provider calls are rejected.");
+            return document.RootElement.GetProperty("code").GetString();
+        }
+        Check(await Code(context) == "managed-internet-unavailable", "Public entry refuses a missing host scope.");
+        var broker = new FakeBroker { Version = 0 };
+        Check(await Code(context with { Internet = broker }) == "managed-internet-contract-mismatch" && broker.Calls.Count == 0,
+            "Public entry refuses an unsupported managed version before sending.");
+        broker.Version = 1; broker.Authority = broker.Authority with { RunId = "foreign-run" };
+        Check(await Code(context with { Internet = broker }) == "managed-internet-owner-mismatch" && broker.Calls.Count == 0,
+            "Public entry refuses another run before sending.");
+        broker.Authority = broker.Authority with { RunId = context.JobId };
+        profile.Capabilities = [];
+        Check(await Code(context with { Internet = broker }) == "capability-denied" && broker.Calls.Count == 0,
+            "A managed session cannot replace the profile grant.");
+        profile.Capabilities = ["browser.read"];
+        broker.Authority = broker.Authority with { EffectId = context.EffectId! };
+        var accepted = await plugin.ExecuteAsync(call, context with { Internet = broker }, default);
+        var replay = await plugin.ExecuteAsync(call, context with { Internet = broker }, default);
+        Check(accepted.Success && replay.Content == accepted.Content && broker.Calls.Count == 1,
+            "Public entry returns its exact retained response without another synthetic send.");
+        await ((IServiceCommandExtension)plugin).ExecuteAsync("browser.close-all", BrowserJson.Element(new { }), default);
+        var metrics = BrowserJson.Element(await ((IServiceCommandExtension)plugin).ExecuteAsync("browser.metrics", BrowserJson.Element(new { }), default) ?? new { });
+        Check(metrics.GetProperty("current").GetProperty("jobs").GetInt32() == 0,
+            "Public cleanup retires the synthetic HTTP session without a browser.");
+        plugin.Dispose();
+        var disposed = false;
+        try { await plugin.ExecuteAsync(call, context with { Internet = broker }, default); }
+        catch (ObjectDisposedException) { disposed = true; }
+        Check(disposed && broker.Calls.Count == 1, "Disposed provider cannot send or replay a public request.");
+        return checks;
+    }
+
+    private sealed class FakeHost : IServicePluginHost
+    {
+        public string PluginId => BrowserServicePlugin.Id;
+        public string PackageDirectory => AppContext.BaseDirectory;
+        public string DataDirectory { get; } = Path.Combine(Path.GetTempPath(), "browser-no-files-" + Guid.NewGuid().ToString("N"));
+        public void Publish(string eventType, string? jobId, object? data) { }
     }
 
     private static ToolExecutionContext Context(IManagedInternetSession? broker, string effect = "effect-one") =>
@@ -222,15 +292,16 @@ public static class BrowserManagedInternetChecks
         return new(status, request.Url, headers, body ?? Encoding.UTF8.GetBytes("synthetic"), 0, 1, 1, 0);
     }
 
-    private sealed class FakeBroker : IManagedInternetSession
+    internal sealed class FakeBroker : IManagedInternetSession
     {
         public int Version { get; set; } = 1;
         public ManagedInternetAuthority Authority { get; set; } =
             new(1, "installation", "main", null, "conversation", "run", "effect-one", "browser.request", new string('a', 64));
-        internal readonly List<ManagedInternetRequest> Calls = [];
+        private readonly System.Collections.Concurrent.ConcurrentQueue<ManagedInternetRequest> calls = new();
+        internal IReadOnlyList<ManagedInternetRequest> Calls => calls.ToArray();
         internal Func<ManagedInternetRequest, CancellationToken, Task<ManagedInternetResponse>>? Handle;
         public Task<ManagedInternetResponse> SendAsync(ManagedInternetRequest request, CancellationToken token)
-        { token.ThrowIfCancellationRequested(); Calls.Add(request); return Handle?.Invoke(request, token) ?? Task.FromResult(Response(request)); }
+        { token.ThrowIfCancellationRequested(); calls.Enqueue(request); return Handle?.Invoke(request, token) ?? Task.FromResult(Response(request)); }
     }
 
     private sealed class RouteState

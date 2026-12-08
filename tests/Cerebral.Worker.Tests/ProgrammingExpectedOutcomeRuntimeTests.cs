@@ -32,11 +32,11 @@ public static class ProgrammingExpectedOutcomeRuntimeTests
             checks++;
             if (!condition) throw new InvalidOperationException("Expected outcome runtime fixture: " + message);
         }
-        var parent = Path.GetFullPath(@"C:\Development\Pegasus-Cerebral\build\Programming\TaskStages\artifacts\OutcomeRuntimeFixtures");
+        var parent = Path.GetFullPath(@"C:\CodexProjects\Pegasus Cerebral\build\Programming\TaskStages\artifacts\OutcomeRuntimeFixtures");
         var scratch = Path.GetFullPath(Path.Combine(parent, Guid.NewGuid().ToString("N")));
         if (!scratch.StartsWith(parent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || Directory.Exists(scratch))
             throw new InvalidOperationException("Unexpected private fixture directory.");
-        var evidenceParent = Path.GetFullPath(@"C:\Development\Pegasus-Cerebral\build\Programming\TaskStages\OutcomeContractEvidence");
+        var evidenceParent = Path.GetFullPath(@"C:\CodexProjects\Pegasus Cerebral\build\Programming\TaskStages\OutcomeContractEvidence");
         evidenceDirectory = Path.GetFullPath(evidenceDirectory);
         if (!evidenceDirectory.StartsWith(evidenceParent + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || Directory.Exists(evidenceDirectory))
             throw new InvalidOperationException("Evidence requires a fresh child of the private outcome evidence directory.");

@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "blue-white",
+  "name": "Blue White",
+  "light": {
+    "window": "#F3F6FB",
+    "surface": "#FFFFFF",
+    "raisedSurface": "#F8FAFF",
+    "ink": "#172B4D",
+    "muted": "#52647E",
+    "accent": "#245BCE",
+    "onAccent": "#FFFFFF",
+    "line": "#D5DFEF",
+    "hover": "#EAF1FF",
+    "pressed": "#DCE7FA",
+    "selection": "#DBE8FF",
+    "selectionText": "#15356E",
+    "codeSurface": "#EEF3FB",
+    "errorBackground": "#FEECEC",
+    "errorText": "#5C1313",
+    "errorBorder": "#B72D2D"
+  },
+  "dark": {
+    "window": "#101A2D",
+    "surface": "#16243A",
+    "raisedSurface": "#1E304A",
+    "ink": "#EFF5FF",
+    "muted": "#B4C3DA",
+    "accent": "#80B0FF",
+    "onAccent": "#0B234A",
+    "line": "#354A68",
+    "hover": "#253D60",
+    "pressed": "#304B72",
+    "selection": "#F3F7FF",
+    "selectionText": "#102544",
+    "codeSurface": "#10203A",
+    "errorBackground": "#5B181D",
+    "errorText": "#FFF4F4",
+    "errorBorder": "#EB6469"
+  }
+}

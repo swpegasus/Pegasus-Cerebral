@@ -251,7 +251,7 @@ public sealed partial class WorkerWorkflowEffects
     private IReadOnlyList<OwnerVerificationBudget.Attempt> PriorVerificationAttempts(
         WorkflowCommandContext context, OwnerVerificationAdmission admission, CancellationToken token)
     {
-        var journal = new EventJournal(Path.Combine(store.DirectoryPath, "engine.db"));
+        var journal = new EventJournal(store.EngineDatabasePath);
         return PriorVerificationAttempts(journal, new WorkflowStore(journal), context, admission, token);
     }
 

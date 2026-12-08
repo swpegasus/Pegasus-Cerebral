@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Cerebral.Core/Cerebral.Core.csproj" />
+    <ProjectReference Include="../../src/Cerebral.Contracts/Cerebral.Contracts.csproj" />
+    <ProjectReference Include="../../examples/Cerebral.PlanningPlugin/Service/Cerebral.PlanningPlugin.Service.csproj" />
+    <None Include="../../examples/Cerebral.PlanningPlugin/Service/service-plugin.json" Link="planning-service-plugin.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

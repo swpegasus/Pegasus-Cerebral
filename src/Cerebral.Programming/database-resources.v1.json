@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "packageId": "pegasus.programming",
+  "packageVersion": "1.7.0",
+  "minimumHostImplementationVersion": "1.0.0",
+  "providerProfileId": "cerebral.sqlite",
+  "minimumProviderProfileVersion": "1.0.0",
+  "maximumProviderProfileVersionExclusive": "2.0.0",
+  "libraries": [
+    {
+      "id": "projects",
+      "directory": "Projects",
+      "databaseFileName": "ProgrammingProject.db",
+      "resourceIdFormat": "guid-n"
+    }
+  ]
+}

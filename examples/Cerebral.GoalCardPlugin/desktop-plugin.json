@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 3,
+  "schemaVersion": 4,
   "contract": "pegasus.cerebral.desktop",
   "apiVersion": 1,
   "id": "pegasus.goal-card",
@@ -11,5 +11,27 @@
   "dependencies": [],
   "defaultEnabled": true,
   "exclusiveGroup": "pegasus.goal-card",
-  "exclusivePriority": 0
+  "exclusivePriority": 0,
+  "requiredHostFacets": [
+    "plugin-feature-invocation/1",
+    "plugin-feature-input-snapshots/1"
+  ],
+  "featureRequirements": [
+    {
+      "key": "create-plan",
+      "providerRuntime": "service",
+      "providerId": "pegasus.planning",
+      "exactVersion": "0.1.0",
+      "minimumVersion": null,
+      "maximumVersionExclusive": null,
+      "optional": true,
+      "operation": {
+        "id": "create-plan",
+        "contractId": "pegasus.planning.create-plan",
+        "version": 1,
+        "inputSchemaSha256": "102834c4562017da9c04d48533f5b1f08bf7da1c00872b35ea4538b87cd82313",
+        "outputSchemaSha256": "cf9bc766b7104caac024dd5b2501608a90a6f119c66dd7305ca28515b1dfcbc3"
+      }
+    }
+  ]
 }

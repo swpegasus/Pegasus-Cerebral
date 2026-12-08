@@ -178,6 +178,7 @@ public sealed partial class OrchestratorWindow
             EnsureDesktopPluginOwner();
             if (desktopPlugins is null || !IsConnected || Lifetime.IsCancellationRequested ||
                 desktopPluginOwner?.MatchesOwner() != true) return;
+            desktopPlugins.RefreshFeatureRequirements();
             desktopPlugins.LoadEnabled();
             if (!Environment.GetCommandLineArgs().Any(x => x.StartsWith("--check-", StringComparison.Ordinal) || x == "--diagnostics")) pluginRefreshTimer.Start();
         }
@@ -193,7 +194,10 @@ public sealed partial class OrchestratorWindow
         {
             var manifest = desktopPluginCatalog.Inspect(request.Path);
             var runtime = desktopPlugins ?? throw new InvalidOperationException("The native desktop plugin runtime is unavailable.");
-            using var admission = runtime.ReserveForPublication(request.Path, enabled: true);
+            using var admission = await runtime.ReserveForPublicationAsync(request.Path, enabled: true, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(desktopPlugins, runtime) || desktopPluginOwner?.MatchesOwner() != true)
+                throw new InvalidOperationException("The native plugin owner changed during publication preparation.");
             // Reserve may observe newer mutable source bytes than the Worker pre-effect recheck.
             // Fail before any catalog mutation or native load, and retain the copy-time check below.
             var reviewedFingerprint = ChatPluginInstallPackageAdmission.RequireReviewedCandidate(
@@ -428,6 +432,7 @@ public sealed partial class OrchestratorWindow
         foreach (var mount in desktopTextEntryMounts.ToList()) mount.ResetActions();
         if (workspaceActionRow is not null)
             foreach (var button in workspaceActionRow.Children.OfType<Button>().Where(x => Equals(x.Tag, "desktop-plugin-workspace")).ToList()) workspaceActionRow.Children.Remove(button);
+        if (workspaceActionRow is not null) MountFeatureRecoveryAction(workspaceActionRow);
         if (desktopPlugins is null) { ClearPluginWorkPanels(); return; }
         MountDesktopStatusItems();
         MountDesktopInputModes();
@@ -457,6 +462,7 @@ public sealed partial class OrchestratorWindow
             var button = Ui.Button(action.Label, () => Run(() => action.ExecuteAsync(Lifetime.Token)));
             button.ToolTip = action.ToolTip; desktopPluginActions.Children.Add(button);
         }
+        MountFeatureActionButtons(desktopPluginActions, DesktopMountSlots.ComposerActions);
         desktopPluginActions.Visibility = desktopPluginActions.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         foreach (var accessory in desktopPlugins.ComposerAccessories)
         {
@@ -486,6 +492,7 @@ public sealed partial class OrchestratorWindow
                 AutomationProperties.SetAutomationId(button, "PluginWorkspaceAction-" + action.PluginId + "-" + action.Id);
                 workspaceActionRow.Children.Add(button);
             }
+        if (workspaceActionRow is not null) MountFeatureActionButtons(workspaceActionRow, DesktopMountSlots.WorkspaceActions);
         if (selectedSidebarKey is not null)
             desktopSidebarTabs.SelectedItem = desktopSidebarTabs.Items.OfType<TabItem>().FirstOrDefault(x => Equals(x.Tag, selectedSidebarKey)) ?? desktopSidebarTabs.Items.OfType<TabItem>().FirstOrDefault();
         else if (desktopSidebarTabs.SelectedItem is null)
@@ -502,6 +509,126 @@ public sealed partial class OrchestratorWindow
             SetStatus("Desktop plugins loaded.");
         if (session is not null) RenderSession();
         else RenderWelcome();
+    }
+
+    private void MountFeatureActionButtons(Panel target, string slot)
+    {
+        var runtime = desktopPlugins;
+        if (runtime is null) return;
+        var binding = PluginBinding();
+        foreach (var action in runtime.FeatureActionsFor(slot))
+        {
+            Button? button = null;
+            var label = Ui.Text(action.Label, 12);
+            button = Ui.Button(action.Label, () => Run(async () =>
+            {
+                if (button is null || !button.IsEnabled) return;
+                button.IsEnabled = false;
+                try
+                {
+                    var receipt = await runtime.CommitFeatureActionAsync(action, Lifetime.Token);
+                    if (!ReferenceEquals(desktopPlugins, runtime) || PluginBinding() != binding || Lifetime.IsCancellationRequested) return;
+                    label.Text = action.HasOriginalIntent ? "Inspect original" : action.Label;
+                    SetStatus(receipt.Summary, receipt.Status is not ("succeeded" or "dispatched" or "queued-for-dispatch"));
+                }
+                catch (DesktopFeatureCaptureDeferredException deferred)
+                {
+                    if (ReferenceEquals(desktopPlugins, runtime) && PluginBinding() == binding && !Lifetime.IsCancellationRequested)
+                    { label.Text = "Inspect original"; SetStatus(deferred.Message, true); }
+                }
+                finally
+                {
+                    if (ReferenceEquals(desktopPlugins, runtime) && PluginBinding() == binding && !Lifetime.IsCancellationRequested)
+                        button.IsEnabled = action.Available;
+                }
+            }));
+            var content = new StackPanel();
+            content.Children.Add(label);
+            var summary = Ui.Text(action.Summary, 11, Ui.Muted); summary.TextWrapping = TextWrapping.Wrap;
+            summary.MaxWidth = 360; content.Children.Add(summary); button.Content = content;
+            button.IsEnabled = action.Available;
+            button.Tag = slot == DesktopMountSlots.WorkspaceActions ? "desktop-plugin-workspace" : "desktop-plugin-feature";
+            var details = new TextBox { Text = action.Details, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+                MaxHeight = 220, MaxWidth = 460, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            button.ToolTip = details;
+            AutomationProperties.SetAutomationId(button, "PluginFeatureAction-" + action.PluginId + "-" + action.Id);
+            AutomationProperties.SetName(button, action.Label + ". " + action.Summary);
+            AutomationProperties.SetHelpText(button, action.Reason ?? "Commits the exact displayed operation and immutable arguments. Later clicks inspect the original intent.");
+            target.Children.Add(button);
+        }
+        MountFeatureInputButtons(target, slot, runtime, binding);
+    }
+
+    private void MountFeatureInputButtons(Panel target, string slot, DesktopPluginRuntime runtime, DesktopConversationBinding binding)
+    {
+        foreach (var action in runtime.FeatureInputActionsFor(slot))
+        {
+            var state = action.State;
+            var card = new StackPanel { Margin = new Thickness(0, 0, 7, 5), MaxWidth = 460 };
+            card.Tag = slot == DesktopMountSlots.WorkspaceActions ? "desktop-plugin-workspace" : "desktop-plugin-feature";
+            card.Children.Add(Ui.Text(action.Label, 12));
+            if (state.Draft is { } draft)
+            {
+                var summary = Ui.Text(draft.Summary, 11, Ui.Muted); summary.TextWrapping = TextWrapping.Wrap;
+                card.Children.Add(summary);
+                card.Children.Add(new Expander { Header = "Review staged inputs", Content = ReadOnlyData(draft.Arguments.GetRawText()) });
+            }
+            if (state.Original is { } original)
+            {
+                card.Children.Add(Ui.Text(original.Receipt?.Summary ?? "The original action is awaiting observation.", 11, Ui.Muted));
+                card.Children.Add(new Expander { Header = "Original operation and inputs", Content = ReadOnlyData(
+                    original.Proposal.Requirement.ProviderId + " / " + original.Proposal.Requirement.Operation.Id + "\n" +
+                    original.Proposal.Arguments.GetRawText()) });
+                if (original.Receipt?.Output is { Complete: true, Validated: true, Truncated: false } output)
+                    card.Children.Add(new Expander { Header = "Original typed result", Content = ReadOnlyData(output.Data.GetRawText()) });
+            }
+            if (state.Reason is { } reason)
+            { var text = Ui.Text(reason, 11, Ui.Muted); text.TextWrapping = TextWrapping.Wrap; card.Children.Add(text); }
+            var controls = new WrapPanel(); card.Children.Add(controls);
+            void Add(string label, string suffix, bool enabled, Func<Task<DesktopPluginFeatureReceiptV1>> invoke)
+            {
+                Button? control = null;
+                control = Ui.Button(label, () => Run(async () =>
+                {
+                    if (control is null || !control.IsEnabled || !ReferenceEquals(desktopPlugins, runtime) || PluginBinding() != binding) return;
+                    control.IsEnabled = false;
+                    try
+                    {
+                        var receipt = await invoke();
+                        if (ReferenceEquals(desktopPlugins, runtime) && PluginBinding() == binding && !Lifetime.IsCancellationRequested)
+                            SetStatus(receipt.Summary, receipt.Status is not ("succeeded" or "dispatched" or "queued-for-dispatch"));
+                    }
+                    catch (DesktopFeatureCaptureDeferredException deferred)
+                    {
+                        if (ReferenceEquals(desktopPlugins, runtime) && PluginBinding() == binding && !Lifetime.IsCancellationRequested)
+                            SetStatus(deferred.Message, true); // Framework-fixed capture DATA, never an SDK execution receipt.
+                    }
+                    finally
+                    {
+                        // Runtime state changes redraw these host-owned controls; no old button
+                        // is re-enabled to dispatch a newly staged or uncertain payload.
+                        if (ReferenceEquals(desktopPlugins, runtime) && PluginBinding() == binding && !Lifetime.IsCancellationRequested)
+                            MountDesktopPlugins();
+                    }
+                }));
+                control.IsEnabled = enabled; control.MinHeight = 29; control.Padding = new Thickness(8, 5, 8, 5);
+                control.Margin = new Thickness(0, 3, 5, 0);
+                AutomationProperties.SetAutomationId(control, "PluginFeatureInput-" + action.PluginId + "-" + state.Slot + "-" + state.ActionId + "-" + suffix);
+                controls.Children.Add(control);
+            }
+            Add(action.HasOriginal ? "Commit next draft" : "Commit draft", "commit", state.CanCommitDraft,
+                () => runtime.CommitFeatureInputAsync(action, Lifetime.Token));
+            if (action.HasOriginal)
+            {
+                Add("Inspect original", "inspect", action.CanInspectOriginal, () => runtime.InspectFeatureInputAsync(action, Lifetime.Token));
+                Add("Request cancellation", "cancel", action.CanInspectOriginal, () => runtime.CancelFeatureInputAsync(action, Lifetime.Token));
+                if (action.CanRetryOriginal)
+                    Add("Retry same original", "retry", true, () => runtime.RetryFeatureInputAsync(action, Lifetime.Token));
+            }
+            target.Children.Add(card);
+        }
+        static TextBox ReadOnlyData(string text) => new() { Text = text, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+            MaxHeight = 180, MaxWidth = 440, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     }
 
     private FrameworkElement RegisterDesktopTextEntry(TextBox input, string id, string purpose, bool question = false)

@@ -66,7 +66,7 @@ public sealed partial class IntegratorWindow : ConnectedWindow
             SettingsMoreButton("Service actions ▾",
                 ("Retry selected Worker", StartLocalWorker), ("Stop local worker", StopLocalWorker),
                 ("Open Pegasus Cerebral", OpenCerebralApplication),
-                ("Set up installed Worker…", SetupInstalledWorker), ("Installed service status", () => Manage("status")),
+                ("Set up desktop Worker…", SetupInstalledWorker), ("Installed service status", () => Manage("status")),
                 ("Start installed service", () => Manage("start")), ("Stop installed service", () => Manage("stop")),
                 ("Install / update…", Install), ("Service connection settings…", EditSettings)));
         ConfigureSettingsItemActions(agents,
@@ -259,6 +259,7 @@ public sealed partial class IntegratorWindow : ConnectedWindow
         await RefreshAll();
         await RefreshSettingsPresetsAsync();
         // Loaded initially builds the plugin runtime before a connection owns it.
+        await RefreshInstallerModelSetupAsync();
         // Rebind after connection hydration has settled the compute/owner generation.
         if (configurationPluginOwner?.MatchesOwner() != true)
             ReloadConfigurationDesktopPlugins();
