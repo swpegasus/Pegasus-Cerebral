@@ -38,6 +38,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
     private readonly Dictionary<string, string> dependencyOutcomes = new(StringComparer.Ordinal);
     private readonly string programRepositoryRoot;
     private readonly string? fallbackRepository;
+    private readonly string pluginDataRoot;
+    private readonly EventHub pluginEvents;
     private readonly Dictionary<string, ServicePluginPortableSettingsBinding> portableSettingsSchemas = new(StringComparer.Ordinal);
     private Dictionary<string, IServiceCommandExtension> commands = new(StringComparer.Ordinal);
     private WorkerPluginFeatureAdmission? featureHost;
@@ -203,15 +205,23 @@ public sealed partial class ServicePluginRuntime : IDisposable
     }
     private readonly Func<string, string, IPluginSettingsPolicy?, IScopedPluginSettings>? settingsFactory;
     private readonly Dictionary<string, SettingsPolicyBinding> settingsPolicies = new(StringComparer.Ordinal);
-    internal IReadOnlyDictionary<string, SettingsPolicyBinding> SettingsPolicies =>
-        new ReadOnlyDictionary<string, SettingsPolicyBinding>(settingsPolicies);
+    internal IReadOnlyDictionary<string, SettingsPolicyBinding> SettingsPolicies
+    {
+        get { lock (contextContributionGate) return new ReadOnlyDictionary<string, SettingsPolicyBinding>(new Dictionary<string, SettingsPolicyBinding>(settingsPolicies, StringComparer.Ordinal)); }
+    }
 
-    public IReadOnlyList<ServicePluginStatus> Status => status.ToList();
-    public IReadOnlyList<ServicePluginPackageBinding> PackageBindings => Array.AsReadOnly(bindings.Values.OrderBy(x => x.Id, StringComparer.Ordinal).ToArray());
+    public IReadOnlyList<ServicePluginStatus> Status { get { lock (contextContributionGate) return status.ToArray(); } }
+    public IReadOnlyList<ServicePluginPackageBinding> PackageBindings
+    {
+        get { lock (contextContributionGate) return Array.AsReadOnly(bindings.Values.OrderBy(x => x.Id, StringComparer.Ordinal).ToArray()); }
+    }
     public IReadOnlyDictionary<string, ServicePluginPortableSettingsBinding> PortableSettingsSchemas =>
         new ReadOnlyDictionary<string, ServicePluginPortableSettingsBinding>(
             portableSettingsSchemas.ToDictionary(item => item.Key, item => item.Value, StringComparer.Ordinal));
-    public IReadOnlyList<IToolExtension> ToolExtensions => loaded.SelectMany(x => x.Tools).ToArray();
+    public IReadOnlyList<IToolExtension> ToolExtensions
+    {
+        get { lock (contextContributionGate) return loaded.SelectMany(x => x.Tools).ToArray(); }
+    }
     public IReadOnlyList<IWorkflowModule> WorkflowModules => loaded.Where(x => x.WorkflowModule is not null)
         .Select(x => x.WorkflowModule!).ToArray();
     public IReadOnlyList<IResponseOutputHook> ResponseHooks => loaded.SelectMany(x => x.ResponseHooks).ToArray();
@@ -219,14 +229,20 @@ public sealed partial class ServicePluginRuntime : IDisposable
     public IReadOnlyList<IWorkflowAuditAdapter> WorkflowAuditors => loaded.SelectMany(x => x.WorkflowAuditors).ToArray();
 
     // Resolve only published tool registrations. Pre-load manifest rows are never workflow owners.
-    internal string? LoadedWorkflowToolOwner(string toolName) => loaded
-        .SingleOrDefault(item => item.ToolNames.Contains(toolName, StringComparer.Ordinal))?.Host.PluginId;
+    internal string? LoadedWorkflowToolOwner(string toolName)
+    {
+        lock (contextContributionGate) return loaded.SingleOrDefault(
+            item => item.ToolNames.Contains(toolName, StringComparer.Ordinal))?.Host.PluginId;
+    }
 
     internal LoadedWorkflowPortableSettings? WorkflowPortableSettingsForTool(string toolName) =>
         LoadedWorkflowToolOwner(toolName) is { } owner ? LoadedWorkflowPortableSettingsForPackage(owner) : null;
 
-    internal LoadedWorkflowPortableSettings? LoadedWorkflowPortableSettingsForPackage(string id) => loaded
-        .SingleOrDefault(item => item.Host.PluginId == id)?.WorkflowPortableSettings;
+    internal LoadedWorkflowPortableSettings? LoadedWorkflowPortableSettingsForPackage(string id)
+    {
+        lock (contextContributionGate) return loaded.SingleOrDefault(
+            item => item.Host.PluginId == id)?.WorkflowPortableSettings;
+    }
 
     public ServicePluginRuntime(string programPluginDirectory, string dataDirectory, EventHub events)
         : this(programPluginDirectory, dataDirectory, events, null) { }
@@ -257,6 +273,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
         programRepositoryRoot = root;
         fallbackRepository = fallbackRepositoryRoot is null ? null : Path.GetFullPath(fallbackRepositoryRoot);
         var dataRoot = Path.GetFullPath(dataDirectory);
+        pluginDataRoot = dataRoot;
+        pluginEvents = events;
         if (fallbackRepositoryRoot is not null)
         {
             fallbackRepositoryRoot = Path.GetFullPath(fallbackRepositoryRoot);
@@ -299,9 +317,17 @@ public sealed partial class ServicePluginRuntime : IDisposable
         MarkCycles(candidates);
         foreach (var candidate in candidates.Values.OrderBy(x => x.Manifest.Id, StringComparer.Ordinal))
             LoadResolved(candidate, candidates, dataRoot, events);
+        RegisterLivePackages();
     }
 
-    public IServiceCommandExtension? CommandFor(string operation) => commands.GetValueOrDefault(operation);
+    public IServiceCommandExtension? CommandFor(string operation)
+    {
+        lock (contextContributionGate)
+        {
+            if (!commands.TryGetValue(operation, out var command)) return null;
+            return LiveCommandFor(operation) ?? command;
+        }
+    }
 
     private void LoadResolved(Candidate candidate, IReadOnlyDictionary<string, Candidate> candidates, string dataRoot, EventHub events)
     {
@@ -405,7 +431,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
     }
 
     private void Load(string package, string generation, ServicePluginManifest manifest,
-        IReadOnlyList<ServicePluginDependencyBinding> dependencies, string dataRoot, EventHub events)
+        IReadOnlyList<ServicePluginDependencyBinding> dependencies, string dataRoot, EventHub events,
+        string? liveReloadFingerprint = null)
     {
         PluginLoadContext? context = null;
         IServicePlugin? plugin = null;
@@ -445,6 +472,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
                  manifest.RequiredHostFacets?.Contains(PluginFeatureWorkflowV1.RequiredHostFacet, StringComparer.Ordinal) == true ||
                  manifest.RequiredHostFacets?.Contains(PluginFeatureContinuationV1.RequiredHostFacet, StringComparer.Ordinal) == true)
                 ? ServicePackageLifecycle.FingerprintPackage(package) : null;
+            if (liveReloadFingerprint is not null && packageFingerprint != liveReloadFingerprint)
+                throw new InvalidDataException("The retained live service package changed before loading.");
             RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
             RequireInventoryDeclarationCurrent(package, manifest, inventoryDeclaration);
             HostDatabaseDeclaration? databaseDeclaration = null;
@@ -737,6 +766,12 @@ public sealed partial class ServicePluginRuntime : IDisposable
                 candidateCommands.Add(entry.operation, databaseOwner is null ? entry.extension :
                     new ResourceCommandExtension(databaseOwner, entry.extension, Array.AsReadOnly(entry.extension.Operations.ToArray())));
 
+            var liveCompatible = IsLiveCompatible(manifest, plugin, extensions) && workflowModule is null &&
+                responseHooks.Length == 0 && outputObservers.Length == 0 && workflowAuditors.Length == 0 &&
+                candidateContext.Length == 0 && features.Count == 0;
+            if (liveReloadFingerprint is not null && !liveCompatible)
+                throw new InvalidDataException("The service package cannot be reloaded in this Worker.");
+
             LoadedWorkflowPortableSettings? workflowPortableSettings = null;
             if (portableSchema is not null)
             {
@@ -744,7 +779,9 @@ public sealed partial class ServicePluginRuntime : IDisposable
                     throw new InvalidDataException("The service package changed while loading.");
                 workflowPortableSettings = new(manifest.Id, manifest.Version, generation, packageFingerprint!,
                     WorkflowPortableSettingsApprovals.SchemaFingerprint(portableSchema), portableSchema,
-                    workflowSettingsValidator, package);
+                    liveCompatible && workflowSettingsValidator is not null
+                        ? new LivePortableSettingsValidator(workflowSettingsValidator, featureLifetime)
+                        : workflowSettingsValidator, package);
             }
 
             RequireJsonStreamDeclarationCurrent(package, manifest, streamDeclaration);
@@ -756,7 +793,8 @@ public sealed partial class ServicePluginRuntime : IDisposable
             if (!ReleaseDatabaseDeclarations(ref streamDeclaration, ref inventoryDeclaration))
             { streamDeclarationCleanupFailed = true; throw new OwnedDatabaseResourceExceptionV1(OwnedDatabaseFailureV1.CleanupUnverified); }
             loaded.Add(new(context, plugin, pluginHost, extensions, tools.Select(x => x.Name).ToArray(), workflowModule,
-                responseHooks, outputObservers, workflowAuditors, instanceToken, workflowPortableSettings, packageBinding, featureLifetime, packageFingerprint));
+                responseHooks, outputObservers, workflowAuditors, instanceToken, workflowPortableSettings, packageBinding,
+                featureLifetime, packageFingerprint, liveCompatible));
             featureProviders.Add(manifest.Id, Array.AsReadOnly(features.ToArray()));
             foreach (var source in candidateDefinitions)
                 featureDefinitions.Add((source.Id, source.Version), source.Binding);
@@ -1311,7 +1349,7 @@ public sealed partial class ServicePluginRuntime : IDisposable
         IReadOnlyList<IResponseOutputHook> ResponseHooks, IReadOnlyList<ICommittedOutputObserver> OutputObservers,
         IReadOnlyList<IWorkflowAuditAdapter> WorkflowAuditors, object InstanceToken,
         LoadedWorkflowPortableSettings? WorkflowPortableSettings, ServicePluginPackageBinding PackageBinding,
-        WorkerPluginFeatureLifetime FeatureLifetime, string? ContentFingerprint);
+        WorkerPluginFeatureLifetime FeatureLifetime, string? ContentFingerprint, bool LiveCompatible);
     private sealed class Candidate(string package, ServicePluginManifest manifest, string generation)
     {
         public string Package { get; } = package;

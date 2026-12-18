@@ -297,7 +297,7 @@ try
     services.AddSingleton(sp => new SkillToolExtension(store, sp.GetRequiredService<SkillCatalog>()));
     services.AddSingleton(new PluginScaffoldToolExtension(desktopSdkPath, typeof(IServicePlugin).Assembly.Location));
     services.AddSingleton(sp => new ToolDispatcher(configuration.Get,
-        servicePlugins.ToolExtensions
+        servicePlugins.DispatchToolExtensions
             .Append(sp.GetRequiredService<InterfaceToolExtension>())
             .Append(sp.GetRequiredService<PluginControlToolExtension>())
             .Append(sp.GetRequiredService<NativePluginManagementToolExtension>())

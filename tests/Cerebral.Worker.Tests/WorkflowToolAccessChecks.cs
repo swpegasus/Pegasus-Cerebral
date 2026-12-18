@@ -1,5 +1,7 @@
 using Cerebral.Contracts;
+using Cerebral.Contracts.Workflows;
 using Cerebral.Core;
+using Cerebral.Engine.Persistence;
 using Cerebral.Tools;
 using Microsoft.Data.Sqlite;
 
@@ -193,6 +195,7 @@ public static class WorkflowToolAccessChecks
             Reject(() => WorkerExecutionSnapshot.EffectiveProfile(store, snapshot, "different-profile"),
                 "frozen permissions cannot bypass an accepted profile identity mismatch");
             Check(!dispatcher.FullAccessActive, "fixture checks create no application Full Access grant");
+            CheckResearchHandoff(store, snapshot, Check);
             return checks;
         }
         finally
@@ -227,5 +230,72 @@ public static class WorkflowToolAccessChecks
                 Directory.Delete(cleanupRoot, recursive: true);
             }
         }
+    }
+
+    private static void CheckResearchHandoff(StateStore store, WorkerExecutionSnapshot.Snapshot template,
+        Action<bool, string> check)
+    {
+        const string chatId = "research-access-chat";
+        var lead = new AgentProfile { Id = "research-access-lead", Role = "lead", WorkerId = "local" };
+        var helper = new AgentProfile
+        {
+            Id = "research-access-helper", Role = "helper", WorkerId = "local",
+            AllowedTools = ["browser.open", "browser.screenshot", "browser.click"],
+            Capabilities = ["browser.navigate", "browser.read", "browser.interact"]
+        };
+        store.Put("agent", lead.Id, lead);
+        store.Put("agent", helper.Id, helper);
+        var fingerprint = ChatToolPermissions.AuthorityFingerprint(lead);
+        RegisteredToolEntry Entry(string name, string cap, char digest) =>
+            new(new(name, name, WorkflowContract.EmptyObject, cap), "extension:pegasus.browser", new string(digest, 64));
+        var catalog = new RegisteredToolCatalog([
+            Entry("browser.open", "browser.navigate", '1'), Entry("browser.screenshot", "browser.read", '2'),
+            Entry("browser.click", "browser.interact", '3')], [], new string('4', 64));
+        var policy = new ChatToolPermissions.Policy(ChatToolPermissions.Schema, chatId, lead.Id,
+            null, 1, Guid.NewGuid().ToString("N"), DateTimeOffset.UtcNow, ChatToolPermissions.OwnerProvenance,
+            catalog.Tools.Select(entry => new ChatToolPermissions.Choice(entry.Descriptor.Name,
+                ChatToolPermissions.Allow, fingerprint, entry.SourceFingerprint)).ToArray(),
+            helper.Capabilities.Select(cap => new ChatToolPermissions.Choice(cap, ChatToolPermissions.Allow,
+                fingerprint, null)).ToArray());
+        store.Put(ConversationProperties.RecordKind, chatId,
+            new ConversationProperties.Settings(1, DateTimeOffset.UtcNow, null, policy));
+        var before = ChatToolPermissions.Capture(lead, policy, catalog, chatId, null);
+        var selected = catalog.Tools.Select(entry => entry.Descriptor).ToArray();
+        var frozen = template with
+        {
+            Profile = before.Effective, Tools = selected, AllowedTools = before.Effective.AllowedTools,
+            Capabilities = before.Effective.Capabilities, ChatPermissions = before.Binding,
+            SelectedToolOwners = selected.OrderBy(tool => tool.Name, StringComparer.Ordinal)
+                .Select(tool => new WorkerExecutionSnapshot.SelectedToolOwner(tool.Name, null)).ToArray()
+        };
+        var engine = new WorkflowStore(new EventJournal(store.EngineDatabasePath));
+        var main = engine.Submit(new WorkflowSubmission("research-main-run", chatId, lead.Id,
+            ConversationWorkflowModule.DefinitionId, ConversationWorkflowModule.DefinitionVersion,
+            "Research access fixture", null, WorkflowContract.EmptyObject, WorkerExecutionSnapshot.Bounded(frozen),
+            Caller: new EventActor(EventActorKind.User, "owner")));
+        var coordinator = new MainContextBindings(store).Reserve(chatId, lead.Id, null, lead.Id,
+            main.Submission.DefinitionId, main.Submission.DefinitionVersion, "coordinator", "Coordinator");
+        var parent = main.Submission with
+        {
+            RequestId = "research-coordinator-run", ConversationId = coordinator.ConversationId,
+            Caller = new EventActor(EventActorKind.Service, "cerebral.collaboration")
+        };
+        store.Put("coordination-source", parent.RequestId,
+            new CoordinatorSourceBinding(parent.RequestId, main.Id, chatId));
+        var grants = ChatToolPermissions.OwnedBrowserGrants(store, engine, parent, helper, forNewInstance: true);
+        check(grants.Select(grant => grant.Name).SequenceEqual(["browser.open", "browser.screenshot"]),
+            "only read-only tools from the exact Main grant reach the owned helper");
+        check(grants.All(grant => ChatToolPermissions.IsCurrentBrowserGrant(grant, catalog)) &&
+            !ChatToolPermissions.IsCurrentBrowserGrant(grants[0] with { SourceFingerprint = new string('0', 64) }, catalog),
+            "browser handoff requires the exact registered provider fingerprint");
+        check(ChatToolPermissions.OwnedBrowserGrants(store, engine, parent with { RequestId = "unowned-run" },
+            helper, forNewInstance: true).Length == 0, "a service caller without an owned Main link grants nothing");
+        helper.AllowedTools.Remove("browser.screenshot");
+        check(ChatToolPermissions.OwnedBrowserGrants(store, engine, parent, helper, forNewInstance: true)
+            .Select(grant => grant.Name).SequenceEqual(["browser.open"]), "the helper's tool ceiling still applies");
+        store.Put(ConversationProperties.RecordKind, chatId, new ConversationProperties.Settings(2,
+            DateTimeOffset.UtcNow, null, policy with { Generation = 2, DecisionId = Guid.NewGuid().ToString("N"), Tools = [] }));
+        check(ChatToolPermissions.OwnedBrowserGrants(store, engine, parent, helper,
+            forNewInstance: true).Length == 0, "removed owner grants do not reach new helpers");
     }
 }

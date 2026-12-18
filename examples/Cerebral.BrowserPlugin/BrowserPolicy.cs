@@ -74,7 +74,10 @@ internal static class BrowserJson
     {
         PropertyNameCaseInsensitive = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true, MaxDepth = 16,
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        // A replacement assembly gets its own JSON metadata cache. Sharing the default
+        // resolver can keep the previous collectible Browser assembly rooted after reload.
+        TypeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver()
     };
     public static T Read<T>(JsonElement raw)
     {

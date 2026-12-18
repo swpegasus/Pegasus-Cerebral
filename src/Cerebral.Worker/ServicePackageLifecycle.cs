@@ -23,7 +23,11 @@ public sealed record ServicePackageLifecycleStatus(
     bool RestartRequired,
     string State,
     string? Error = null,
-    WorkflowPortableSettingsReview? WorkflowSettings = null);
+    WorkflowPortableSettingsReview? WorkflowSettings = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ServicePackageLiveState? Live { get; init; }
+}
 
 public sealed record WorkflowPortableSettingsReview(
     string PluginId, string PackageVersion, string LoadedGeneration,
@@ -447,6 +451,32 @@ public sealed partial class ServicePackageLifecycle
         }
     }
 
+    internal ServicePackageLifecycleStatus SwitchLive(string id, long expectedRevision, string expectedInstance, bool reload)
+    {
+        lock (gate)
+        {
+            RequireWorkflowStore();
+            ServicePluginRuntime.ValidatePackageId(id);
+            if (!Guid.TryParseExact(expectedInstance, "N", out var instance) || instance == Guid.Empty)
+                throw new ArgumentException("Use the exact runtime instance ID returned by package inspection.");
+            var state = ReadState(id) ?? throw new InvalidOperationException("No retained managed service generation is selected.");
+            RequireRevision(state, expectedRevision);
+            var selected = ResolveRepository(root, fallbackRoot).SingleOrDefault(candidate => candidate.Id == id);
+            if (!state.DesiredActive || selected is null || selected.Generation != state.DesiredGeneration)
+                throw new InvalidOperationException("Live switching requires the retained active startup selection.");
+            if (ActiveRunCount(id) != 0)
+                throw new InvalidOperationException("An active workflow still pins this service package. Let it finish before switching it live.");
+
+            // Runtime-only: an ordinary Worker startup still follows the saved selection. The
+            // lifecycle gate serializes this transition with durable workflow admission.
+            observedRuntime.SwitchLive(selected, expectedInstance, reload);
+            if (reload) Prune(id, state);
+            var status = Status(id, state);
+            events.Publish("service-packages.updated", null, status);
+            return status;
+        }
+    }
+
     public ServicePackageLifecycleStatus Remove(string id, long expectedRevision)
     {
         lock (gate)
@@ -590,11 +620,15 @@ public sealed partial class ServicePackageLifecycle
         var desiredGeneration = NormalizeGeneration(state.DesiredGeneration);
         var restart = state.DesiredActive != (observed?.Loaded == true) || state.DesiredActive &&
             (state.DesiredVersion != observed?.Version || desiredGeneration != observedGeneration);
+        var live = observedRuntime.ReadLiveState(id);
+        var liveUnloaded = live?.State == "unloaded" && state.DesiredActive &&
+            state.DesiredVersion == observed?.Version && desiredGeneration == observedGeneration;
+        if (liveUnloaded) restart = false;
         var label = state.StagedVersion is not null ? "staged" : restart ? "restart_required" :
-            state.DesiredActive ? "active" : observed?.Loaded == true ? "deactivating" : "inactive";
+            liveUnloaded ? "live_unloaded" : state.DesiredActive ? "active" : observed?.Loaded == true ? "deactivating" : "inactive";
         return new(id, state.Revision, state.DesiredActive, state.DesiredVersion, state.DesiredGeneration,
             state.StagedVersion, state.StagedGeneration, observed?.Loaded == true, observed?.Version,
-            observed?.Generation, activeRuns, restart, label, observed?.Error);
+            observed?.Generation, activeRuns, restart, label, observed?.Error) { Live = live };
     }
 
     private LifecycleState InitialState(string id)
@@ -947,6 +981,14 @@ public sealed partial class ServicePackageLifecycle
             new WorkerWorkflows.OperationDescriptor("service-packages.deactivate", 1,
                 "Block fresh admissions and select inactive state after active durable pins drain. Restart before removal.",
                 Schema(id + "," + revision, "\"id\",\"expectedRevision\""), true),
+            new WorkerWorkflows.OperationDescriptor("service-packages.unload", 1,
+                "Unload a supported live package after its workflow and tool calls drain. Preserve the saved startup selection.",
+                Schema(id + "," + revision + ",\"expectedRuntimeInstance\":{\"type\":\"string\",\"pattern\":\"^[a-f0-9]{32}$\"}",
+                    "\"id\",\"expectedRevision\",\"expectedRuntimeInstance\""), true),
+            new WorkerWorkflows.OperationDescriptor("service-packages.reload", 1,
+                "Load the same immutable generation of a live-unloaded package in the running Worker.",
+                Schema(id + "," + revision + ",\"expectedRuntimeInstance\":{\"type\":\"string\",\"pattern\":\"^[a-f0-9]{32}$\"}",
+                    "\"id\",\"expectedRevision\",\"expectedRuntimeInstance\""), true),
             new WorkerWorkflows.OperationDescriptor("service-packages.remove", 1,
                 "Remove an observed-inactive service package and its staged generation while preserving plugin data.",
                 Schema(id + "," + revision, "\"id\",\"expectedRevision\""), true),

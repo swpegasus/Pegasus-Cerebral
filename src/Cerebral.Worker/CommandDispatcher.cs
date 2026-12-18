@@ -266,6 +266,9 @@ public sealed partial class CommandDispatcher(StateStore store, Configuration co
                     args.TryGetProperty("expectedFingerprint", out var activateExpectedFingerprint) && activateExpectedFingerprint.ValueKind != JsonValueKind.Null
                         ? Text(args, "expectedFingerprint") : null),
                 "service-packages.deactivate" => Packages().Deactivate(Text(args, "id"), args.GetProperty("expectedRevision").GetInt64()),
+                "service-packages.unload" or "service-packages.reload" => Packages().SwitchLive(Text(args, "id"),
+                    args.GetProperty("expectedRevision").GetInt64(), Text(args, "expectedRuntimeInstance"),
+                    reload: request.Operation == "service-packages.reload"),
                 "service-packages.remove" => Packages().Remove(Text(args, "id"), args.GetProperty("expectedRevision").GetInt64()),
                 "service-packages.workflow-settings.approve" => Packages().ApproveWorkflowSettings(store,
                     WorkflowPortableSettingsApprovalInput.Parse(args)),

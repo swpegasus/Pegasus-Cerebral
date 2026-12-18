@@ -64,11 +64,15 @@ Use the connected Worker's supported package operations through **Advanced → C
 | `service-packages.stage` | `manifestPath`, `expectedRevision`, optional `expectedId`; validate and copy a candidate into immutable package storage |
 | `service-packages.activate` | `id`, `expectedRevision`; select the staged generation as desired |
 | `service-packages.deactivate` | `id`, `expectedRevision`; request inactive state under the lifecycle's drain rules |
+| `service-packages.unload` | `id`, `expectedRevision`, `expectedRuntimeInstance`; unload a supported package from the running Worker |
+| `service-packages.reload` | `id`, `expectedRevision`, `expectedRuntimeInstance`; load that same retained generation in the running Worker |
 | `service-packages.remove` | `id`, `expectedRevision`; remove an eligible inactive package; plugin data is preserved |
 
 Replace placeholders with the exact package ID and **fresh revision returned by the preceding inspection**. Do not copy a guessed revision. `manifestPath` must be an absolute `service-plugin.json` path accessible on the selected Worker machine, not merely on a different desktop. `expectedId` checks identity; it is not a full payload fingerprint.
 
 After staging, inspect again before activation. Activation changes **desired** state; it does not hot-load assemblies into a running Worker. Wait for active work to drain and use a normal Worker restart when required. Verify `ObservedLoaded`, `ObservedVersion` and `ObservedGeneration` against the desired state and check `RestartRequired`. A desired-active label alone is not a loaded-package pass.
+
+To restart an already installed Pegasus Browser instance without restarting the Worker, inspect `pegasus.browser` in **Package commands**. Use the returned `revision` and `live.instanceId` as `expectedRevision` and `expectedRuntimeInstance` for `service-packages.unload`. Once `observedLoaded` is false and `live.state` is `unloaded`, inspect again and use the returned coordinates for `service-packages.reload`. Confirm that the same generation is loaded with a new `live.instanceId`. Active workflows and tool calls must finish before unload. Browser closes its owned tabs on unload. The saved startup selection and approved profile settings are preserved, so the normal Worker startup still loads the selected generation.
 
 Use the actual command response if a transition refuses. If an acknowledgment is lost, inspect the current state before deciding what happened; do not blindly stage/activate again. Preserve existing uncertain work and plugin-owned data.
 

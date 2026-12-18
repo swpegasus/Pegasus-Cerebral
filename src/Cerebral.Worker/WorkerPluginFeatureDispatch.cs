@@ -22,6 +22,15 @@ internal sealed class WorkerPluginFeatureLifetime
     private Action? cleanup;
     internal bool IsCurrent => Volatile.Read(ref retired) == 0;
     internal void Close() => Volatile.Write(ref retired, 1);
+    internal bool TryCloseWhenIdle()
+    {
+        lock (gate)
+        {
+            if (retired != 0 || leases != 0) return false;
+            Volatile.Write(ref retired, 1);
+            return true;
+        }
+    }
     internal IDisposable Acquire()
     {
         lock (gate)

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Cerebral.Contracts.Workflows;
 using Cerebral.Core;
 using Cerebral.Engine.Persistence;
 using Cerebral.Tools;
@@ -175,10 +176,71 @@ internal static class ChatToolPermissions
         new(Schema, conversationId, profile.Id, profile.Id, null, projectId, 0, null,
             AuthorityFingerprint(profile), profile.AllowedTools.ToArray(), profile.Capabilities.ToArray(), [], []);
 
-    internal static Binding Child(AgentProfile selected, Binding parent, string parentRunId) =>
+    internal static Binding Child(AgentProfile selected, Binding parent, string parentRunId,
+        IReadOnlyList<ToolException> browserGrants) =>
         new(Schema, parent.ConversationId, parent.OwnerProfileId, selected.Id, parentRunId,
             parent.ProjectId, parent.PolicyGeneration, parent.DecisionId, AuthorityFingerprint(selected),
-            selected.AllowedTools.ToArray(), selected.Capabilities.ToArray(), [], []);
+            selected.AllowedTools.ToArray(), selected.Capabilities.ToArray(), browserGrants, []);
+
+    internal static string? ResearchBrowserCapability(string name) => name switch
+    {
+        "browser.request" or "browser.inspect" or "browser.screenshot" => "browser.read",
+        "browser.open" or "browser.close" => "browser.navigate",
+        _ => null
+    };
+
+    // A Coordinator plans without browser tools. Only the exact owning Main's explicitly approved
+    // read-only browser grants may cross that hop, and only to a helper already allowed each tool.
+    internal static ToolException[] OwnedBrowserGrants(StateStore store, WorkflowStore engine,
+        WorkflowSubmission parent, AgentProfile helper, bool forNewInstance)
+    {
+        if (helper.Role != "helper" || !helper.Capabilities.Any(cap => cap is "browser.read" or "browser.navigate") ||
+            !ConversationRolePolicy.IsCoordinator(parent) ||
+            new MainContextBindings(store).Owner(parent.ConversationId) is not { Role: "coordinator" } member ||
+            member.Retired || member.ProfileId != parent.ProfileId || member.ProjectId != parent.ProjectId ||
+            member.DefinitionId != parent.DefinitionId || member.DefinitionVersion != parent.DefinitionVersion ||
+            store.Get<CoordinatorSourceBinding>("coordination-source", parent.RequestId) is not { } link ||
+            link.TargetRunId != parent.RequestId || link.MainConversationId != member.MainConversationId)
+            return [];
+
+        var main = engine.Get(link.SourceRunId).Submission;
+        if (!ConversationRolePolicy.IsMain(main) || main.ConversationId != link.MainConversationId ||
+            main.ProfileId != parent.ProfileId || main.ProjectId != parent.ProjectId)
+            return [];
+        var snapshot = WorkerExecutionSnapshot.Read(main.SettingsSnapshot);
+        if (snapshot.ChatPermissions is not { ParentRunId: null } binding ||
+            binding.ConversationId != main.ConversationId || binding.OwnerProfileId != main.ProfileId ||
+            binding.ProjectId != main.ProjectId || binding.ToolExceptions.Count == 0)
+            return [];
+
+        var ceiling = forNewInstance
+            ? WorkerExecutionSnapshot.NewInstanceProfile(store, snapshot, main.ProfileId)
+            : WorkerExecutionSnapshot.EffectiveProfile(store, snapshot, main.ProfileId);
+        return binding.ToolExceptions.Where(grant =>
+            ResearchBrowserCapability(grant.Name) is { } capability &&
+            ceiling.AllowedTools.Contains(grant.Name, StringComparer.Ordinal) &&
+            ceiling.Capabilities.Contains(capability, StringComparer.Ordinal) &&
+            helper.Capabilities.Contains(capability, StringComparer.Ordinal) && BaselineTool(helper, grant.Name) &&
+            snapshot.Tools.Any(tool => tool.Name == grant.Name && tool.Capability == capability)).ToArray();
+    }
+
+    internal static bool IsCurrentBrowserGrant(ToolException grant, RegisteredToolCatalog catalog) =>
+        catalog.Tools.Any(entry => entry.Source == "extension:pegasus.browser" &&
+            entry.Descriptor.Name == grant.Name && entry.SourceFingerprint == grant.SourceFingerprint &&
+            entry.Descriptor.Capability == ResearchBrowserCapability(grant.Name));
+
+    private static void NarrowToParent(StateStore store, WorkflowStore engine, WorkflowSubmission parent,
+        AgentProfile profile, AgentProfile parentCeiling, Binding binding, bool forNewInstance)
+    {
+        var browser = binding.ToolExceptions.Count == 0 ? [] : OwnedBrowserGrants(store, engine, parent, profile,
+            forNewInstance).Intersect(binding.ToolExceptions).ToArray();
+        profile.AllowedTools = profile.AllowedTools.Where(name =>
+            parentCeiling.AllowedTools.Contains(name, StringComparer.Ordinal) || browser.Any(grant => grant.Name == name))
+            .Distinct(StringComparer.Ordinal).ToList();
+        profile.Capabilities = profile.Capabilities.Where(cap =>
+            parentCeiling.Capabilities.Contains(cap, StringComparer.Ordinal) ||
+            browser.Any(grant => ResearchBrowserCapability(grant.Name) == cap)).Distinct(StringComparer.Ordinal).ToList();
+    }
 
     internal static AgentProfile Effective(StateStore store, AgentProfile accepted, IReadOnlyList<ToolDescriptor> selected,
         Binding binding)
@@ -206,10 +268,7 @@ internal static class ChatToolPermissions
                 throw new UnauthorizedAccessException("The accepted child permission lineage changed.");
             var parentSnapshot = WorkerExecutionSnapshot.Read(parent.SettingsSnapshot);
             var parentEffective = WorkerExecutionSnapshot.EffectiveProfile(store, parentSnapshot, parent.ProfileId);
-            effective.AllowedTools = effective.AllowedTools.Intersect(parentEffective.AllowedTools,
-                StringComparer.Ordinal).ToList();
-            effective.Capabilities = effective.Capabilities.Intersect(parentEffective.Capabilities,
-                StringComparer.Ordinal).ToList();
+            NarrowToParent(store, engine, parent, effective, parentEffective, binding, forNewInstance: false);
         }
         // Path identity and dispatch/provider checks remain separate from these frozen tool grants.
         return effective;
@@ -263,11 +322,11 @@ internal static class ChatToolPermissions
         frozen.AllowedRoots = WorkerExecutionSnapshot.IntersectRoots(frozen.AllowedRoots, current.AllowedRoots);
         if (binding.ParentRunId is { } parentRunId)
         {
-            var parent = new WorkflowStore(new EventJournal(store.EngineDatabasePath)).Get(parentRunId).Submission;
+            var engine = new WorkflowStore(new EventJournal(store.EngineDatabasePath));
+            var parent = engine.Get(parentRunId).Submission;
             var parentCeiling = WorkerExecutionSnapshot.NewInstanceProfile(store,
                 WorkerExecutionSnapshot.Read(parent.SettingsSnapshot), parent.ProfileId);
-            frozen.AllowedTools = frozen.AllowedTools.Intersect(parentCeiling.AllowedTools, StringComparer.Ordinal).ToList();
-            frozen.Capabilities = frozen.Capabilities.Intersect(parentCeiling.Capabilities, StringComparer.Ordinal).ToList();
+            NarrowToParent(store, engine, parent, frozen, parentCeiling, binding, forNewInstance: true);
             frozen.AllowedRoots = WorkerExecutionSnapshot.IntersectRoots(frozen.AllowedRoots, parentCeiling.AllowedRoots);
         }
         return frozen;

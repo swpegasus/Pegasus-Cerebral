@@ -564,16 +564,28 @@ public sealed partial class WorkerWorkflows
             var parentEffective = NarrowOwnedExecutionPolicy(parent,
                 WorkerExecutionSnapshot.NewInstanceProfile(legacy, parentSnapshot, parent.ProfileId),
                 forNewInstance: true);
+            var browserGrants = ChatToolPermissions.OwnedBrowserGrants(legacy, Store, parent, profile,
+                forNewInstance: true);
+            if (browserGrants.Length != 0)
+            {
+                if (tools is not ToolDispatcher registeredTools)
+                    throw new UnauthorizedAccessException("The registered Browser catalog is unavailable.");
+                var catalog = ChatRegisteredToolCatalog.Bind(await registeredTools
+                    .ListRegisteredAsync(cancellationToken).ConfigureAwait(false), servicePlugins);
+                browserGrants = browserGrants.Where(grant => ChatToolPermissions.IsCurrentBrowserGrant(grant, catalog)).ToArray();
+            }
             profile = CerebralJson.Read<AgentProfile>(CerebralJson.Element(profile));
             profile.AllowedTools = parentEffective.AllowedTools.Where(name =>
-                ChatToolPermissions.BaselineTool(profile, name)).Distinct(StringComparer.Ordinal).ToList();
-            profile.Capabilities = profile.Capabilities.Intersect(parentEffective.Capabilities,
+                ChatToolPermissions.BaselineTool(profile, name)).Union(browserGrants.Select(grant => grant.Name),
                 StringComparer.Ordinal).ToList();
+            profile.Capabilities = profile.Capabilities.Where(capability =>
+                parentEffective.Capabilities.Contains(capability, StringComparer.Ordinal) ||
+                browserGrants.Any(grant => ChatToolPermissions.ResearchBrowserCapability(grant.Name) == capability)).ToList();
             var parentBinding = parentSnapshot.ChatPermissions ??
                 ChatToolPermissions.Baseline(parentSnapshot.Profile, parent.ConversationId, parent.ProjectId);
             if (parentBinding.ProjectId != parent.ProjectId)
                 throw new UnauthorizedAccessException("The parent chat permission project binding is inconsistent with its saved run.");
-            chatPermissionBinding = ChatToolPermissions.Child(profile, parentBinding, selectedParent);
+            chatPermissionBinding = ChatToolPermissions.Child(profile, parentBinding, selectedParent, browserGrants);
         }
         else if (input.DefinitionId == ConversationWorkflowModule.DefinitionId)
         {
@@ -818,6 +830,10 @@ public sealed partial class WorkerWorkflows
                 var current = WorkerExecutionSnapshot.Read(approvedSnapshot);
                 if (current.ChatPermissions is { } chat && chat.ProjectId != resolvedProjectId)
                     throw new WorkflowConflictException("The chat permission project binding changed during admission.");
+                if (parentRunId is { } browserParent && current.ChatPermissions is { ToolExceptions.Count: > 0 } childChat &&
+                    childChat.ToolExceptions.Except(ChatToolPermissions.OwnedBrowserGrants(legacy, Store,
+                        Store.Get(browserParent).Submission, profile, forNewInstance: true)).Any())
+                    throw new UnauthorizedAccessException("The owning chat's Browser grants changed during admission.");
                 if (sourceBound is not null) RequireSourceBoundCurrentForCommit(sourceBound, current);
                 RequireSelectedToolOwnersCurrent(current);
                 RecheckWorkflowPortableSettings(current);

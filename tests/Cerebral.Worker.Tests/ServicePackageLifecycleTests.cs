@@ -43,9 +43,16 @@ public static class ServicePackageLifecycleTests
             RemoveObservedInactive(repository, data, store, deactivated.Status);
             Check(Directory.Exists(Path.Combine(data, "example.review")),
                 "package removal preserves package-owned data");
-            Check(ServicePackageLifecycle.OperationDescriptors.Count == 7 &&
+            Check(ServicePackageLifecycle.OperationDescriptors.Count == 9 &&
                   ServicePackageLifecycle.OperationDescriptors.All(operation => operation.OwnerOnly),
                 "all service package lifecycle transport operations are owner-only");
+            var lifetime = new WorkerPluginFeatureLifetime();
+            using (lifetime.Acquire())
+                Check(!lifetime.TryCloseWhenIdle() && lifetime.IsCurrent,
+                    "live unload refuses an active callback without retiring the instance");
+            Check(lifetime.TryCloseWhenIdle() && !lifetime.IsCurrent,
+                "idle live unload closes new admissions before teardown");
+            Throws(() => lifetime.Acquire(), "retired");
         }
         finally
         {
