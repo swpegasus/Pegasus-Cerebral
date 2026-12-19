@@ -32,7 +32,6 @@ public static class CortexPrerequisite
         if (directory is not null) InstalledCortexDiscovery.ValidateSeparateDirectory(installed, directory);
         if (dataDirectory is not null) InstalledCortexDiscovery.ValidateSeparateDirectory(installed, dataDirectory);
         RequireFile(installed.ExecutablePath);
-        RequireFile(installed.PaoPath);
         // Cortex may register a separate durable data root. Read the active
         // catalog from that binding, never from a guessed legacy install path.
         var catalogPath = Path.Combine(installed.DataDirectory, "install", "active.v1.json");
@@ -58,6 +57,7 @@ public static class CortexPrerequisite
         if (!catalog.TryGetProperty("roles", out var roles) || roles.ValueKind != JsonValueKind.Array || roles.GetArrayLength() != RoleComponents.Count)
             throw new InvalidDataException("The installed Cortex component inventory is incomplete. Repair Cortex first.");
         var found = new HashSet<string>(StringComparer.Ordinal);
+        string? paoPath = null;
         foreach (var role in roles.EnumerateArray())
         {
             RequireObject(role);
@@ -76,9 +76,16 @@ public static class CortexPrerequisite
             var path = Path.Combine(installed.InstallDirectory, relative.Replace('/', Path.DirectorySeparatorChar));
             if (!path.StartsWith(installed.InstallDirectory + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("A Cortex component escaped its installation directory.");
+            if (name == "pao")
+            {
+                if (relative is not ("pao.exe" or "bin/pao.exe"))
+                    throw new InvalidDataException("The installed Cortex catalog selects an unsupported PAO path.");
+                paoPath = path;
+            }
             RequireFile(path);
         }
-        return new(true, release, installed.InstallDirectory, installed.DataDirectory, installed.ExecutablePath, installed.PaoPath);
+        return new(true, release, installed.InstallDirectory, installed.DataDirectory, installed.ExecutablePath,
+            paoPath ?? throw new InvalidDataException("The installed Cortex catalog omits its PAO executable."));
     }
 
     private static void RequireRelease(string version, bool minimum)

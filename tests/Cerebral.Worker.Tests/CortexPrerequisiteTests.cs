@@ -24,6 +24,7 @@ public static class CortexPrerequisiteTests
         try
         {
             var location = InstalledCortexDiscovery.FromRegistration(install, data)!;
+            var legacyPao = Path.Combine(install, "bin", "pao.exe");
             var roles = new JsonArray();
             foreach (var (role, component) in new[]
             {
@@ -31,13 +32,12 @@ public static class CortexPrerequisiteTests
                 ("process-host", "execution"), ("ui-host", "execution"), ("launcher", "launcher"), ("setup", "installer")
             })
             {
-                var relative = $"versions/{component}/{CortexPrerequisite.MinimumRelease}/{role}.exe";
+                var relative = role == "pao" ? "bin/pao.exe" : $"versions/{component}/{CortexPrerequisite.MinimumRelease}/{role}.exe";
                 var file = Path.Combine(install, relative.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(Path.GetDirectoryName(file)!); File.WriteAllText(file, "path-only fixture; not an executable");
                 roles.Add(new JsonObject { ["role"] = role, ["component"] = component, ["componentVersion"] = CortexPrerequisite.MinimumRelease, ["relativePath"] = relative });
             }
             File.WriteAllText(location.ExecutablePath, "path-only fixture; not an executable");
-            Directory.CreateDirectory(Path.GetDirectoryName(location.PaoPath)!); File.WriteAllText(location.PaoPath, "path-only fixture; not an executable");
             var catalogPath = Path.Combine(data, "install", "active.v1.json"); Directory.CreateDirectory(Path.GetDirectoryName(catalogPath)!);
             var staleLegacyPath = Path.Combine(install, "state", "install", "active.v1.json");
             Directory.CreateDirectory(Path.GetDirectoryName(staleLegacyPath)!);
@@ -86,7 +86,7 @@ public static class CortexPrerequisiteTests
             Catalog();
             var destination = Path.Combine(root, "Cerebral"); var cerebralData = Path.Combine(root, "Cerebral Data");
             var report = CortexPrerequisite.Inspect(location, destination, cerebralData);
-            Check(report.Ready && report.InstallDirectory == install && report.ExecutablePath == location.ExecutablePath && report.PaoPath == location.PaoPath,
+            Check(report.Ready && report.InstallDirectory == install && report.ExecutablePath == location.ExecutablePath && report.PaoPath == legacyPao && location.PaoPath == legacyPao,
                 "valid custom installation resolves registered stable paths");
             Check(CortexPrerequisite.Inspect(location with { ReleaseVersion = CortexPrerequisite.MinimumRelease }).Ready,
                 "matching ReleaseVersion registration agrees with the active product catalog");
@@ -130,8 +130,17 @@ public static class CortexPrerequisiteTests
             var componentFile = Path.Combine(install, roles[1]!["relativePath"]!.GetValue<string>().Replace('/', Path.DirectorySeparatorChar));
             File.Delete(componentFile); Reject(() => CortexPrerequisite.Inspect(location), "missing execution component is rejected");
             File.WriteAllText(componentFile, "path-only fixture; not an executable");
-            File.Delete(location.PaoPath); Reject(() => CortexPrerequisite.Inspect(location), "missing stable PAO entry point is rejected");
-            File.WriteAllText(location.PaoPath, "path-only fixture; not an executable");
+            var rootPao = Path.Combine(install, "pao.exe");
+            File.WriteAllText(rootPao, "root PAO fixture");
+            File.Delete(legacyPao);
+            Reject(() => CortexPrerequisite.Inspect(location), "missing selected PAO does not fall back to an unselected root executable");
+            Catalog(c => c["roles"]!.AsArray().Single(x => x!["role"]!.GetValue<string>() == "pao")!["relativePath"] = "pao.exe");
+            Check(CortexPrerequisite.Inspect(location).PaoPath == rootPao && location.PaoPath == rootPao,
+                "a clean Cortex layout selects its PAO from the product root");
+            RejectCatalog(c => c["roles"]!.AsArray().Single(x => x!["role"]!.GetValue<string>() == "pao")!["relativePath"] = "unknown/pao.exe",
+                "PAO accepts only its exact clean and existing layout paths");
+            File.WriteAllText(legacyPao, "path-only fixture; not an executable");
+            Catalog();
             File.WriteAllText(catalogPath, "{"); Reject(() => CortexPrerequisite.Inspect(location), "malformed catalog JSON is rejected");
             Check(CortexFirstRunDiscovery.Inspect(location).State == "incompatible",
                 "malformed installed catalog is not treated as a first-run provider");

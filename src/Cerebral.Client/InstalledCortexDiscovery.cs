@@ -8,7 +8,7 @@ namespace Cerebral.Client;
 public sealed record InstalledCortexLocation(string InstallDirectory, string DataDirectory, string? ReleaseVersion = null)
 {
     public string ExecutablePath => Path.Combine(InstallDirectory, "PegasusCortex.exe");
-    public string PaoPath => Path.Combine(InstallDirectory, "bin", "pao.exe");
+    public string PaoPath => CortexPrerequisite.Inspect(this).PaoPath;
     public string NativeHostPath => Path.Combine(InstallDirectory, "bin", "host", "PegasusCortex.Host.exe");
 }
 

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Cerebral.Client;
 using Cerebral.Core;
 
 namespace Cerebral.Tools;
@@ -143,8 +144,7 @@ public sealed class CortexUserPaoArchiveClient(string? executablePath = null)
 
     private static string ResolveExecutable(string? configured)
     {
-        var path = configured ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-            "Pegasus", "Cortex", "bin", "pao.exe");
+        var path = configured ?? CortexPrerequisite.InspectRegistered().PaoPath;
         if (!Path.IsPathFullyQualified(path) || !File.Exists(path) ||
             !Path.GetFileName(path).Equals("pao.exe", StringComparison.OrdinalIgnoreCase))
             throw new FileNotFoundException("Pegasus Cortex PAO is unavailable. Install or repair Pegasus Cortex before using source-local archive handling.", path);
