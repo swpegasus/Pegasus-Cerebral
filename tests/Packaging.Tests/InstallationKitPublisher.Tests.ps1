@@ -478,7 +478,7 @@ selection=review-required
         $builderSource -match '(?m)^if \(\$isolatedPublishSelected\) \{\r?\n    # The preflight requires absence; do not adopt an existing output on creation\.') 'The isolated path must be checked before any build or output creation.'
     $coherentApplications = $builderSource.IndexOf("foreach (`$app in @('Worker','Integrator','Orchestrator'))", [StringComparison]::Ordinal)
     $standaloneBranch = $builderSource.IndexOf('if (-not $DesktopOnly) {', $coherentApplications, [StringComparison]::Ordinal)
-    $applicationMerge = $builderSource.IndexOf('Merge-PublishedApplication $applicationStage $applicationDestination $windowsStage', $coherentApplications, [StringComparison]::Ordinal)
+    $applicationMerge = $builderSource.IndexOf('Merge-PublishedApplication $applicationStage $windowsStage $windowsStage', $coherentApplications, [StringComparison]::Ordinal)
     Assert-True ($coherentApplications -gt $isolatedPreflight -and $standaloneBranch -gt $coherentApplications -and
         $applicationMerge -gt $coherentApplications -and $applicationMerge -lt $standaloneBranch) `
         'The x64 application mode must retain the coherent Worker, Integrator, and Orchestrator merge before standalone publication is skipped.'

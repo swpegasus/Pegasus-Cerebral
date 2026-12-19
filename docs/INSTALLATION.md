@@ -111,7 +111,7 @@ When AI Dictation is selected, setup installs the CPU NeMo-Speech runtime under 
 
 Installed mode keeps three independent, persisted local roots: program files (default `C:\Program Files\Pegasus\Cerebral`), writable application and plugin data (default `C:\ProgramData\Pegasus\Cerebral`), and agent workspaces (default `C:\CerebralProjects`). Models, portable plugin tools, shared files, user profiles, connectors and plugin data derive from the writable-data root by default, while the agent workspace remains independent. Each root may be changed to another fully qualified local path; the installer rejects overlap with replaceable program files, Cortex-owned locations, broad drive roots and UNC paths. Portable mode uses the selected portable destination for its contained roots and recognizes `installation.ini`; it does not depend on registry locations from another machine.
 
-`Program\Applications\Worker\Cerebral.Worker.exe manage installation-paths` reports resolved base, program, retained data, bundled-tools and current-user-data roots plus the portable-mode flag. It does not create directories or settings, and it does not establish the selected operational database folder. Use the database-selection diagnostics below for that separate decision.
+`Program\Cerebral.Worker.exe manage installation-paths` reports resolved base, program, retained data, bundled-tools and current-user-data roots plus the portable-mode flag. It does not create directories or settings, and it does not establish the selected operational database folder. Use the database-selection diagnostics below for that separate decision.
 
 ## First-run registration and defaults
 

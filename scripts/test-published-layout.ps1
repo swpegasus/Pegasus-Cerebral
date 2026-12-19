@@ -8,9 +8,9 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($PublishRoot)
 $expectedVersion = ([xml](Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Directory.Build.props') -Raw)).Project.PropertyGroup.Version
 $required = [ordered]@{
-    Worker = 'Applications\Worker\Cerebral.Worker.exe'
-    Configuration = 'Applications\Desktop\Cerebral.Integrator.exe'
-    Cerebral = 'Applications\Desktop\Cerebral.Orchestrator.exe'
+    Worker = 'Cerebral.Worker.exe'
+    Configuration = 'Cerebral.Integrator.exe'
+    Cerebral = 'Cerebral.Orchestrator.exe'
 }
 
 function Get-PeMachine([string]$Path) {
@@ -29,19 +29,10 @@ function Get-PeMachine([string]$Path) {
     } finally { $stream.Dispose() }
 }
 
-$topLevel = @(Get-ChildItem -LiteralPath $root -Force | Select-Object -ExpandProperty Name | Sort-Object)
-if (($topLevel -join '|') -cne 'Applications|Plugins|Resources') {
-    throw "Published program root must contain only Applications, Plugins, and Resources; found: $($topLevel -join ', ')"
+foreach ($legacy in @('Applications','Worker','Integrator','Orchestrator')) {
+    if (Test-Path -LiteralPath (Join-Path $root $legacy)) { throw "Legacy published application directory remains: $legacy" }
 }
-foreach ($legacy in @('Worker','Integrator','Orchestrator','Cerebral.Worker.exe','Cerebral.Integrator.exe','Cerebral.Orchestrator.exe')) {
-    if (Test-Path -LiteralPath (Join-Path $root $legacy)) { throw "Legacy published path remains: $legacy" }
-}
-foreach ($applicationRoot in @('Applications\Worker','Applications\Desktop')) {
-    if (Test-Path -LiteralPath (Join-Path $root "$applicationRoot\Plugins")) {
-        throw "Plug-ins were duplicated inside $applicationRoot instead of the shared Plugins root."
-    }
-}
-foreach ($path in @('Plugins\Service','Plugins\Desktop','Resources\Branding\Cerebral')) {
+foreach ($path in @('Engines\A','Resources\Branding\Cerebral','runtime')) {
     if (-not (Test-Path -LiteralPath (Join-Path $root $path) -PathType Container)) { throw "Shared published path is missing: $path" }
 }
 
@@ -108,12 +99,12 @@ foreach ($application in $required.GetEnumerator()) {
     } finally { $icon.Dispose() }
 }
 
-$embeddedCoreClr = @(Get-ChildItem -LiteralPath (Join-Path $root 'Applications') -Filter 'coreclr.dll' -File -Recurse)
+$embeddedCoreClr = @(Get-ChildItem -LiteralPath $root -Filter 'coreclr.dll' -File -Recurse)
 if ($embeddedCoreClr.Count -ne 0) { throw 'The framework-dependent Windows applications unexpectedly duplicate coreclr.dll.' }
 foreach ($runtime in @{
-    Worker = 'Applications\Worker\Cerebral.Worker.runtimeconfig.json'
-    Configuration = 'Applications\Desktop\Cerebral.Integrator.runtimeconfig.json'
-    Cerebral = 'Applications\Desktop\Cerebral.Orchestrator.runtimeconfig.json'
+    Worker = 'Cerebral.Worker.runtimeconfig.json'
+    Configuration = 'Cerebral.Integrator.runtimeconfig.json'
+    Cerebral = 'Cerebral.Orchestrator.runtimeconfig.json'
 }.GetEnumerator()) {
     $runtimePath = Join-Path $root $runtime.Value
     if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) { throw "Missing framework-dependent runtime contract: $($runtime.Value)" }
@@ -121,8 +112,8 @@ foreach ($runtime in @{
     $frameworks = @($contract.runtimeOptions.frameworks | Select-Object -ExpandProperty name)
     if ($frameworks -notcontains 'Microsoft.NETCore.App') { throw "$($runtime.Key) does not declare the required Microsoft.NETCore.App runtime." }
 }
-$areas = foreach ($relative in @('Applications\Desktop','Applications\Worker','Plugins','Resources')) {
-    $files = @(Get-ChildItem -LiteralPath (Join-Path $root $relative) -File -Recurse)
-    [pscustomobject]@{ Area=$relative; Files=$files.Count; Bytes=[long](($files | Measure-Object Length -Sum).Sum) }
-}
-[pscustomobject]@{ Result='PASS'; Version=$expectedVersion; Icons=$iconRoot; Areas=@($areas) } | ConvertTo-Json -Depth 4
+$files = @(Get-ChildItem -LiteralPath $root -File -Recurse)
+[pscustomobject]@{
+    Result='PASS'; Version=$expectedVersion; Icons=$iconRoot
+    Files=$files.Count; Bytes=[long](($files | Measure-Object Length -Sum).Sum)
+} | ConvertTo-Json -Depth 4

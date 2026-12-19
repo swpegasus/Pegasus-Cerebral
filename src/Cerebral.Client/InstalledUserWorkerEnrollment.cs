@@ -149,7 +149,7 @@ public static class InstalledUserWorkerEnrollment
         }
         var install = ReadPath("InstallDir");
         var registeredData = ReadPath("DataDir");
-        var registeredExecutable = Path.Combine(install, "Applications", "Worker", "Cerebral.Worker.exe");
+        var registeredExecutable = Path.Combine(install, "Cerebral.Worker.exe");
         _ = Prepare(ownerSid, registeredExecutable, registeredData);
         if (!InstalledWorkerBinding.PathEquals(executable, registeredExecutable, false) ||
             !InstalledWorkerBinding.PathEquals(data, registeredData, true))

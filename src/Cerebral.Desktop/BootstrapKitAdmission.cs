@@ -87,14 +87,14 @@ public sealed class BootstrapKitAdmission : IDisposable
                 if (!lease.rows.ContainsKey(name)) throw new InvalidDataException("The signed kit omits a required setup file.");
             if (manifest.Version == 2 && !lease.rows.ContainsKey("Cerebral-Worker-Setup.exe"))
                 throw new InvalidDataException("The signed kit omits the standalone Worker entrypoint.");
-            var modern = lease.rows.ContainsKey("Core/win-x64/Applications/Worker/Cerebral.Worker.exe");
-            var legacy = lease.rows.ContainsKey("win-x64/Applications/Worker/Cerebral.Worker.exe");
+            var modern = lease.rows.ContainsKey("Core/win-x64/Cerebral.Worker.exe");
+            var legacy = lease.rows.ContainsKey("win-x64/Cerebral.Worker.exe");
             if (modern == legacy) throw new InvalidDataException("The signed kit must contain exactly one supported Core layout.");
             lease.corePrefix = modern ? "Core/win-x64/" : "win-x64/";
-            foreach (var role in new[] { ("Desktop", "Orchestrator"), ("Desktop", "Integrator"), ("Worker", "Worker") })
+            foreach (var role in new[] { "Orchestrator", "Integrator", "Worker" })
                 foreach (var extension in new[] { ".exe", ".dll" })
                 {
-                    var relative = "Applications/" + role.Item1 + "/Cerebral." + role.Item2 + extension;
+                    var relative = "Cerebral." + role + extension;
                     if (!lease.rows.TryGetValue(lease.corePrefix + relative, out var row))
                         throw new InvalidDataException("The signed kit omits a required Core entry image.");
                     lease.installedCore.Add(relative, row);
@@ -167,7 +167,7 @@ public sealed class BootstrapKitAdmission : IDisposable
 
     private FileStream RequireDesktopFile(string path, string fileName)
     {
-        if (!rows.TryGetValue(corePrefix + "Applications/Desktop/" + fileName, out var row))
+        if (!rows.TryGetValue(corePrefix + "" + fileName, out var row))
             throw new InvalidDataException("The signed kit does not bind the running desktop cohort.");
         return RequireFileMatches(path, row);
     }

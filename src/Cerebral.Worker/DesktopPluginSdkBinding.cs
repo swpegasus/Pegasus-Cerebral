@@ -20,7 +20,7 @@ internal static class DesktopPluginSdkBinding
 
         if (!installedPipe && !groupedPortable) return null;
         var root = installDirectory ?? InstallationPaths.InstallDirectory;
-        var candidate = Path.GetFullPath(Path.Combine(root, "Applications", "Desktop", AssemblyName));
+        var candidate = Path.GetFullPath(Path.Combine(root, AssemblyName));
         return File.Exists(candidate) ? candidate : null;
     }
 }

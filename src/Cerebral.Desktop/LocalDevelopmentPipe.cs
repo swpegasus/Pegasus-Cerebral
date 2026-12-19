@@ -137,7 +137,7 @@ public static partial class LocalDevelopment
         }
         var root = InstallationPaths.InstallDirectory;
         var workerDirectory = Path.GetDirectoryName(enrollment.WorkerExecutable)!;
-        var desktopSdk = Path.Combine(root, "Applications", "Desktop", DesktopPluginSdkBindingName);
+        var desktopSdk = Path.Combine(root, DesktopPluginSdkBindingName);
         var target = NormalizeAppHostTarget(new AppHostLocalWorkerLaunchTarget(1,
             enrollment.WorkerExecutable, Path.Combine(workerDirectory, "Cerebral.Worker.dll"),
             Path.Combine(workerDirectory, "Engines"), Path.Combine(root, "Plugins", "Service"),

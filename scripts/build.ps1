@@ -619,7 +619,7 @@ function Publish-ConversationCompanion([string]$ArtifactsRoot, [string]$WorkerSt
     }
     $binRoot = Join-Path $ArtifactsRoot 'bin\Cerebral.Conversation'
     Require-CompanionDirectory $binRoot
-    $publishedPath = Join-Path $WorkerStage 'Applications\Worker\Cerebral.Conversation.dll'
+    $publishedPath = Join-Path $WorkerStage 'Cerebral.Conversation.dll'
     $manifestPath = Join-Path $ProjectRoot 'src\Cerebral.Conversation\service-plugin.json'
     $opened = [Collections.Generic.List[IO.FileStream]]::new()
     $primary = $null
@@ -838,13 +838,12 @@ if (-not $SkipPublish) {
                     if (Test-Path -LiteralPath $leak) { Remove-Item -LiteralPath $leak -Recurse -Force }
                 }
             }
-            $applicationDestination = if ($app -eq 'Worker') { Join-Path $windowsStage 'Applications\Worker' } else { Join-Path $windowsStage 'Applications\Desktop' }
             if ($app -eq 'Worker') {
-                $null = Invoke-HostSqlitePackagingCopy -Source $applicationStage -Destination $applicationDestination -Copy {
-                    Merge-PublishedApplication $applicationStage $applicationDestination $windowsStage
+                $null = Invoke-HostSqlitePackagingCopy -Source $applicationStage -Destination $windowsStage -Copy {
+                    Merge-PublishedApplication $applicationStage $windowsStage $windowsStage
                 }
             } else {
-                Merge-PublishedApplication $applicationStage $applicationDestination $windowsStage
+                Merge-PublishedApplication $applicationStage $windowsStage $windowsStage
             }
         }
         # Keep the reusable brand package beside the installed applications as one
@@ -861,16 +860,16 @@ if (-not $SkipPublish) {
         Copy-Item -LiteralPath $brandingSource -Destination $brandingDestination -Recurse
         Assert-CorePluginIsolation $windowsStage
         foreach ($pluginOwned in @('.playwright','playwright.ps1')) {
-            if (Test-Path -LiteralPath (Join-Path $windowsStage "Applications\Worker\$pluginOwned")) {
+            if (Test-Path -LiteralPath (Join-Path $windowsStage "$pluginOwned")) {
                 throw "Browser plugin payload escaped its isolated directory: $pluginOwned"
             }
         }
-        Copy-LlamaRuntime $LlamaRuntimeDirectory (Join-Path $windowsStage 'Applications\Worker\runtime')
+        Copy-LlamaRuntime $LlamaRuntimeDirectory (Join-Path $windowsStage 'runtime')
         if ($conversationCompanionSelected) {
             Publish-ConversationCompanion -ArtifactsRoot $publishArtifacts -WorkerStage $windowsStage `
                 -DestinationRoot $ConversationCompanionRoot -ProjectRoot $projectRoot
         }
-        Assert-HostSqlitePackagingRoot (Join-Path $windowsStage 'Applications\Worker')
+        Assert-HostSqlitePackagingRoot $windowsStage
         $windowsOutput = Join-Path $deployRoot 'win-x64'
         $previousWindows = Join-Path $publicationStage 'previous'
         $publicationRecoveryRequired = $true
@@ -879,7 +878,7 @@ if (-not $SkipPublish) {
         }
         try {
             Move-Item -LiteralPath $windowsStage -Destination $windowsOutput
-            Assert-HostSqlitePackagingRoot (Join-Path $windowsOutput 'Applications\Worker')
+            Assert-HostSqlitePackagingRoot $windowsOutput
             $publicationRecoveryRequired = $false
         } catch {
             $publicationError = $_
@@ -946,7 +945,7 @@ if (-not $SkipPublish) {
         }
     }
 }
-Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'win-x64\Applications\Worker')
+Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'win-x64')
 if (-not $DesktopOnly) { Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'Workers\win-x64') }
 Invoke-WindowsSigning (Join-Path $deployRoot 'win-x64') $SigningScope
 foreach ($rid in $(if ($DesktopOnly) { @() } else { @('win-x64','win-arm64') })) {
@@ -963,12 +962,11 @@ foreach ($rid in $(if ($DesktopOnly) { @() } else { @('win-x64','win-arm64') }))
         )
     }
 }
-Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'win-x64\Applications\Worker')
+Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'win-x64')
 if (-not $DesktopOnly) { Assert-HostSqlitePackagingRoot (Join-Path $deployRoot 'Workers\win-x64') }
 if (-not $Installer) { return }
 foreach ($app in @('Worker','Integrator','Orchestrator')) {
-    $group = if ($app -eq 'Worker') { 'Worker' } else { 'Desktop' }
-    if (-not (Test-Path -LiteralPath (Join-Path $deployRoot "win-x64\Applications\$group\Cerebral.$app.exe"))) { throw "Missing $app publish output. Run build.ps1 without -SkipPublish." }
+    if (-not (Test-Path -LiteralPath (Join-Path $deployRoot "win-x64\Cerebral.$app.exe"))) { throw "Missing $app publish output. Run build.ps1 without -SkipPublish." }
 }
 
 $cortexCompanion = Join-Path $deployRoot 'Pegasus-Cortex-Setup'

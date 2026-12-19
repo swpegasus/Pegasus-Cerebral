@@ -155,16 +155,16 @@ function Invoke-PublicationCase([string]$Kind, [string]$Mode, [string]$Target = 
     $newFiles = [ordered]@{}
     $oldFiles = [ordered]@{}
     if ($Kind -eq 'core') {
-        foreach ($relative in @('Applications\Worker\Cerebral.Worker.exe','Applications\Desktop\Cerebral.Integrator.exe',
-            'Applications\Desktop\Cerebral.Orchestrator.exe','Resources\Branding\Cerebral\brand.ini','z-file.txt')) {
+        foreach ($relative in @('Cerebral.Worker.exe','Cerebral.Integrator.exe',
+            'Cerebral.Orchestrator.exe','Resources\Branding\Cerebral\brand.ini','z-file.txt')) {
             $newFiles[$relative] = 'new-' + $relative
             $oldFiles[$relative] = 'old-' + $relative
         }
-        $oldFiles['Applications\Worker\retired.txt'] = 'retired'
+        $oldFiles['Resources\Branding\Cerebral\retired.txt'] = 'retired'
         $oldFiles['Worker\legacy.txt'] = 'legacy'
         $targetRelative = switch ($Target) { 'file' { 'z-file.txt' } 'legacy' { 'Worker' } default { 'Resources' } }
         $targetMarker = switch ($Target) { 'file' { 'z-file.txt' } 'legacy' { 'Worker\legacy.txt' } default { 'Resources\Branding\Cerebral\brand.ini' } }
-        $earlierMarker = 'Applications\Worker\Cerebral.Worker.exe'
+        $earlierMarker = 'Cerebral.Worker.exe'
     }
     else {
         foreach ($relative in @('Plugins\Service\fixture.plugin\marker.txt','Plugins\Desktop\fixture.plugin\marker.txt')) {
@@ -187,8 +187,8 @@ function Invoke-PublicationCase([string]$Kind, [string]$Mode, [string]$Target = 
     Write-FixtureFile (Join-Path $destination 'Data\unrelated.txt') 'unrelated-user-data'
     Write-FixtureFile (Join-Path $destination 'installation.ini') 'installer-owned'
     if ($Kind -eq 'core') {
-        $sourceEngines = Join-Path $source 'Applications\Worker\Engines'
-        $destinationEngines = Join-Path $destination 'Applications\Worker\Engines'
+        $sourceEngines = Join-Path $source 'Engines'
+        $destinationEngines = Join-Path $destination 'Engines'
         Write-FixtureEngine $sourceEngines 'A' 'bundled-source-A'
         if (-not $Fresh) {
             Write-FixtureEngine $destinationEngines 'A' 'owner-custom-A'
@@ -339,13 +339,13 @@ function Invoke-EngineRejectionCase([string]$Fault) {
     $source = Join-Path $caseRoot 'source'
     $destination = Join-Path $caseRoot 'destination'
     $receipt = Join-Path $caseRoot 'receipt.json'
-    foreach ($relative in @('Applications\Worker\Cerebral.Worker.exe','Applications\Desktop\Cerebral.Integrator.exe',
-        'Applications\Desktop\Cerebral.Orchestrator.exe','Resources\Branding\Cerebral\brand.ini')) {
+    foreach ($relative in @('Cerebral.Worker.exe','Cerebral.Integrator.exe',
+        'Cerebral.Orchestrator.exe','Resources\Branding\Cerebral\brand.ini')) {
         Write-FixtureFile (Join-Path $source $relative) 'new-core'
         Write-FixtureFile (Join-Path $destination $relative) 'old-core'
     }
-    $sourceEngines = Join-Path $source 'Applications\Worker\Engines'
-    $engines = Join-Path $destination 'Applications\Worker\Engines'
+    $sourceEngines = Join-Path $source 'Engines'
+    $engines = Join-Path $destination 'Engines'
     Write-FixtureEngine $sourceEngines 'A' 'bundled-source-A'
     if ($Fault -ne 'MissingFreshEngine') {
         Write-FixtureEngine $engines 'A' 'owner-custom-A'

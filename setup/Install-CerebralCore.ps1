@@ -48,6 +48,10 @@ if (-not (Test-Path -LiteralPath $SourceRoot -PathType Container)) {
 if ($SourceRoot.TrimEnd('\') -eq $DestinationRoot.TrimEnd('\')) {
     throw 'The Cerebral core source and destination must be different directories.'
 }
+if ((Test-Path -LiteralPath (Join-Path $SourceRoot 'Applications')) -or
+    (Test-Path -LiteralPath (Join-Path $DestinationRoot 'Applications'))) {
+    throw 'The Cerebral core package requires a product-root application layout.'
+}
 
 function Get-EngineTreeSnapshot([string]$Root) {
     $resolved = [IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
@@ -125,8 +129,8 @@ function Assert-EngineTreeSnapshot($Expected, $Actual, [string]$Context) {
 
 $applications = @('Worker', 'Integrator', 'Orchestrator')
 foreach ($application in $applications) {
-    $group = if ($application -eq 'Worker') { 'Worker' } else { 'Desktop' }
-    $executable = Join-Path $SourceRoot "Applications\$group\Cerebral.$application.exe"
+
+    $executable = Join-Path $SourceRoot "Cerebral.$application.exe"
     if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
         throw "The Cerebral core payload is incomplete: $executable"
     }
@@ -138,14 +142,14 @@ if (-not (Test-Path -LiteralPath $brandingManifest -PathType Leaf)) {
 
 # Core replacement carries the exact existing engine component forward. A
 # deliberate engine update must use its own lifecycle, independently of core files.
-$sourceEngineRoot = Join-Path $SourceRoot 'Applications\Worker\Engines'
-$existingEngineRoot = Join-Path $DestinationRoot 'Applications\Worker\Engines'
+$sourceEngineRoot = Join-Path $SourceRoot 'Engines'
+$existingEngineRoot = Join-Path $DestinationRoot 'Engines'
 $sourceEngineSnapshot = Get-EngineTreeSnapshot $sourceEngineRoot
 $existingEngineSnapshot = Get-EngineTreeSnapshot $existingEngineRoot
 if ($null -eq $existingEngineSnapshot -and $null -eq $sourceEngineSnapshot) {
     throw 'The fresh core payload is missing its default engine package.'
 }
-$validationWorker = Join-Path $SourceRoot 'Applications\Worker\Cerebral.Worker.exe'
+$validationWorker = Join-Path $SourceRoot 'Cerebral.Worker.exe'
 $sourceEnginePackages = if ($null -ne $sourceEngineSnapshot) { Get-ValidatedEnginePackages $validationWorker $sourceEngineRoot } else { $null }
 if ($null -ne $existingEngineSnapshot) {
     Get-ValidatedEnginePackages $validationWorker $existingEngineRoot | Out-Null
@@ -184,20 +188,20 @@ try {
         Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $stagePayload $entry.Name) -Recurse
     }
     foreach ($application in $applications) {
-        $group = if ($application -eq 'Worker') { 'Worker' } else { 'Desktop' }
-        if (-not (Test-Path -LiteralPath (Join-Path $stagePayload "Applications\$group\Cerebral.$application.exe") -PathType Leaf)) {
+
+        if (-not (Test-Path -LiteralPath (Join-Path $stagePayload "Cerebral.$application.exe") -PathType Leaf)) {
             throw "The staged Cerebral $application payload is incomplete."
         }
     }
 
-    $stagedEngineRoot = Join-Path $stagePayload 'Applications\Worker\Engines'
+    $stagedEngineRoot = Join-Path $stagePayload 'Engines'
     if ($null -ne $existingEngineSnapshot) {
         # Validate and hash before removing the bundled seed from task-owned staging.
         if (Test-Path -LiteralPath $stagedEngineRoot) {
             Get-EngineTreeSnapshot $stagedEngineRoot | Out-Null
             Remove-Item -LiteralPath $stagedEngineRoot -Recurse -Force
         }
-        Copy-Item -LiteralPath $existingEngineRoot -Destination (Join-Path $stagePayload 'Applications\Worker') -Recurse
+        Copy-Item -LiteralPath $existingEngineRoot -Destination $stagePayload -Recurse
         Assert-EngineTreeSnapshot $existingEngineSnapshot (Get-EngineTreeSnapshot $stagedEngineRoot) 'staging'
         Assert-EngineTreeSnapshot $existingEngineSnapshot (Get-EngineTreeSnapshot $existingEngineRoot) 'pre-publication validation'
     }
@@ -205,7 +209,7 @@ try {
         Assert-EngineTreeSnapshot $sourceEngineSnapshot (Get-EngineTreeSnapshot $stagedEngineRoot) 'fresh staging'
     }
 
-    Get-ValidatedEnginePackages (Join-Path $stagePayload 'Applications\Worker\Cerebral.Worker.exe') $stagedEngineRoot | Out-Null
+    Get-ValidatedEnginePackages (Join-Path $stagePayload 'Cerebral.Worker.exe') $stagedEngineRoot | Out-Null
 
     # Move legacy isolated application directories out of the active program root.
     # They are restored on failure and permanently removed only after the grouped

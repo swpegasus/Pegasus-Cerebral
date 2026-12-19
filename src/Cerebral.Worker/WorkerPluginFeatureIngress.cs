@@ -36,7 +36,7 @@ internal static class WorkerPluginFeatureIngress
         var candidates = new[]
         {
             Path.Combine(AppContext.BaseDirectory, "Cerebral.Orchestrator.exe"),
-            Path.Combine(InstallationPaths.InstallDirectory, "Applications", "Desktop", "Cerebral.Orchestrator.exe"),
+            Path.Combine(InstallationPaths.InstallDirectory, "Cerebral.Orchestrator.exe"),
             Path.Combine(InstallationPaths.InstallDirectory, "Orchestrator", "Cerebral.Orchestrator.exe")
         };
         if (!candidates.Any(path => Path.GetFullPath(path).Equals(peer.Executable, StringComparison.OrdinalIgnoreCase)))

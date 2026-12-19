@@ -37,7 +37,7 @@ public static class WindowsUserLaunch
         if (values.GetValueOrDefault("Product") != "PegasusCerebral" || values.GetValueOrDefault("Portable") != "0" ||
             values.GetValueOrDefault("Version") != expectedVersion)
             throw new InvalidDataException("Open Configuration from a matching completed Cerebral service installation.");
-        var directory = InstalledCortexDiscovery.ValidateLocalDirectory(Path.Combine(install, "Applications", "Desktop"));
+        var directory = InstalledCortexDiscovery.ValidateLocalDirectory(install);
         var executable = Path.Combine(directory, "Cerebral.Integrator.exe");
         var assemblyPath = Path.Combine(directory, "Cerebral.Integrator.dll");
         RequirePlainFile(executable); RequirePlainFile(assemblyPath);

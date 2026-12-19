@@ -196,7 +196,7 @@ Page custom ProjectsPageCreate ProjectsPageLeave
 Page custom ModelsPageCreate ModelsPageLeave
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW InstallFilesPageShown
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Cerebral.Integrator.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Open Pegasus Cerebral Configuration"
 !define MUI_FINISHPAGE_RUN_FUNCTION OpenConfigurationAfterInstall
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW ConfigureFinishPage
@@ -558,7 +558,7 @@ Function OpenConfigurationAfterInstall
     Goto done_open_configuration
   ${EndIf}
   # nsExec /TIMEOUT kills an output-idle child; mutating helpers must exit naturally.
-  nsExec::ExecToStack '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage launch-configuration --directory "$INSTDIR"'
+  nsExec::ExecToStack '"$INSTDIR\Cerebral.Worker.exe" manage launch-configuration --directory "$INSTDIR"'
   Pop $0
   Pop $1
   ${If} $0 != 0
@@ -794,12 +794,12 @@ Function .onInit
   # Keep the signed bootstrap small. Core application files remain in one adjacent,
   # uncompressed payload so setup can validate paths before replacing installed files.
   StrCpy $CorePayloadDirectory "$KitSourceRoot\Core\win-x64"
-  StrCpy $CoreWorkerPath "$CorePayloadDirectory\Applications\Worker\Cerebral.Worker.exe"
+  StrCpy $CoreWorkerPath "$CorePayloadDirectory\Cerebral.Worker.exe"
   IfFileExists "$CoreWorkerPath" core_payload_ready 0
     # Developer build output keeps the same payload at deploy\win-x64. Released kits
     # always use Core\win-x64.
     StrCpy $CorePayloadDirectory "$KitSourceRoot\win-x64"
-    StrCpy $CoreWorkerPath "$CorePayloadDirectory\Applications\Worker\Cerebral.Worker.exe"
+    StrCpy $CoreWorkerPath "$CorePayloadDirectory\Cerebral.Worker.exe"
   core_payload_ready:
   IfFileExists "$CoreWorkerPath" +4 0
     MessageBox MB_ICONSTOP "The adjacent Cerebral core payload is missing. Keep the Core folder beside Cerebral-Setup.exe." /SD IDOK
@@ -1787,6 +1787,10 @@ FunctionEnd
 
 Section "-Pegasus Cerebral core" Main
   SectionIn RO
+  IfFileExists "$INSTDIR\Applications\*" 0 root_layout_ready
+    SetErrorLevel 1
+    Abort "This package installs the new Cerebral file layout. Select a clean program folder."
+  root_layout_ready:
   StrCpy $EarlyGateDiagnosticsStarted 1
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "starting"
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "SkipCortexInstall" "$SkipCortexInstallRequested"
@@ -1843,8 +1847,10 @@ Section "-Pegasus Cerebral core" Main
   IfFileExists "$INSTDIR\Worker\*" occupied_install
   IfFileExists "$INSTDIR\Integrator\*" occupied_install
   IfFileExists "$INSTDIR\Orchestrator\*" occupied_install
-  IfFileExists "$INSTDIR\Applications\*" occupied_install
-  IfFileExists "$INSTDIR\Cerebral.Worker.exe" occupied_install known_install
+  IfFileExists "$INSTDIR\Cerebral.Worker.exe" occupied_install
+  IfFileExists "$INSTDIR\Cerebral.Integrator.exe" occupied_install
+  IfFileExists "$INSTDIR\Cerebral.Orchestrator.exe" occupied_install
+  Goto known_install
   occupied_install:
     SetErrorLevel 1
     Abort "The selected directory contains unrecognized application folders. Choose an empty product directory."
@@ -1866,7 +1872,7 @@ Section "-Pegasus Cerebral core" Main
     IfFileExists "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" +3 0
       SetErrorLevel 1
       Abort "The resident desktop setup helper is missing. Keep the complete signed Support folder beside Setup."
-    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -PreflightOnly -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$INSTDIR" -WorkerPath "$INSTDIR\Applications\Worker\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-resident-preflight.json"'
+    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -PreflightOnly -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$INSTDIR" -WorkerPath "$INSTDIR\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-resident-preflight.json"'
     Pop $0
     ${If} $0 != 0
       MessageBox MB_ICONSTOP "Close Cerebral and Configuration normally, and explicitly stop any legacy Cerebral service before Setup. No process or service was stopped; no core files were replaced." /SD IDOK
@@ -1958,7 +1964,7 @@ Section "-Pegasus Cerebral core" Main
   ${Else}
     CreateDirectory "$StateDir"
     ${If} $ExistingLayout == 0
-      nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage prepare-user-data --directory "$UserDataDir"'
+      nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage prepare-user-data --directory "$UserDataDir"'
       Pop $0
       ${If} $0 != 0
         SetErrorLevel 1
@@ -1976,14 +1982,14 @@ Section "-Pegasus Cerebral core" Main
       Abort "The resident desktop installer helper is missing. Keep the complete Support folder beside Cerebral-Setup.exe."
     # The helper retains the original registration child through terminal outcome.
     # Do not let an outer inactivity timeout release it while ACL/SCM/binding work is live.
-    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$INSTDIR" -WorkerPath "$INSTDIR\Applications\Worker\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-user-worker.json"'
+    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$INSTDIR" -WorkerPath "$INSTDIR\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-user-worker.json"'
     Pop $0
     ${If} $0 != 0
       SetErrorLevel 1
       Abort "Protected resident enrollment was not confirmed. Review its original child outcome before another attempt. No service was configured or started; program files and data remain available."
     ${EndIf}
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "resident-enrolled-not-started"
-    nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage set-project-path --resident-owner confirmed --data "$StateDir" --directory "$INSTDIR" --projects "$ProjectsDir" --models "$ModelsDir" --tools "$ToolsDir" --shared "$SharedDir"'
+    nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage set-project-path --resident-owner confirmed --data "$StateDir" --directory "$INSTDIR" --projects "$ProjectsDir" --models "$ModelsDir" --tools "$ToolsDir" --shared "$SharedDir"'
     Pop $0
     ${If} $0 != 0
       SetErrorLevel 1
@@ -2053,30 +2059,30 @@ Section "-Pegasus Cerebral core" Main
     Delete "$SMPROGRAMS\Pegasus Cerebral\Orchestrator.lnk"
     Delete "$SMPROGRAMS\Pegasus Cerebral\Pegasus Cerebral Configuration.lnk"
     Delete "$SMPROGRAMS\Pegasus Cerebral\Pegasus Cerebral.lnk"
-    CreateShortcut "$SMPROGRAMS\Pegasus Cerebral\Pegasus Cerebral Configuration.lnk" "$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" "" "$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" 0
-    CreateShortcut "$SMPROGRAMS\Pegasus Cerebral\Pegasus Cerebral.lnk" "$INSTDIR\Applications\Desktop\Cerebral.Orchestrator.exe" "" "$INSTDIR\Applications\Desktop\Cerebral.Orchestrator.exe" 0
+    CreateShortcut "$SMPROGRAMS\Pegasus Cerebral\Pegasus Cerebral Configuration.lnk" "$INSTDIR\Cerebral.Integrator.exe" "" "$INSTDIR\Cerebral.Integrator.exe" 0
+    CreateShortcut "$SMPROGRAMS\Pegasus Cerebral\Pegasus Cerebral.lnk" "$INSTDIR\Cerebral.Orchestrator.exe" "" "$INSTDIR\Cerebral.Orchestrator.exe" 0
     WriteRegStr HKLM "Software\Classes\.CerebralPlugin" "" "Pegasus.Cerebral.PluginPackage"
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage" "" "Pegasus Cerebral plugin package"
-    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage\DefaultIcon" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe",0'
-    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage\shell\open\command" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" --import-plugin "%1"'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage\DefaultIcon" "" '"$INSTDIR\Cerebral.Integrator.exe",0'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage\shell\open\command" "" '"$INSTDIR\Cerebral.Integrator.exe" --import-plugin "%1"'
     WriteRegStr HKLM "Software\Classes\.CerebralFeature" "" "Pegasus.Cerebral.FeaturePackage"
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage" "" "Pegasus Cerebral component package"
-    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage\DefaultIcon" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe",0'
-    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage\shell\open\command" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" --import-feature "%1"'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage\DefaultIcon" "" '"$INSTDIR\Cerebral.Integrator.exe",0'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage\shell\open\command" "" '"$INSTDIR\Cerebral.Integrator.exe" --import-feature "%1"'
     WriteRegStr HKLM "Software\Classes\.CerebralLLM" "" "Pegasus.Cerebral.ModelPackage"
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.ModelPackage" "" "Pegasus Cerebral model package"
-    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.ModelPackage\DefaultIcon" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe",0'
-    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.ModelPackage\shell\open\command" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" --import-model "%1"'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.ModelPackage\DefaultIcon" "" '"$INSTDIR\Cerebral.Integrator.exe",0'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.ModelPackage\shell\open\command" "" '"$INSTDIR\Cerebral.Integrator.exe" --import-model "%1"'
     WriteRegStr HKLM "Software\Classes\.CerebralWorker" "" "Pegasus.Cerebral.WorkerInvitation"
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.WorkerInvitation" "" "Pegasus Cerebral Worker invitation"
-    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.WorkerInvitation\DefaultIcon" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe",0'
-    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.WorkerInvitation\shell\open\command" "" '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" --import-worker "%1"'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.WorkerInvitation\DefaultIcon" "" '"$INSTDIR\Cerebral.Integrator.exe",0'
+    WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.WorkerInvitation\shell\open\command" "" '"$INSTDIR\Cerebral.Integrator.exe" --import-worker "%1"'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PegasusCerebralConfiguration"
     ${If} $DesktopShortcuts == 1
       Delete "$DESKTOP\Pegasus Cerebral Configuration.lnk"
       Delete "$DESKTOP\Pegasus Cerebral.lnk"
-      CreateShortcut "$DESKTOP\Pegasus Cerebral Configuration.lnk" "$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" "" "$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" 0
-      CreateShortcut "$DESKTOP\Pegasus Cerebral.lnk" "$INSTDIR\Applications\Desktop\Cerebral.Orchestrator.exe" "" "$INSTDIR\Applications\Desktop\Cerebral.Orchestrator.exe" 0
+      CreateShortcut "$DESKTOP\Pegasus Cerebral Configuration.lnk" "$INSTDIR\Cerebral.Integrator.exe" "" "$INSTDIR\Cerebral.Integrator.exe" 0
+      CreateShortcut "$DESKTOP\Pegasus Cerebral.lnk" "$INSTDIR\Cerebral.Orchestrator.exe" "" "$INSTDIR\Cerebral.Orchestrator.exe" 0
       WriteINIStr "$INSTDIR\installation.ini" "Cerebral" "DesktopShortcuts" "1"
     ${EndIf}
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
@@ -2370,7 +2376,7 @@ FunctionEnd
 
 Section "Uninstall"
   ${If} $Portable != 1
-    nsExec::ExecToLog '"$INSTDIR\Applications\Worker\Cerebral.Worker.exe" manage remove-service'
+    nsExec::ExecToLog '"$INSTDIR\Cerebral.Worker.exe" manage remove-service'
     Pop $0
     ${If} $0 != 0
       SetErrorLevel 1
@@ -2386,7 +2392,7 @@ Section "Uninstall"
     ${EndIf}
     DeleteRegKey HKLM "Software\Classes\Pegasus.Cerebral.PluginPackage"
     ReadRegStr $0 HKLM "Software\Classes\Pegasus.Cerebral.FeaturePackage\shell\open\command" ""
-    ${If} $0 == '"$INSTDIR\Applications\Desktop\Cerebral.Integrator.exe" --import-feature "%1"'
+    ${If} $0 == '"$INSTDIR\Cerebral.Integrator.exe" --import-feature "%1"'
       ReadRegStr $0 HKLM "Software\Classes\.CerebralFeature" ""
       ${If} $0 == "Pegasus.Cerebral.FeaturePackage"
         DeleteRegKey HKLM "Software\Classes\.CerebralFeature"

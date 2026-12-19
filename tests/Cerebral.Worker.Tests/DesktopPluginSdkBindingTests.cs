@@ -23,7 +23,7 @@ internal static class DesktopPluginSdkBindingTests
     public static void Run(string root, Action<bool, string> check)
     {
         var install = Path.Combine(root, "installed-desktop-sdk-binding");
-        var desktop = Path.Combine(install, "Applications", "Desktop");
+        var desktop = install;
         Directory.CreateDirectory(desktop);
         var sdk = Path.Combine(desktop, DesktopPluginSdkBinding.AssemblyName);
 

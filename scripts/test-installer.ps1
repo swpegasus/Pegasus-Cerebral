@@ -9,7 +9,7 @@ if (Test-Path -LiteralPath $testRoot) { throw "Test folder already exists: $test
 
 # Keep the dependency check read-only; no fixture registration or live Cortex writes.
 function Get-CortexSnapshot {
-    $probe = [Diagnostics.ProcessStartInfo]::new((Join-Path $projectRoot 'deploy\win-x64\Applications\Worker\Cerebral.Worker.exe'))
+    $probe = [Diagnostics.ProcessStartInfo]::new((Join-Path $projectRoot 'deploy\win-x64\Cerebral.Worker.exe'))
     $probe.UseShellExecute = $false
     $probe.CreateNoWindow = $true
     $probe.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
@@ -77,7 +77,7 @@ function Invoke-Setup([string]$Executable, [string]$Arguments) {
     $process.ExitCode
 }
 if ((Invoke-Setup $setup "/S /PORTABLE /D=$install") -ne 0) { throw 'Portable installation failed.' }
-$dll = Join-Path $install 'Applications\Worker\Cerebral.Core.dll'
+$dll = Join-Path $install 'Cerebral.Core.dll'
 if (-not (Test-Path -LiteralPath $dll)) { throw 'Installer did not use the explicit test destination.' }
 $data = Join-Path $testRoot 'data'
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -85,7 +85,7 @@ $listener.Start()
 $port = $listener.LocalEndpoint.Port
 $listener.Stop()
 $url = "http://127.0.0.1:$port"
-$worker = Join-Path $install 'Applications\Worker\Cerebral.Worker.exe'
+$worker = Join-Path $install 'Cerebral.Worker.exe'
 $pathsStart = [Diagnostics.ProcessStartInfo]::new($worker)
 $pathsStart.UseShellExecute = $false
 $pathsStart.CreateNoWindow = $true
@@ -168,7 +168,7 @@ try {
     if (-not $running.HasExited) { $running.Kill($true); $running.WaitForExit() }
     $running.Dispose()
 }
-$expected = [IO.File]::ReadAllBytes((Join-Path $projectRoot 'deploy\win-x64\Applications\Worker\Cerebral.Core.dll'))
+$expected = [IO.File]::ReadAllBytes((Join-Path $projectRoot 'deploy\win-x64\Cerebral.Core.dll'))
 [IO.File]::WriteAllText($dll, 'test-owned stale file')
 if ((Invoke-Setup $setup "/S /PORTABLE /D=$install") -ne 0) { throw 'Portable update failed.' }
 if (-not [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals([IO.File]::ReadAllBytes($dll), $expected)) { throw 'Update did not replace the stale file.' }
@@ -181,7 +181,7 @@ if (-not (Test-Path -LiteralPath $state)) { throw 'Installer modified applicatio
 # _?= runs NSIS uninstall in-place so the test can observe its actual completion.
 $uninstaller = Join-Path $install 'Uninstall.exe'
 if ((Invoke-Setup $uninstaller "/S _?=$install") -ne 0) { throw 'Portable uninstall failed.' }
-if (Test-Path -LiteralPath (Join-Path $install 'Applications\Worker\Cerebral.Worker.exe')) { throw 'Uninstall left the Worker executable.' }
+if (Test-Path -LiteralPath (Join-Path $install 'Cerebral.Worker.exe')) { throw 'Uninstall left the Worker executable.' }
 if (-not (Test-Path -LiteralPath $state)) { throw 'Uninstall removed unrelated data.' }
 $cortexAfter = Get-CortexSnapshot
 if ($cortexAfter -cne $cortexBefore) { throw 'Cortex registration or checked product files changed during the portable test. Inspect concurrent Cortex updates before attributing the change.' }

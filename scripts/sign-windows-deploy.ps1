@@ -54,11 +54,11 @@ foreach ($relative in $AdditionalOwnedFile) {
 $requiredPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $requiredRelatives = if ($Scope -eq 'Pipe') {
     @(
-        'Applications\Worker\Cerebral.Worker.exe'
-        'Applications\Worker\Cerebral.Worker.dll'
-        'Applications\Worker\Cerebral.Tools.dll'
-        'Applications\Worker\Cerebral.Client.dll'
-        'Applications\Worker\Cerebral.Core.dll'
+        'Cerebral.Worker.exe'
+        'Cerebral.Worker.dll'
+        'Cerebral.Tools.dll'
+        'Cerebral.Client.dll'
+        'Cerebral.Core.dll'
     )
 } else {
     @()
@@ -133,12 +133,12 @@ if ($invalidOwned.Count -ne 0) {
 
 $ownedApplications = if ($Scope -eq 'Release') {
     @(
-        (Join-Path $root 'Applications\Worker\Cerebral.Worker.exe')
-        (Join-Path $root 'Applications\Desktop\Cerebral.Integrator.exe')
-        (Join-Path $root 'Applications\Desktop\Cerebral.Orchestrator.exe')
+        (Join-Path $root 'Cerebral.Worker.exe')
+        (Join-Path $root 'Cerebral.Integrator.exe')
+        (Join-Path $root 'Cerebral.Orchestrator.exe')
     )
 } elseif ($Scope -eq 'Pipe') {
-    @((Join-Path $root 'Applications\Worker\Cerebral.Worker.exe'))
+    @((Join-Path $root 'Cerebral.Worker.exe'))
 } else {
     @()
 }

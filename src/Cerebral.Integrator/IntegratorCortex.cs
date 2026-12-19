@@ -250,7 +250,7 @@ public sealed partial class IntegratorWindow
         var workerPath = ManagementProcess.WorkerPath;
         if (instance.Portable)
         {
-            var expectedWorker = Path.Combine(instance.InstallDirectory, "Applications", "Worker", "Cerebral.Worker.exe");
+            var expectedWorker = Path.Combine(instance.InstallDirectory, "Cerebral.Worker.exe");
             if (!PortablePackageAdmission.IsValidatedAt(instance.InstallDirectory) ||
                 !workerPath.Equals(expectedWorker, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Cortex enrollment requires the verified current portable package and its exact Worker executable.");

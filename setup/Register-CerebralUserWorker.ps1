@@ -136,7 +136,7 @@ try {
         if ($directory -eq [IO.Path]::GetPathRoot($directory)) { throw 'Cerebral data paths must be product-specific directories.' }
         if ([IO.File]::Exists($directory) -or (-not $PreflightOnly -and -not [IO.Directory]::Exists($directory))) { throw 'Prepare the registered Cerebral data roots before resident setup.' }
     }
-    if (-not $WorkerPath.Equals((Join-Path $InstallDirectory 'Applications\Worker\Cerebral.Worker.exe'), [StringComparison]::OrdinalIgnoreCase)) {
+    if (-not $WorkerPath.Equals((Join-Path $InstallDirectory 'Cerebral.Worker.exe'), [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Resident setup requires the exact grouped Worker beneath the selected installation.'
     }
 

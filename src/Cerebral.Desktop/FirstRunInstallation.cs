@@ -92,7 +92,7 @@ public static class FirstRunInstallation
             registration.UserDataDirectory is null || resident is null)
             throw new InvalidDataException("The installation paths and resident Worker enrollment are not both complete.");
         resident.Validate();
-        var worker = Path.Combine(registration.InstallDirectory, "Applications", "Worker", "Cerebral.Worker.exe");
+        var worker = Path.Combine(registration.InstallDirectory, "Cerebral.Worker.exe");
         if (resident.OwnerSid != ownerSid || !Same(resident.WorkerExecutable, worker) || !Same(resident.DataDirectory, registration.DataDirectory))
             throw new InvalidDataException("The resident Worker does not match the reviewed Windows owner and registered program/data folders.");
     }
@@ -245,7 +245,7 @@ public static class FirstRunInstallation
                 if (InstallationPaths.InspectRegistration() != after || InstalledWorkerBindingStore.ReadRegisteredUser() != enrollment)
                     throw new InvalidDataException("Registration changed during setup verification.");
                 ExitCode = 0;
-                var entry = Path.Combine(after.InstallDirectory!, "Applications", "Desktop", "Cerebral." + application + ".exe");
+                var entry = Path.Combine(after.InstallDirectory!, "Cerebral." + application + ".exe");
                 status.Text = "Setup completed and its resident enrollment matches. Close this original copy, then open the installed " +
                     (application == "Integrator" ? "Configuration" : "Cerebral") + " from the Start menu.\n\nInstalled application: " + entry +
                     "\n\nThis copy will not continue against the newly registered data.";

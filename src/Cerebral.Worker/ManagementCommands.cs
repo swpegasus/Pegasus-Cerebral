@@ -756,7 +756,7 @@ public static class ManagementCommands
             AccessKey = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24)),
             ModelDirectory = Path.Combine(data, "models"), ToolsDirectory = Path.Combine(data, "Tools"), SharedDirectory = Path.Combine(data, "Shared")
         };
-        var bundledRuntime = Path.Combine(install, "Applications", "Worker", "runtime",
+        var bundledRuntime = Path.Combine(install, "runtime",
             OperatingSystem.IsWindows() ? "llama-server.exe" : "llama-server");
         if (File.Exists(bundledRuntime) && (string.IsNullOrWhiteSpace(settings.LlamaServerPath) || !File.Exists(settings.LlamaServerPath)))
             settings.LlamaServerPath = bundledRuntime;

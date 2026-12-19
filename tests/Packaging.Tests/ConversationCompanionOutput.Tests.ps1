@@ -76,7 +76,7 @@ try {
     $artifacts = Join-Path $ownedRoot 'artifacts'
     $candidateRoot = Join-Path $artifacts 'bin\Cerebral.Conversation\release_win-x64'
     $workerStage = Join-Path $ownedRoot 'stage'
-    $workerDirectory = Join-Path $workerStage 'Applications\Worker'
+    $workerDirectory = $workerStage
     $manifestDirectory = Join-Path $builderRoot 'src\Cerebral.Conversation'
     [IO.Directory]::CreateDirectory($candidateRoot) | Out-Null
     [IO.Directory]::CreateDirectory($workerDirectory) | Out-Null
@@ -124,7 +124,7 @@ try {
         $positiveArtifacts = Join-Path $ownedRoot 'positive-artifacts'
         $positiveBin = Join-Path $positiveArtifacts 'bin\Cerebral.Conversation\release_win-x64'
         $positiveStage = Join-Path $ownedRoot 'positive-stage'
-        $positiveWorker = Join-Path $positiveStage 'Applications\Worker'
+        $positiveWorker = $positiveStage
         [IO.Directory]::CreateDirectory($positiveBin) | Out-Null
         [IO.Directory]::CreateDirectory($positiveWorker) | Out-Null
         [IO.File]::Copy($sourceDll.FullName,(Join-Path $positiveBin 'Cerebral.Conversation.dll'))

@@ -416,7 +416,7 @@ $featureRoot = Join-Path $DeployRoot 'Features'
 $coreRoot = Join-Path $DeployRoot 'win-x64'
 $cortexRoot = Join-Path $DeployRoot 'Pegasus-Cortex-Setup'
 Initialize-HostSqlitePackagingGate ([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')))
-Assert-HostSqlitePackagingRoot (Join-Path $coreRoot 'Applications\Worker')
+Assert-HostSqlitePackagingRoot $coreRoot
 Assert-HostSqlitePackagingRoot (Join-Path $workerRoot 'win-x64')
 $behaviorPackRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\BehaviorPacks'))
 $PrerequisiteRoot = [IO.Path]::GetFullPath($PrerequisiteRoot)
@@ -451,9 +451,9 @@ foreach ($required in @('linux-arm64\Worker\Cerebral.Worker','linux-arm64\instal
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing optional Linux ARM64 Worker payload: $path" }
 }
 foreach ($application in @(
-    'Applications\Worker\Cerebral.Worker',
-    'Applications\Desktop\Cerebral.Integrator',
-    'Applications\Desktop\Cerebral.Orchestrator'
+    'Cerebral.Worker',
+    'Cerebral.Integrator',
+    'Cerebral.Orchestrator'
 )) {
     foreach ($extension in @('.exe', '.dll')) {
         $relative = $application + $extension
@@ -605,8 +605,8 @@ foreach ($behaviorPack in $behaviorPacks) {
     $copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $behaviorPack.Root -Destination (Join-Path $staging ('BehaviorPacks\' + $behaviorPack.Directory)) -Label ('stage/behavior-pack/' + $behaviorPack.PackId)))
 }
 [IO.Directory]::CreateDirectory((Join-Path $staging 'Core')) | Out-Null
-$copyReceipts.Add((Invoke-HostSqlitePackagingCopy -Source (Join-Path $coreRoot 'Applications\Worker') `
-    -Destination (Join-Path $staging 'Core\win-x64\Applications\Worker') -Copy {
+$copyReceipts.Add((Invoke-HostSqlitePackagingCopy -Source $coreRoot `
+    -Destination (Join-Path $staging 'Core\win-x64') -Copy {
         Copy-CerebralInstallationKitDirectory -Source $coreRoot -Destination (Join-Path $staging 'Core\win-x64') -Label 'stage/core'
     }))
 if ($reusablePayloads.Models -and (New-CerebralHardLinkPayloadClone -Existing (Join-Path $DestinationRoot 'Models') -Destination (Join-Path $staging 'Models'))) {
@@ -618,7 +618,7 @@ $copyReceipts.Add((Invoke-HostSqlitePackagingCopy -Source (Join-Path $workerRoot
     -Destination (Join-Path $staging 'Workers\win-x64') -Copy {
         Copy-CerebralInstallationKitDirectory -Source $workerRoot -Destination (Join-Path $staging 'Workers') -Label 'stage/workers'
     }))
-Assert-HostSqlitePackagingRoot (Join-Path $staging 'Core\win-x64\Applications\Worker')
+Assert-HostSqlitePackagingRoot (Join-Path $staging 'Core\win-x64')
 Assert-HostSqlitePackagingRoot (Join-Path $staging 'Workers\win-x64')
 $copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $cortexRoot -Destination (Join-Path $staging 'Pegasus-Cortex-Setup') -Label 'stage/cortex'))
     [IO.Directory]::CreateDirectory((Join-Path $staging 'Support')) | Out-Null
@@ -711,7 +711,7 @@ try {
         throw 'Detached installation signature changed before publication.'
     }
 } finally { $signatureStream.Dispose() }
-Assert-HostSqlitePackagingRoot (Join-Path $staging 'Core\win-x64\Applications\Worker')
+Assert-HostSqlitePackagingRoot (Join-Path $staging 'Core\win-x64')
 Assert-HostSqlitePackagingRoot (Join-Path $staging 'Workers\win-x64')
 $publish = Invoke-CerebralInstallationKitPublish -StagingRoot $staging -DestinationRoot $DestinationRoot
 

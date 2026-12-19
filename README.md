@@ -30,9 +30,13 @@ deploy/
   Models/
     Pegasus-Cerebral-Starter.CerebralLLM (optional, independently replaceable)
   Pegasus-Cortex-Setup/ (optional complete prerequisite release directory)
-  win-x64/Applications/Worker/ (including runtime/)
-  win-x64/Applications/Desktop/ (shared Integrator and Orchestrator payload)
+  Core/win-x64/Cerebral.Worker.exe
+  Core/win-x64/Cerebral.Integrator.exe
+  Core/win-x64/Cerebral.Orchestrator.exe
+  Core/win-x64/runtime/ (model backend)
 ```
+
+On a clean x64 installation, Setup places the three executables directly under `C:\Program Files\Pegasus\Cerebral` by default. The applications share compatible files in that product folder and use the installed Windows .NET runtime. Use a clean program directory for the new layout.
 
 Install **Pegasus Cortex 1.2026.09.27.09.32.A or later** before installing Cerebral. The Windows installer checks Cortex offline before changing Cerebral's destination, including in portable mode. It requires the compatible product catalog and execution components; a newer catalog selecting older execution binaries is insufficient. If Cortex is missing or incompatible and the complete separately built `Pegasus-Cortex-Setup` release directory is beside Cerebral setup, interactive setup offers to run its original `PegasusCortexInstaller.exe`, waits for its exit code, and then repeats the admission check. When the installed release is too old, the prompt identifies the action as an upgrade; Cortex owns reuse of its registered locations and installed feature selections. The directory retains Cortex's installer contract, detached signed manifest and public trust metadata unchanged. Cerebral does not re-sign, repack, register, repair, modify trust, or silently select Cortex's optional Codex integration. Cortex remains a separate installation. Without the companion, setup stops with an actionable error.
 

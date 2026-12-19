@@ -10,7 +10,7 @@ public static class WindowsStartupRegistration
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
     public static string ExecutablePath => Path.Combine(Cerebral.Core.InstallationPaths.InstallDirectory,
-        "Applications", "Desktop", "Cerebral.Orchestrator.exe");
+        "Cerebral.Orchestrator.exe");
 
     public static string Command => $"\"{ExecutablePath}\" --tray";
 

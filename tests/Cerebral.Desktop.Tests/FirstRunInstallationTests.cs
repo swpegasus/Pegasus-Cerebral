@@ -45,7 +45,7 @@ internal static class FirstRunInstallationTests
             FirstRunInstallation.ExplicitMode(["--check-ui"], false, false) && FirstRunInstallation.ExplicitMode(["--inspect-desktop-instance"], false, false) &&
             !FirstRunInstallation.ExplicitMode([], false, false), "Explicit isolated/diagnostic mode classification changed.");
         var resident = new InstalledUserWorkerBinding(1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", owner,
-            Path.Combine(install, "Applications", "Worker", "Cerebral.Worker.exe"), data);
+            Path.Combine(install, "Cerebral.Worker.exe"), data);
         FirstRunInstallation.RequireCompleted(complete, resident, owner); checks++;
         Reject(() => FirstRunInstallation.RequireCompleted(complete, null, owner), "Path keys alone became complete setup.");
         Reject(() => FirstRunInstallation.RequireCompleted(complete, resident with { DataDirectory = @"C:\OtherData" }, owner), "Different resident data accepted.");
