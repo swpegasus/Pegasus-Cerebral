@@ -27,8 +27,9 @@ Local changes are deliberately bounded:
   role-1 process-name assumptions. The generic readiness/custody wire is retained.
 - Native project gates require a fixed Main/Worker review profile; Main's outer
   is x64, Worker's outer Win32, and both guards remain Win32 Unicode/static CRT.
-  `EnableIncompleteBootstrap=true` remains an explicit review-fixture gate, not
-  an alternate production switch.
+  Review fixtures use `EnableIncompleteBootstrap=true`. The release build
+  requires the generated header digest, verifies both embedded profiles, and
+  checks the signed output against the selected publisher.
 - The two generators accept Cerebral only and add `RenderOnly`. That mode returns
   generation text; the fixed input owner performs create-only writes and retains
   the actual resulting files. The existing resource schema/framing is unchanged.

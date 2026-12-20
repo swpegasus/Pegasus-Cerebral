@@ -76,14 +76,14 @@ try {
             -SigningModule (Join-Path $root 'never-loaded.psm1') -SigningTrustBundleRoot $root `
             -PublisherThumbprint '00112233' | Out-Null
     } catch {
-        if ($_.Exception.Message -cne 'Signed version 2 manifests require qualified native outer entrypoints; the inspector is not available.') { throw }
+        if ($_.Exception.Message -cne 'Signed version 2 manifests require live native Main and Worker inspections.') { throw }
         $refused = $true
     }
     if (-not $refused -or [IO.File]::Exists((Join-Path $signedRoot 'installation-manifest.ps1')) -or
         [IO.File]::Exists((Join-Path $signedRoot 'installation-manifest.p7s'))) {
         throw 'The unqualified signed-v2 route created an envelope or sidecar.'
     }
-    Write-Output 'PASS unsigned v2 ordered entrypoints/inventory, tamper and create-only checks; signed v2 refuses before signer or output effects (prior in-memory CMS positive route is unavailable at current source)'
+    Write-Output 'PASS unsigned v2 ordered entrypoints/inventory, tamper and create-only checks; signed v2 refuses before signer or output effects'
 } finally {
     if (-not $root.StartsWith([IO.Path]::GetTempPath(), [StringComparison]::OrdinalIgnoreCase) -or -not (Split-Path -Leaf $root).StartsWith('cerebral-manifest-fixture-')) { throw 'Unexpected fixture path.' }
     Remove-Item -LiteralPath $root -Recurse -Force

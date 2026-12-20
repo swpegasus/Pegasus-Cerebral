@@ -360,13 +360,20 @@ selection=review-required
 
     $kitBuilderSource = Get-Content -LiteralPath (Join-Path $projectRoot 'scripts\build-installation-kit.ps1') -Raw
     $finalPairBoundary = $kitBuilderSource.IndexOf('function Assert-CerebralFinalNativeOuterPair {',[StringComparison]::Ordinal)
-    $v2Hold = $kitBuilderSource.IndexOf("throw 'The two native outer entrypoints and their embedded bootstrap resources must be qualified before a version 2 installation kit can be staged or signed.'",[StringComparison]::Ordinal)
-    Assert-True ($finalPairBoundary -ge 0 -and $v2Hold -gt $finalPairBoundary -and
+    $pairGate = $kitBuilderSource.IndexOf("throw 'The two native outer entrypoints and their embedded bootstrap resources must be qualified before a version 2 installation kit can be staged or signed.'",[StringComparison]::Ordinal)
+    Assert-True ($finalPairBoundary -ge 0 -and $pairGate -gt $finalPairBoundary -and
+        $kitBuilderSource.Contains('Assert-CerebralFinalNativeOuterPair @pairRequest -WithinHeldPair') -and
+        $kitBuilderSource.Contains('-MainInspection $mainObservation -WorkerInspection $workerObservation') -and
         $kitBuilderSource.Contains('WithPassiveCurrentOuterInspection') -and
         $kitBuilderSource.Contains('The held Main final outer differs from the deploy source.') -and
         $kitBuilderSource.Contains('The held Worker final outer differs from the deploy source.') -and
         $kitBuilderSource.Contains('A staged final outer differs from the held deploy source.')) `
-        'The private final-byte pair boundary or the unchanged public v2 kit hold is missing.'
+        'The two inspected native installers must be bound to the release signature.'
+    $refused = $false
+    try {
+        & (Join-Path $projectRoot 'scripts\build-installation-kit.ps1') -DestinationRoot $unsignedDestination -SigningModule 'absent' -SigningTrustBundleRoot 'absent' -PublisherThumbprint 'absent' | Out-Null
+    } catch { $refused = $_.Exception.Message -like 'The two native outer entrypoints*' }
+    Assert-True ($refused -and -not (Test-Path -LiteralPath $unsignedDestination)) 'Missing native inputs reached staging or signing.'
 
     # Source-only regression checks: the real NSIS compiler and installer are a separate release gate.
     $installerSource = Get-Content -LiteralPath (Join-Path $projectRoot 'setup\Cerebral.nsi') -Raw

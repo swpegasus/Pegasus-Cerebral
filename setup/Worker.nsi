@@ -97,13 +97,79 @@ Function AdmitBootstrapSource
   bootstrap_source_admitted:
 FunctionEnd
 
+Function ResolveWorkerSource
+  ${If} ${IsNativeARM64}
+    StrCpy $WorkerRid "win-arm64"
+    ${If} $ExistingWorkerDir == ""
+      StrCpy $INSTDIR "$PROGRAMFILES64\Pegasus\Cerebral Worker"
+    ${EndIf}
+    StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${ElseIf} ${IsNativeAMD64}
+    StrCpy $WorkerRid "win-x64"
+    ${If} $ExistingWorkerDir == ""
+      StrCpy $INSTDIR "$PROGRAMFILES64\Pegasus\Cerebral Worker"
+    ${EndIf}
+    StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  ${ElseIf} ${IsNativeIA32}
+    MessageBox MB_ICONSTOP "The standalone Worker requires Windows x64 or Windows ARM64. Windows x86 is unsupported." /SD IDOK
+    SetErrorLevel 1603
+    Abort
+  ${Else}
+    MessageBox MB_ICONSTOP "This Worker installer supports Windows x64 and Windows ARM64." /SD IDOK
+    SetErrorLevel 1603
+    Abort
+  ${EndIf}
+  StrCpy $WorkerSource "$KitSourceRoot\Workers\$WorkerRid"
+  IfFileExists "$WorkerSource\Cerebral.Worker.exe" +3 0
+    MessageBox MB_ICONSTOP "The admitted $WorkerRid Worker payload is missing from this kit." /SD IDOK
+    Abort
+  IfFileExists "$KitSourceRoot\Support\Install-CerebralWorker.ps1" +3 0
+    MessageBox MB_ICONSTOP "The standalone Worker installation helper is missing from this kit." /SD IDOK
+    Abort
+  IfFileExists "$KitSourceRoot\Support\Register-CerebralOwnerPipe.ps1" +3 0
+    MessageBox MB_ICONSTOP "The protected owner-pipe helper is missing from this kit." /SD IDOK
+    Abort
+FunctionEnd
+
+Function PublishWorkerFiles
+  # nsExec /TIMEOUT kills an output-idle child; mutating helpers must exit naturally.
+  nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Install-CerebralWorker.ps1" -SourceRoot "$WorkerSource" -DestinationRoot "$INSTDIR" -ReceiptPath "$StateDir\worker-installation.json"'
+  Pop $0
+FunctionEnd
+
 Function .onInit
   Call AdmitBootstrapSource
+  Call ResolveWorkerSource
+  # The protected launcher deliberately omits caller environment variables.
+  System::Call 'kernel32::GetComputerNameW(w .r1, *i 64) i.r0'
+  ${If} $0 == 0
+    SetErrorLevel 1603
+    Quit
+  ${EndIf}
+  StrCpy $WorkerName "$1"
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/VERIFY" $1
+  ${IfNot} ${Errors}
+    # Exercise the real file transaction under the launcher's protected
+    # disposable stage. Never use an installed or caller-selected destination.
+    StrCpy $INSTDIR "$EXEDIR\worker-check"
+    StrCpy $StateDir "$EXEDIR"
+    IfFileExists "$INSTDIR\*" worker_check_failed
+    Call PublishWorkerFiles
+    StrCmp $0 "0" 0 worker_check_failed
+    IfFileExists "$INSTDIR\Cerebral.Worker.exe" 0 worker_check_failed
+    IfFileExists "$StateDir\worker-installation.json" 0 worker_check_failed
+    SetErrorLevel 774
+    Quit
+    worker_check_failed:
+    SetErrorLevel 1603
+    Quit
+  ${EndIf}
   SetShellVarContext all
   # With the all-users shell context, $APPDATA resolves to ProgramData.
   StrCpy $StateDir "$APPDATA\Pegasus\Cerebral Worker"
   StrCpy $UserDataDir "$APPDATA\Pegasus\Cerebral\Users"
-  ReadEnvStr $WorkerName "COMPUTERNAME"
   StrCpy $AdvertisedHost "$WorkerName"
   StrCpy $WorkerPort "2667"
   StrCpy $RemoteSelected 1
@@ -111,12 +177,28 @@ Function .onInit
   # A fresh remote invitation contains a bearer credential. Never default its
   # output to the immutable public kit or the private bootstrap stage.
   StrCpy $InvitationPath ""
+  # NSIS is 32-bit even on x64. Read the desktop's native registration.
+  SetRegView 64
   ReadRegStr $0 HKLM "Software\Pegasus\Cerebral" "InstallDir"
   ${If} $0 != ""
     MessageBox MB_ICONSTOP "The full Pegasus Cerebral x64 product already owns this computer's Worker. Use Cerebral Setup to update it." /SD IDOK
-    Abort
+    SetErrorLevel 1638
+    Quit
   ${EndIf}
   ReadRegStr $ExistingWorkerDir HKLM "Software\Pegasus\CerebralWorker" "InstallDir"
+  SetRegView 32
+  ReadRegStr $0 HKLM "Software\Pegasus\CerebralWorker" "InstallDir"
+  ${If} $0 != ""
+    ${If} $ExistingWorkerDir != ""
+      MessageBox MB_ICONSTOP "Two standalone Worker registrations were found. Repair the registration before updating." /SD IDOK
+      SetErrorLevel 1638
+      Quit
+    ${EndIf}
+    # Preserve the original registration view during a legacy update.
+    StrCpy $ExistingWorkerDir "$0"
+  ${Else}
+    SetRegView 64
+  ${EndIf}
   ${If} $ExistingWorkerDir != ""
     StrCpy $INSTDIR $ExistingWorkerDir
     ReadRegStr $0 HKLM "Software\Pegasus\CerebralWorker" "DataDir"
@@ -154,37 +236,6 @@ Function .onInit
       StrCpy $RemoteSelected 0
     ${EndIf}
   ${EndIf}
-  ${If} ${IsNativeARM64}
-    StrCpy $WorkerRid "win-arm64"
-    ${If} $ExistingWorkerDir == ""
-      StrCpy $INSTDIR "$PROGRAMFILES64\Pegasus\Cerebral Worker"
-    ${EndIf}
-    StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-  ${ElseIf} ${IsNativeAMD64}
-    StrCpy $WorkerRid "win-x64"
-    ${If} $ExistingWorkerDir == ""
-      StrCpy $INSTDIR "$PROGRAMFILES64\Pegasus\Cerebral Worker"
-    ${EndIf}
-    StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
-  ${ElseIf} ${IsNativeIA32}
-    MessageBox MB_ICONSTOP "The standalone Worker requires Windows x64 or Windows ARM64. Windows x86 is unsupported." /SD IDOK
-    SetErrorLevel 1603
-    Abort
-  ${Else}
-    MessageBox MB_ICONSTOP "This Worker installer supports Windows x64 and Windows ARM64." /SD IDOK
-    SetErrorLevel 1603
-    Abort
-  ${EndIf}
-  StrCpy $WorkerSource "$KitSourceRoot\Workers\$WorkerRid"
-  IfFileExists "$WorkerSource\Cerebral.Worker.exe" +3 0
-    MessageBox MB_ICONSTOP "The admitted $WorkerRid Worker payload is missing from this kit." /SD IDOK
-    Abort
-  IfFileExists "$KitSourceRoot\Support\Install-CerebralWorker.ps1" +3 0
-    MessageBox MB_ICONSTOP "The standalone Worker installation helper is missing from this kit." /SD IDOK
-    Abort
-  IfFileExists "$KitSourceRoot\Support\Register-CerebralOwnerPipe.ps1" +3 0
-    MessageBox MB_ICONSTOP "The protected owner-pipe helper is missing from this kit." /SD IDOK
-    Abort
 FunctionEnd
 
 Function InspectInvitationOutput
@@ -496,9 +547,7 @@ Section "Worker" SecWorker
   worker_stopped:
 
   CreateDirectory "$StateDir"
-  # nsExec /TIMEOUT kills an output-idle child; mutating helpers must exit naturally.
-  nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Install-CerebralWorker.ps1" -SourceRoot "$WorkerSource" -DestinationRoot "$INSTDIR" -ReceiptPath "$StateDir\worker-installation.json"'
-  Pop $0
+  Call PublishWorkerFiles
   ${If} $0 != 0
     Abort "Worker file replacement failed. The prior generation was restored when possible."
   ${EndIf}
@@ -603,7 +652,12 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext all
+  SetRegView 64
   ReadRegStr $0 HKLM "Software\Pegasus\CerebralWorker" "InstallDir"
+  ${If} $0 == ""
+    SetRegView 32
+    ReadRegStr $0 HKLM "Software\Pegasus\CerebralWorker" "InstallDir"
+  ${EndIf}
   ${If} $0 != "$INSTDIR"
     Abort "The registered standalone Worker directory does not match this uninstaller."
   ${EndIf}

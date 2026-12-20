@@ -1,7 +1,7 @@
 namespace Cerebral.SetupBootstrap;
 
-/// <summary>Standalone Worker setup admits only NSIS silent mode and the final
-/// unquoted installation directory. The shared Cerebral parser supplies the
+/// <summary>Standalone Worker supports an exclusive signed verification request,
+/// or silent mode and a final directory. The shared Cerebral parser supplies the
 /// bounded Windows argv0/path grammar; this type closes the Worker option set.</summary>
 internal sealed class WorkerInstallerRequest
 {

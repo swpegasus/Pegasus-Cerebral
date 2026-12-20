@@ -119,6 +119,13 @@ internal static class FirstRunInstallationTests
             "The explicit development verifier profile lost the one-launch request.");
         Reject(() => developmentRequest.SelectUnsignedDevelopment(InstallerVerifierProfile.SignedOnly),
             "The normal verifier profile admitted an unsigned development request.");
+        var verification = InstallerRequest.ParseOriginalCommandLine(mainImage + " /VERIFY", mainImage);
+        Check(verification.VerifyOnly && verification.ToNsisRawTail() == "/S /VERIFY" &&
+            !verification.SelectUnsignedDevelopment(InstallerVerifierProfile.SignedOnly),
+            "Desktop verification must use the exclusive signed verification route.");
+        foreach (var suffix in new[] { " /S", " /PORTABLE", " /DEVELOPMENT=1", @" /D=C:\Fixture", " /VERIFY" })
+            Reject(() => InstallerRequest.ParseOriginalCommandLine(mainImage + " /VERIFY" + suffix, mainImage),
+                "Desktop verification accepted a second option.");
         var strictRequest = InstallerRequest.ParseOriginalCommandLine(mainImage + " /S", mainImage);
         Check(!strictRequest.UnsignedDevelopmentRequested &&
             !strictRequest.SelectUnsignedDevelopment(InstallerVerifierProfile.SignedOnly) &&
@@ -136,6 +143,10 @@ internal static class FirstRunInstallationTests
             "Standalone Worker silent setup lost the final unquoted directory path.");
         Check(WorkerInstallerRequest.ParseOriginalCommandLine("Cerebral-Worker-Setup.exe /S", workerImage)
             .ToNsisRawTail() == "/S", "The verified Worker's basename invocation was refused.");
+        Check(WorkerInstallerRequest.ParseOriginalCommandLine(workerImage + " /VERIFY", workerImage)
+            .ToNsisRawTail() == "/S /VERIFY", "Worker verification lost its fixed silent tail.");
+        Reject(() => WorkerInstallerRequest.ParseOriginalCommandLine(workerImage + @" /VERIFY /D=C:\Fixture", workerImage),
+            "Worker verification admitted a destination.");
         Reject(() => WorkerInstallerRequest.ParseOriginalCommandLine(workerImage + " /S /s", workerImage),
             "Duplicate standalone Worker switches were admitted.");
         Reject(() => WorkerInstallerRequest.ParseOriginalCommandLine(workerImage + " /UNKNOWN", workerImage),

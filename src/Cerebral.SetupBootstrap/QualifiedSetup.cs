@@ -79,6 +79,8 @@ internal sealed class QualifiedSetup : IInstallerSetup
                 kit.Summary.State != (unsignedDevelopment ?
                     BootstrapKitAdmissionState.UnsignedDevelopmentQualified : BootstrapKitAdmissionState.BootstrapQualified))
                 throw new InvalidDataException("The admitted kit does not bind the native bootstrap image.");
+            if (request.VerifyOnly)
+                kit.RequireSetupPayload(standaloneWorker);
             var identity = EmbeddedBootstrapIdentity.ReadResourceData(handoff, kit.InstallerPath,
                 kit.Summary.ReleaseVersion, BootstrapProductRole.Cerebral);
             stageFiles = identity.HoldStageFiles(handoff);

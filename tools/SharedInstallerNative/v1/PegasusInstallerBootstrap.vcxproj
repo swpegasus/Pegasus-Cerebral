@@ -28,6 +28,7 @@
       <AdditionalIncludeDirectories>$(BootstrapGeneratedDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
+      <GenerateDebugInformation>false</GenerateDebugInformation>
       <SubSystem>Console</SubSystem>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
       <AdditionalDependencies>advapi32.lib;shell32.lib;ole32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
@@ -42,8 +43,12 @@
     <ClCompile Include="ResourceFile.cpp" />
     <ResourceCompile Include="$(BootstrapGeneratedDir)\BootstrapResources.generated.rc" />
   </ItemGroup>
-  <Target Name="RequireReviewFixtureOnly" BeforeTargets="PrepareForBuild">
-    <Error Condition="'$(EnableIncompleteBootstrap)'!='true'" Text="Bootstrap security integration is incomplete. This draft may only be compiled as an explicit review fixture." />
+  <Target Name="RequireBoundBootstrapInputs" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(EnableIncompleteBootstrap)'=='true' And '$(CerebralIdentitySha256)'!=''" Text="Review and release inputs cannot be combined." />
+    <GetFileHash Condition="'$(EnableIncompleteBootstrap)'!='true'" Files="$(BootstrapGeneratedDir)\BootstrapIdentity.generated.h" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="_CerebralHeaderHash" />
+    </GetFileHash>
+    <Error Condition="'$(EnableIncompleteBootstrap)'!='true' And ('$(CerebralIdentitySha256)'=='' Or '$(_CerebralHeaderHash)'!='$(CerebralIdentitySha256)')" Text="The release build requires the exact generated profile header." />
     <Error Condition="'$(BootstrapProductRole)'!='Main' And '$(BootstrapProductRole)'!='Worker'" Text="This source adaptation requires a fixed Cerebral Main or Worker review profile." />
     <Error Condition="'$(Platform)'=='x64' And '$(BootstrapProductRole)'!='Main'" Text="The x64 outer is reserved for the fixed Cerebral Main profile." />
     <Error Condition="'$(Platform)'=='Win32' And '$(BootstrapProductRole)'!='Worker'" Text="The Win32 outer is reserved for the fixed standalone Worker profile." />

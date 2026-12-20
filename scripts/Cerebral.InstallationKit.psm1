@@ -93,6 +93,10 @@ function Get-CerebralCortexCompanion {
     }
 
     $contractPath = Join-Path $root 'installer-contract.v7.json'
+    if (-not (Test-Path -LiteralPath $contractPath -PathType Leaf) -or
+        -not (Test-Path -LiteralPath (Join-Path $root 'PegasusCortexInstaller.exe') -PathType Leaf)) {
+        throw 'Supply the complete signed Cortex installer with PegasusCortexInstaller.exe and installer-contract.v7.json. A core update cannot provide a clean installation.'
+    }
     if ((Get-Item -LiteralPath $contractPath -ErrorAction Stop).Length -gt 64KB) {
         throw 'The Cortex companion contract is oversized.'
     }
@@ -119,6 +123,13 @@ function Get-CerebralCortexCompanion {
         throw 'The nested Cortex payload does not match its signed installer contract.'
     }
     & $verifyContent -PackageRoot $product -Manifest $inner.Manifest
+    # A legacy updater cannot provide the clean desktop layout. Require the
+    # three entrypoints in the signed product, irrespective of folder names.
+    foreach ($entry in 'PegasusCortex.exe','PegasusCortex.Setup.exe','pao.exe') {
+        if ($entry -cnotin @($inner.Manifest.files.path)) {
+            throw "Cortex $($contract.releaseVersion) lacks the clean-install product-root file $entry."
+        }
+    }
     [pscustomobject]@{
         ReleaseVersion = $contract.releaseVersion
         ManifestSha256 = (Get-FileHash -LiteralPath $outer.ManifestPath).Hash

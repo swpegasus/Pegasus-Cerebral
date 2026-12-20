@@ -22,7 +22,7 @@ public sealed class NativeBootstrapCompilerOwner : IDisposable
 {
     // Frozen with the reviewed W source bundle. This binds actual retained
     // source bytes, not a publisher, a toolchain closure or execution authority.
-    private const string SourceManifestSha256 = "bfd60eb006b3480212056af0703593c48dddc37d055ddc77f1cceba673a9f809";
+    private const string SourceManifestSha256 = "b812dec99d54f0246abb38c56b8dbfb5b14c60ff09a7fff10b094197924600f5";
     private static readonly string[] NativeNames = {
         "BootstrapMain.cpp", "ChildLaunch.cpp", "ChildLaunch.h", "ProtectedStage.cpp", "ProtectedStage.h",
         "ResourceFile.cpp", "ResourceFile.h", "GuardFrame.cpp", "GuardFrame.h", "PegasusBootstrapGuard.cpp",

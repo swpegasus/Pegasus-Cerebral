@@ -27,6 +27,7 @@
       <AdditionalIncludeDirectories>$(BootstrapGeneratedDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
+      <GenerateDebugInformation>false</GenerateDebugInformation>
       <ModuleDefinitionFile>PegasusBootstrapGuard.def</ModuleDefinitionFile>
       <AdditionalDependencies>advapi32.lib;shell32.lib;ole32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
@@ -39,8 +40,12 @@
     <ClCompile Include="ProtectedStage.cpp" />
     <ClCompile Include="ResourceFile.cpp" />
   </ItemGroup>
-  <Target Name="RequireReviewFixtureOnly" BeforeTargets="PrepareForBuild">
-    <Error Condition="'$(EnableIncompleteBootstrap)'!='true'" Text="Bootstrap guard security integration is incomplete. This draft may only be compiled as an explicit review fixture." />
+  <Target Name="RequireBoundBootstrapInputs" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(EnableIncompleteBootstrap)'=='true' And '$(CerebralIdentitySha256)'!=''" Text="Review and release inputs cannot be combined." />
+    <GetFileHash Condition="'$(EnableIncompleteBootstrap)'!='true'" Files="$(BootstrapGeneratedDir)\PegasusGuardIdentity.generated.h" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="_CerebralHeaderHash" />
+    </GetFileHash>
+    <Error Condition="'$(EnableIncompleteBootstrap)'!='true' And ('$(CerebralIdentitySha256)'=='' Or '$(_CerebralHeaderHash)'!='$(CerebralIdentitySha256)')" Text="The release build requires the exact generated profile header." />
     <Error Condition="'$(BootstrapProductRole)'!='Main' And '$(BootstrapProductRole)'!='Worker'" Text="Each Cerebral verifier requires its own fixed Main or Worker guard review profile." />
     <Error Condition="'$(BootstrapGeneratedDir)'=='' Or !Exists('$(BootstrapGeneratedDir)\PegasusGuardIdentity.generated.h')" Text="The generated managed guard identity is required." />
   </Target>

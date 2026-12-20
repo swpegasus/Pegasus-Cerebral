@@ -19,6 +19,7 @@ internal sealed class InstallerRequest
 
     internal bool Silent => options.ContainsKey("S");
     internal bool Portable => options.ContainsKey("PORTABLE");
+    internal bool VerifyOnly => options.ContainsKey("VERIFY");
     internal string? InstallDirectory => Value("D");
     internal string? OwnerSid => Value("OWNER_SID");
     // One-launch request, consumed by the verifier. It is never an NSIS option
@@ -107,7 +108,7 @@ internal sealed class InstallerRequest
             var value = equals < 0 ? null : token[(equals + 1)..];
             switch (name.ToUpperInvariant())
             {
-                case "S" or "PORTABLE" or "DESKTOP" when value is null:
+                case "S" or "PORTABLE" or "DESKTOP" or "VERIFY" when value is null:
                     Add(options, name, null);
                     break;
                 case "TRUST" or "SKIPCORTEXINSTALL" or "SKIPPYTHONINSTALL" or
@@ -140,12 +141,15 @@ internal sealed class InstallerRequest
         if (Value(options, "PRESERVEWORKERMODELS") == "1" && !options.ContainsKey("S"))
             throw new InvalidDataException("Preserving Worker models requires a silent update.");
 
+        if (options.ContainsKey("VERIFY") && options.Count != 1)
+            throw new InvalidDataException("Installer verification is a standalone request.");
         return new InstallerRequest(options);
     }
 
     /// <summary>Builds a fixed NSIS tail, with the special /D= segment last and unquoted.</summary>
     internal string ToNsisRawTail()
     {
+        if (VerifyOnly) return "/S /VERIFY";
         var parts = new List<string>();
         foreach (var name in new[] { "S", "TRUST", "OWNER_SID", "PORTABLE", "DATA", "PROJECTS", "DESKTOP",
                      "SKIPCORTEXINSTALL", "SKIPPYTHONINSTALL", "PRESERVEWORKERMODELS", "CACHEINSTALLSOURCE",
@@ -159,10 +163,10 @@ internal sealed class InstallerRequest
         return string.Join(' ', parts);
     }
 
-    // Standalone Worker setup has only NSIS's silent and final directory
-    // switches. Main setup's richer options never cross the Worker boundary.
+    // Verification is exclusive. Installation accepts only silent mode and a final directory.
     internal string ToStandaloneWorkerTail()
     {
+        if (VerifyOnly) return ToNsisRawTail();
         if (options.Keys.Any(name => !name.Equals("S", StringComparison.OrdinalIgnoreCase) &&
                                      !name.Equals("D", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("A main-setup option cannot be used for standalone Worker setup.");

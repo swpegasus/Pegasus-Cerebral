@@ -189,6 +189,34 @@ public sealed class BootstrapKitAdmission : IDisposable
             RequireFileMatches(Path.Combine(installRoot, pair.Key.Replace('/', Path.DirectorySeparatorChar)), pair.Value);
     }
 
+    internal void RequireSetupPayload(bool standaloneWorker)
+    {
+        if (Summary.State != BootstrapKitAdmissionState.BootstrapQualified || Summary.Version != 2)
+            throw new InvalidDataException("Verification requires a signed version 2 installation kit.");
+        if (standaloneWorker)
+        {
+            Require("Support/Install-CerebralWorker.ps1");
+            Require("Support/Register-CerebralOwnerPipe.ps1");
+            foreach (var runtime in new[] { "win-x64", "win-arm64" })
+            {
+                Require($"Workers/{runtime}/Cerebral.Worker.exe");
+                Require($"Workers/{runtime}/Cerebral.Worker.dll");
+                Require($"Workers/{runtime}/Cerebral.Core.dll");
+            }
+        }
+        else
+        {
+            Require("Support/Install-CerebralCore.ps1");
+            Require("Support/Register-CerebralUserWorker.ps1");
+        }
+
+        void Require(string name)
+        {
+            if (!rows.TryGetValue(name, out var row) || row.Path != name || row.Bytes < 1)
+                throw new InvalidDataException("The selected installer payload is incomplete.");
+        }
+    }
+
     private FileStream RequireFileMatches(string path, InstallationManifestFile row)
     {
         var held = HoldPlain(path, long.MaxValue, allowEmpty: true); held.Position = 0;

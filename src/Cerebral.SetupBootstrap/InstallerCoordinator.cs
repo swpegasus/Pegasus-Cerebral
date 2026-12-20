@@ -24,6 +24,7 @@ internal static class InstallerCoordinator
         ProcessStartInfo? start = null;
         var associated = false;
         var observed = false;
+        string publicTail;
         try
         {
             try
@@ -31,7 +32,7 @@ internal static class InstallerCoordinator
                 setup = admit(arguments);
                 control = BootstrapControlPipe.Create();
                 setup.RequireStillOwned();
-                var publicTail = setup.ToNsisRawTail();
+                publicTail = setup.ToNsisRawTail();
                 var privateSelector = "/PEGASUS_BOOTSTRAP_PIPE=" + control.Name;
                 start = new ProcessStartInfo
                 {
@@ -84,6 +85,8 @@ internal static class InstallerCoordinator
             {
                 guard.GetAwaiter().GetResult();
                 setup!.RequireStillOwned();
+                if (publicTail == "/S /VERIFY")
+                    return childExit == 774 ? 0 : PostDispatchUncertain;
                 return childExit;
             }
             catch (Exception error) when (error is not OutOfMemoryException)

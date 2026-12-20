@@ -785,6 +785,15 @@ FunctionEnd
 
 Function .onInit
   Call AdmitBootstrapSource
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/VERIFY" $1
+  ${IfNot} ${Errors}
+    # The signed verifier accepts this as the only public option. Return a
+    # distinct acknowledgement before any owner, service, or UI actions.
+    SetErrorLevel 774
+    Quit
+  ${EndIf}
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "This installer requires Windows x64." /SD IDOK
     SetErrorLevel 1633
@@ -923,6 +932,11 @@ Function .onInit
   ${EndIf}
   ${If} $Portable == 0
     ReadRegStr $2 HKLM "Software\Pegasus\CerebralWorker" "InstallDir"
+    ${If} $2 == ""
+      SetRegView 32
+      ReadRegStr $2 HKLM "Software\Pegasus\CerebralWorker" "InstallDir"
+      SetRegView 64
+    ${EndIf}
     ${If} $2 != ""
       MessageBox MB_ICONSTOP "A standalone Pegasus Cerebral Worker is already installed at $2. Uninstall the standalone Worker before installing the full x64 Cerebral product so the shared PegasusCerebral service has one owner." /SD IDOK
       SetErrorLevel 1603

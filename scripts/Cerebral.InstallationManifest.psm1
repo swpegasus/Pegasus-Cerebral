@@ -1,4 +1,5 @@
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'Cerebral.ReleaseImage.ps1')
 
 function Assert-CerebralInstallationCms {
     param([byte[]]$Content, [byte[]]$Signature, $RootCertificate, $Publisher)
@@ -32,16 +33,30 @@ function New-CerebralInstallationManifest {
         [string]$SigningModule,
         [string]$SigningTrustBundleRoot,
         [string]$PublisherThumbprint,
-        [string]$Provider = 'Microsoft Software Key Storage Provider'
+        [string]$Provider = 'Microsoft Software Key Storage Provider',
+        [object]$MainInspection,
+        [object]$WorkerInspection
     )
     $ErrorActionPreference = 'Stop'
     if ([string]::IsNullOrWhiteSpace($ReleaseVersion) -or $ReleaseVersion.Length -gt 256) { throw 'Invalid release version.' }
     $sign = @($SigningModule, $SigningTrustBundleRoot, $PublisherThumbprint | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }).Count
     if ($sign -ne 0 -and $sign -ne 3) { throw 'Signing module, trust bundle and publisher thumbprint must be supplied together.' }
-    # Version 2 grants two executable entrypoints. Until the common native
-    # builder can inspect both outer resources and profiles, no signer tuple
-    # may mint that authority, even through this module's direct entrypoint.
-    if ($sign -eq 3) { throw 'Signed version 2 manifests require qualified native outer entrypoints; the inspector is not available.' }
+    # Never authorize an executable from a saved object or a filename alone.
+    if ($sign -eq 3) {
+        if (-not ('Cerebral.NativeBootstrap.V1.NativeBootstrapInputs+PassiveCurrentOuterObservation' -as [type]) -or
+            $MainInspection -isnot [Cerebral.NativeBootstrap.V1.NativeBootstrapInputs+PassiveCurrentOuterObservation] -or
+            $WorkerInspection -isnot [Cerebral.NativeBootstrap.V1.NativeBootstrapInputs+PassiveCurrentOuterObservation]) {
+            throw 'Signed version 2 manifests require live native Main and Worker inspections.'
+        }
+        $MainInspection.RequireCurrent()
+        $WorkerInspection.RequireCurrent()
+        if ($MainInspection.Profile -cne 'Main' -or $MainInspection.Machine -cne 'AMD64' -or
+            $WorkerInspection.Profile -cne 'Worker' -or $WorkerInspection.Machine -cne 'I386' -or
+            $MainInspection.ReleaseVersion -cne $ReleaseVersion -or $WorkerInspection.ReleaseVersion -cne $ReleaseVersion -or
+            $MainInspection.ManagedVerifierSha256 -ceq $WorkerInspection.ManagedVerifierSha256) {
+            throw 'The inspected native profiles or release do not match.'
+        }
+    }
     $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\','/')
     $rootItem = Get-Item -LiteralPath $rootPath -Force -ErrorAction Stop
     if (-not $rootItem.PSIsContainer -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Kit root must be an ordinary directory.' }
@@ -66,6 +81,14 @@ function New-CerebralInstallationManifest {
         if ($items.Count -ge 20000) { throw 'Kit exceeds the manifest file limit.' }
         $file = [IO.File]::Open($entry.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         try {
+            if ($sign -eq 3) {
+                if ($entry.Extension -in '.pfx','.p12','.key' -or $entry.Name -match '^(Cerebral|Pegasus).+\.pdb$') {
+                    throw 'The signed kit cannot contain private key files or product debug symbols.'
+                }
+                if ($entry.Name -match '^(Cerebral[.-]|PegasusCortex|Pegasus\.AgentOps).*\.(exe|dll)$' -or $entry.Name -ieq 'pao.exe') {
+                    Assert-CerebralReleaseImage -Stream $file
+                }
+            }
             $length = $file.Length
             $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($file)).ToLowerInvariant()
             if ($file.Length -ne $length) { throw 'Kit file changed during hashing.' }
@@ -83,6 +106,21 @@ function New-CerebralInstallationManifest {
     foreach ($entrypoint in $entrypoints) {
         if (@($ordered | Where-Object { $_.path -ceq $entrypoint.path }).Count -ne 1) {
             throw "The named installation entrypoint is missing from the inventory: $($entrypoint.path)"
+        }
+    }
+    if ($sign -eq 3) {
+        foreach ($inspection in @($MainInspection,$WorkerInspection)) {
+            $inspection.RequireCurrent()
+            $name = [IO.Path]::GetFileName($inspection.OuterPath)
+            $row = $ordered | Where-Object path -CEQ $name
+            if ($row.bytes -ne $inspection.Length -or $row.sha256 -cne $inspection.Sha256) {
+                throw 'The installation inventory differs from the inspected native outer.'
+            }
+            $signature = Get-AuthenticodeSignature -LiteralPath $inspection.OuterPath
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ine $PublisherThumbprint -or
+                $signature.SignerCertificate.GetCertHashString('SHA256') -ine '337c1fe02f8d5a2735fa1ce5760694f4e396d6c517d28df922d1d23a67036fdf') {
+                throw 'Both inspected installers must be signed by the pinned Cerebral publisher.'
+            }
         }
     }
     $document = [ordered]@{ contract='pegasus.cerebral.installation-kit'; version=2; releaseVersion=$ReleaseVersion; files=@($ordered); entrypoints=$entrypoints }
@@ -104,6 +142,9 @@ function New-CerebralInstallationManifest {
             Add-Type -AssemblyName System.Security.Cryptography.Pkcs
             Import-Module ([IO.Path]::GetFullPath($SigningModule)) -Force
             $trust = Read-PegasusTrustBundle -PackageRoot ([IO.Path]::GetFullPath($SigningTrustBundleRoot))
+            if ($trust.Root.GetCertHashString('SHA256') -ine '5eeef174f585431c5651c307c8d78e5b097ed3f4755b0be488ed0fe80aec94c1') {
+                throw 'The signing root does not match the bootstrap trust pin.'
+            }
             $publisher = Get-PegasusStoreCertificate -Thumbprint $PublisherThumbprint -StoreLocation CurrentUser -Provider $Provider -RequirePrivateKey
             if ((ConvertTo-PegasusThumbprint $publisher.Thumbprint) -cne (ConvertTo-PegasusThumbprint $trust.Publisher.Thumbprint) -or
                 [Convert]::ToBase64String($publisher.RawData) -cne [Convert]::ToBase64String($trust.Publisher.RawData)) { throw 'Publisher does not match the trust bundle.' }
@@ -129,6 +170,8 @@ function New-CerebralInstallationManifest {
             $cmsSigner.SignaturePadding = [Security.Cryptography.RSASignaturePadding]::Pkcs1
             $cmsSigner.IncludeOption = [Security.Cryptography.X509Certificates.X509IncludeOption]::EndCertOnly
             [void]$cmsSigner.Certificates.Add($trust.Root)
+            $MainInspection.RequireCurrent()
+            $WorkerInspection.RequireCurrent()
             $cms.ComputeSignature($cmsSigner, $true)
             $cmsBytes = $cms.Encode()
             Assert-CerebralInstallationCms -Content $bytes -Signature $cmsBytes -RootCertificate $trust.Root -Publisher $publisher

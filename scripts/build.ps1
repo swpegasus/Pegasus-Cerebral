@@ -804,6 +804,11 @@ if ($isolatedPublishSelected) {
 
 if (-not $SkipPublish) {
     $restoreArguments = @()
+    if ($Configuration -eq 'Release') {
+        # The default CodeView record includes the developer's absolute
+        # intermediate directory even when the .pdb is removed later.
+        $restoreArguments += @('-p:DebugType=None','-p:DebugSymbols=false')
+    }
     if ($Offline) {
         # Existing packages still resolve from the user's NuGet cache. An empty,
         # local-only feed makes a missing package fail instead of downloading it.
@@ -951,7 +956,7 @@ Invoke-WindowsSigning (Join-Path $deployRoot 'win-x64') $SigningScope
 foreach ($rid in $(if ($DesktopOnly) { @() } else { @('win-x64','win-arm64') })) {
     $standaloneWorkerRoot = Join-Path $deployRoot "Workers\$rid"
     if ($SigningScope -eq 'Release') {
-        Invoke-WindowsSigning $standaloneWorkerRoot 'Release'
+        Invoke-WindowsSigning $standaloneWorkerRoot 'WorkerRelease'
     } else {
         Invoke-WindowsSigning $standaloneWorkerRoot 'Explicit' @(
             'Cerebral.Worker.exe'

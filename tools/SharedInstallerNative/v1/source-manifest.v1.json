@@ -133,8 +133,8 @@
       "upstreamPath": "tools/windows-installer/native/PegasusInstallerBootstrap.vcxproj",
       "upstreamBytes": 3284,
       "upstreamSha256": "1b7675896f97d5cd0bb73132846cc528d2f1f28613ae113a8399814bfc87cfe1",
-      "bytes": 3626,
-      "sha256": "05f54244fa249634dcadbc9bd11ee6891cd08d88d748764fceb72692d6ab20ff",
+      "bytes": 4140,
+      "sha256": "7b9e79aef7bd1a18fdaa23ff031d978fda759b3d0fac928212e0c482a734f777",
       "modified": true
     },
     {
@@ -142,8 +142,8 @@
       "upstreamPath": "tools/windows-installer/native/PegasusBootstrapGuard.vcxproj",
       "upstreamBytes": 2731,
       "upstreamSha256": "e51717261ce43944f9fc1ceac0faf5df08951447a518b5834a30b9a4b74d3a22",
-      "bytes": 2921,
-      "sha256": "a3b38ed504995855dcb6127766b02fa8b9c647a1e7b9713a5aa3240b2a2f00d4",
+      "bytes": 3432,
+      "sha256": "772e0094207b856768abf1ef30e89934911e0bff3bc96834ee9962cbc02c139d",
       "modified": true
     },
     {
@@ -178,8 +178,8 @@
       "upstreamPath": null,
       "upstreamBytes": null,
       "upstreamSha256": null,
-      "bytes": 9299,
-      "sha256": "4dfadbfc9a85480d2797d97d485ba4d23711fb89e0932dff46bcab9186a847fd",
+      "bytes": 9395,
+      "sha256": "43d0e1e24acd850f6a46cb0d7001e8113bfde71358fe77b07c2f7e71c902f8f6",
       "modified": true
     },
     {

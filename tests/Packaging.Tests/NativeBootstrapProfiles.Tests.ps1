@@ -65,7 +65,7 @@ function Open-RealManagedIdentityParser {
     # it does not copy or replace the managed identity parser.
     $rows = @(
         @{ Relative='tools\SharedInstallerBootstrap\v1\BootstrapContracts.cs'; Bytes=833; Sha='524e2024fea7832f7be38284c00a5602ffb7f29dc9afe13e7643779cfddfdd5b' },
-        @{ Relative='tools\SharedInstallerBootstrap\v1\NativeHandoff.cs'; Bytes=23063; Sha='3da622cbf63932ebf527c416165ed315d2f38c4b2856b428115bfbeb9e34939d' },
+        @{ Relative='tools\SharedInstallerBootstrap\v1\NativeHandoff.cs'; Bytes=23753; Sha='ac2c17789b1a6c22e4907c54d09c15d1307168b46a6ad736d96586449b96c1ed' },
         @{ Relative='tools\SharedInstallerBootstrap\v1\EmbeddedBootstrapIdentity.cs'; Bytes=12543; Sha='ae3b9e6f02df4d002042f587470dba8145c3d060a88d3f3f5a86d9c29a5383ad' }
     )
     $streams = [Collections.Generic.List[IO.FileStream]]::new()

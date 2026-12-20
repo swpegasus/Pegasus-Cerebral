@@ -8,6 +8,9 @@ param(
     [string]$SigningTrustBundleRoot,
     [string]$PublisherThumbprint,
     [string]$SigningProvider = 'Microsoft Software Key Storage Provider',
+    [string]$NativeWorkspace,
+    [string]$MainVerifierSha256,
+    [string]$WorkerVerifierSha256,
     [string]$CortexCompanionRoot
 )
 
@@ -249,9 +252,8 @@ function Invoke-HostSqlitePackagingCopy([string]$Source,[string]$Destination,[sc
     }
     return $result
 }
-# Review-only final-byte boundary. The normal non-ValidateOnly path remains
-# held below. A reviewed caller must load the exact native Inputs and directory
-# identity sources before invoking this function; it never compiles a helper.
+# Bind both final executables and their embedded resources to this synchronous
+# operation. A serialized inspection cannot authorize a later signing pass.
 function Assert-CerebralFinalNativeOuterPair {
     param(
         [Parameter(Mandatory)][string]$FinalWorkspace,
@@ -311,6 +313,16 @@ function Assert-CerebralFinalNativeOuterPair {
         if ($stream.Length -lt 1 -or $stream.Length -gt 512MB) { throw 'A native pair input exceeds its bound.' }
         return $stream
     }
+    function Hold-StagedPair {
+        Hold-NativePairChain $StagingDirectory
+        for ($index=0;$index -lt 2;$index++) {
+            $staged = Hold-NativePairFile (Join-Path $StagingDirectory $names[$index])
+            if ($staged.Length -ne $deployLength[$index] -or
+                (NativePairSha $staged) -cne $deploySha[$index]) {
+                throw 'A staged final outer differs from the held deploy source.'
+            }
+        }
+    }
     function NativePairSha([IO.FileStream]$stream) {
         $stream.Position=0
         return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
@@ -342,18 +354,14 @@ function Assert-CerebralFinalNativeOuterPair {
                             $worker.Length -ne $deployLength[1] -or $worker.Sha256 -cne $deploySha[1]) {
                             throw 'The held Worker final outer differs from the deploy source.'
                         }
-                        # Only this synchronous callback may stage the pair.
-                        # It is not a signer or a saved-record admission path.
+                        # Release signing receives an existing stage. Pin its
+                        # files through the callback. A copy-only caller may
+                        # create a fresh stage inside the callback instead.
+                        $alreadyStaged = Test-Path -LiteralPath $StagingDirectory
+                        if ($alreadyStaged) { Hold-StagedPair }
                         $null = & $WithinHeldPair $main $worker
                         $main.RequireCurrent(); $worker.RequireCurrent()
-                        Hold-NativePairChain $StagingDirectory
-                        for ($index=0;$index -lt 2;$index++) {
-                            $staged = Hold-NativePairFile (Join-Path $StagingDirectory $names[$index])
-                            if ($staged.Length -ne $deployLength[$index] -or
-                                (NativePairSha $staged) -cne $deploySha[$index]) {
-                                throw 'A staged final outer differs from the held deploy source.'
-                            }
-                        }
+                        if (-not $alreadyStaged) { Hold-StagedPair }
                         $main.RequireCurrent(); $worker.RequireCurrent()
                     })
                 $main.RequireCurrent()
@@ -385,10 +393,14 @@ if (-not $ValidateOnly -and @($signingInputs | Where-Object { -not [string]::IsN
     throw 'Publishing an installation kit requires the signing module, trust bundle and publisher thumbprint together.'
 }
 if (-not $ValidateOnly) {
-    # A v2 manifest grants both public entrypoints. The current source has no
-    # qualified native-outer inspection yet, so it must not sign authority for
-    # an older direct NSIS executable with the same public filename.
-    throw 'The two native outer entrypoints and their embedded bootstrap resources must be qualified before a version 2 installation kit can be staged or signed.'
+    if (-not $NativeWorkspace -or -not [IO.Path]::IsPathFullyQualified($NativeWorkspace) -or
+        $MainVerifierSha256 -cnotmatch '^[0-9a-f]{64}$' -or $WorkerVerifierSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $MainVerifierSha256 -ceq $WorkerVerifierSha256) {
+        throw 'The two native outer entrypoints and their embedded bootstrap resources must be qualified before a version 2 installation kit can be staged or signed.'
+    }
+    if (-not $CortexCompanionRoot) { throw 'A verified signed Cortex companion is required for publication.' }
+    Add-Type -LiteralPath @((Join-Path $PSScriptRoot '..\tools\SharedInstallerPublication\v1\Pegasus.DirectoryIdentity.cs'),
+        (Join-Path $PSScriptRoot 'Cerebral.NativeBootstrapInputs.cs'))
 }
 $kitModule = Join-Path $PSScriptRoot 'Cerebral.InstallationKit.psm1'
 $behaviorPackModule = Join-Path $PSScriptRoot 'Cerebral.CortexBehaviorPacks.psm1'
@@ -656,6 +668,10 @@ if ($installerVersion.FileDescription -cne 'Pegasus Cerebral offline installer')
 }
 $version = $installerVersion.FileVersion
 if ([string]::IsNullOrWhiteSpace($version)) { throw 'The Cerebral installer does not contain a file version.' }
+$workerVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($workerInstaller)
+if ($workerVersion.FileDescription -cne 'Pegasus Cerebral Worker installer' -or $workerVersion.FileVersion -cne $version) {
+    throw 'The Worker installer identity does not match the desktop release.'
+}
 $coreBytes = [long](($corePayloadFiles | Measure-Object Length -Sum).Sum)
 $cortexManifest = Get-Content -LiteralPath (Join-Path $stagedCortex 'package-manifest.json') -Raw | ConvertFrom-Json
 $cortexBytes = [long]((Get-ChildItem -LiteralPath $stagedCortex -File -Recurse | Measure-Object Length -Sum).Sum)
@@ -704,9 +720,23 @@ The bundled Visual Studio Build Tools payload remains subject to Microsoft's Vis
 "@
 Set-Content -LiteralPath (Join-Path $staging 'README.txt') -Value $readme -Encoding utf8NoBOM
 
-$manifest = New-CerebralInstallationManifest -Root $staging -ReleaseVersion $version `
-    -SigningModule $SigningModule -SigningTrustBundleRoot $SigningTrustBundleRoot `
-    -PublisherThumbprint $PublisherThumbprint -Provider $SigningProvider
+$mainVerifier = Get-Item -LiteralPath (Join-Path $NativeWorkspace 'main\managed\managed-verifier.exe')
+$workerVerifier = Get-Item -LiteralPath (Join-Path $NativeWorkspace 'worker\managed\managed-verifier.exe')
+$signRequest = @{
+    Root=$staging; ReleaseVersion=$version; SigningModule=$SigningModule
+    SigningTrustBundleRoot=$SigningTrustBundleRoot; PublisherThumbprint=$PublisherThumbprint; Provider=$SigningProvider
+}
+$pairRequest = @{
+    FinalWorkspace=$NativeWorkspace; DeployDirectory=$DeployRoot; StagingDirectory=$staging; ReleaseVersion=$version
+    MainManagedVerifier=$mainVerifier.FullName; MainVerifierLength=$mainVerifier.Length; MainVerifierSha256=$MainVerifierSha256
+    WorkerManagedVerifier=$workerVerifier.FullName; WorkerVerifierLength=$workerVerifier.Length; WorkerVerifierSha256=$WorkerVerifierSha256
+}
+$publication = @{}
+Assert-CerebralFinalNativeOuterPair @pairRequest -WithinHeldPair {
+    param($mainObservation,$workerObservation)
+    $publication.Manifest = New-CerebralInstallationManifest @signRequest -MainInspection $mainObservation -WorkerInspection $workerObservation
+}
+$manifest = $publication.Manifest
 if ($manifest.Signed -isnot [bool] -or -not $manifest.Signed -or
     $manifest.DetachedSignatureSigned -isnot [bool] -or -not $manifest.DetachedSignatureSigned) {
     throw 'Refusing to publish a kit without both signed manifest envelopes.'

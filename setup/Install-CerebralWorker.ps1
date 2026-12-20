@@ -49,6 +49,22 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $stage 'Cerebral.Worker.exe') -PathType Leaf)) {
             throw 'The staged Worker payload is incomplete.'
         }
+        # Compare every file before displacing an existing Worker. The signed
+        # installer retains the source inventory throughout this transaction.
+        $sourceFiles = @(Get-ChildItem -LiteralPath $SourceRoot -Recurse -Force -File)
+        $stagedFiles = @(Get-ChildItem -LiteralPath $stage -Recurse -Force -File)
+        if ($sourceFiles.Count -ne $stagedFiles.Count) { throw 'Worker staging changed the payload file count.' }
+        foreach ($file in $sourceFiles) {
+            $relative = $file.FullName.Substring($SourceRoot.Length + 1)
+            $copy = Get-Item -LiteralPath (Join-Path $stage $relative) -Force
+            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                ($copy.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $copy.PSIsContainer -or
+                $file.Length -ne $copy.Length -or
+                (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -cne
+                (Get-FileHash -LiteralPath $copy.FullName -Algorithm SHA256).Hash) {
+                throw "Staged Worker file differs from the admitted payload: $relative"
+            }
+        }
         if (Test-Path -LiteralPath $DestinationRoot) {
             # Retry only the bounded directory rename after the service reports stopped.
             for ($attempt = 0; $attempt -lt 8; $attempt++) {
