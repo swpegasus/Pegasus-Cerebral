@@ -43,9 +43,9 @@
       "upstreamPath": "tools/windows-installer/native/ChildLaunch.cpp",
       "upstreamBytes": 4837,
       "upstreamSha256": "181394e11b139ba26c05866e8493e927ad665059b181083298a5d1e0ed297e8d",
-      "bytes": 4837,
-      "sha256": "181394e11b139ba26c05866e8493e927ad665059b181083298a5d1e0ed297e8d",
-      "modified": false
+      "bytes": 5213,
+      "sha256": "e8d0e003ab45e8cc22a2b0f42be4c7b95d5a6b5cb8afb30e2615feeb0885f196",
+      "modified": true
     },
     {
       "path": "ChildLaunch.h",
@@ -178,8 +178,8 @@
       "upstreamPath": null,
       "upstreamBytes": null,
       "upstreamSha256": null,
-      "bytes": 9147,
-      "sha256": "5d3b2146725eb6875c5fe65bd97448e0cf3cdeaac6f7b1d16603948c610d3986",
+      "bytes": 9299,
+      "sha256": "4dfadbfc9a85480d2797d97d485ba4d23711fb89e0932dff46bcab9186a847fd",
       "modified": true
     },
     {

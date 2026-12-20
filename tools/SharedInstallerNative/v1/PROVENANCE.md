@@ -18,6 +18,8 @@ modified. This snapshot does not imply a separately published neutral package.
 
 Local changes are deliberately bounded:
 
+- `ChildLaunch.cpp` derives `SystemDrive` from the Windows directory so the
+  verifier can resolve ProgramData in the otherwise restricted environment.
 - `ProtectedStage.cpp` owns the known-folder allocation with RAII before either
   the API failure check or allocating a `std::wstring` can throw.
 - The guard requires generated role 2 at compile time and exports only `Admit`.

@@ -61,12 +61,17 @@ HANDLE LaunchManagedVerifier(const ProtectedStage& stage, const std::vector<std:
     UINT length = GetWindowsDirectoryW(windows.data(), static_cast<UINT>(windows.size()));
     if (!length || length >= windows.size()) fail();
     const std::wstring win(windows.data(), length);
+    if (win.size() < 3 || !((win[0] >= L'A' && win[0] <= L'Z') ||
+        (win[0] >= L'a' && win[0] <= L'z')) || win[1] != L':' || win[2] != L'\\') fail();
     // Reconstruct a minimal environment; never copy inherited DOTNET_*, COR_*,
     // COMPLUS_*, profiler, startup-hook or search-path configuration.
     std::vector<wchar_t> environment;
     addEnvironment(environment, L"DOTNET_BUNDLE_EXTRACT_BASE_DIR", stage.path());
     addEnvironment(environment, L"DOTNET_EnableDiagnostics", L"0");
     addEnvironment(environment, L"PATH", win + L"\\System32");
+    // Windows resolves ProgramData through the system drive in its normal
+    // known-folder configuration. Derive it without inheriting caller input.
+    addEnvironment(environment, L"SystemDrive", win.substr(0, 2));
     addEnvironment(environment, L"SystemRoot", win);
     addEnvironment(environment, L"TEMP", stage.path());
     addEnvironment(environment, L"TMP", stage.path());

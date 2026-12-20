@@ -15,6 +15,10 @@
 *.cmd text eol=crlf
 *.bat text eol=crlf
 *.sh text eol=lf
+
+# The native bootstrap compiler verifies source bytes against the closed manifest.
+tools/SharedInstallerNative/v1/** text eol=lf
+tools/SharedInstallerNative/v1/PegasusBootstrapGuard.cpp -text !eol
 *.png binary
 *.jpg binary
 *.jpeg binary

@@ -208,8 +208,13 @@ internal sealed class NativeHandoff : IDisposable
 
     private static bool TokenElevated(SafeFileHandle token)
     {
-        using var value = TokenInformation(token, 20);
-        return value.Length == sizeof(int) && Marshal.ReadInt32(value.Address) == 1;
+        // TOKEN_ELEVATION is one DWORD. Windows can reject a null sizing query
+        // for this class with ERROR_BAD_LENGTH even when the handle is valid.
+        if (!GetTokenElevation(token, 20, out var elevated, sizeof(uint), out var actual))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (actual != sizeof(uint))
+            throw new InvalidDataException("The native bootstrap elevation token is incomplete.");
+        return elevated != 0;
     }
 
     private sealed class NativeBuffer(int length) : IDisposable
@@ -404,6 +409,10 @@ internal sealed class NativeHandoff : IDisposable
     [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)] [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetTokenInformation(SafeFileHandle token, int kind, IntPtr value, int length, out int actual);
+    [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", ExactSpelling = true, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenElevation(SafeFileHandle token, int kind, out uint elevated, int length, out int actual);
     [DllImport("advapi32.dll", ExactSpelling = true)] [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     private static extern uint GetSecurityInfo(SafeFileHandle handle, int objectType, uint information,
         out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);

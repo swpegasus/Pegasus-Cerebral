@@ -507,6 +507,7 @@ selection=review-required
     $explicitChoice = $components.IndexOf('Call ApplyRequestedTrustSelection', [StringComparison]::Ordinal)
     Assert-True ($savedChoice -ge 0 -and $explicitChoice -gt $savedChoice) 'Explicit trust must follow the saved visible choice.'
     Assert-True ($main -match '(?s)IfSilent trust_apply_silent trust_apply_done.*?Call ApplyRequestedTrustSelection.*?Call InstallCortexPrerequisite') 'Silent trust selection must be reapplied before Cortex preparation.'
+    Assert-True ($installerSource -match '(?m)^Function InstallSelectedCortexBehaviorPacks\s+\$\{If\} \$Portable == 1\s+Return\s+\$\{EndIf\}') 'Portable Setup must return before it can import Cortex behavior packs.'
 
     Write-Output 'InstallationKitPublisher.Tests PASS (detached root shape and rollback, release signing gate, source-only bootstrap and trust argument contracts)'
 }

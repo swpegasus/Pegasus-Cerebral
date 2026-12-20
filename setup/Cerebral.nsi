@@ -1312,6 +1312,9 @@ FunctionEnd
 !macroend
 
 Function InstallSelectedCortexBehaviorPacks
+  ${If} $Portable == 1
+    Return
+  ${EndIf}
   ${If} $SkipCortexInstallRequested == "1"
     DetailPrint "Keeping Cortex knowledge modules unchanged for this in-place update."
     Return
@@ -1944,13 +1947,14 @@ Section "-Pegasus Cerebral core" Main
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "core-published"
   # This elevated installer only records a locator. Ordinary Configuration must
   # inspect the chosen archive, show its review and perform the owner operation.
-  ClearErrors
-  GetFullPathName $0 "$KitSourceRoot\..\Plugins"
-  ${If} ${Errors}
+  # The optional sibling may not exist yet, so derive it from the admitted kit path.
+  ${GetParent} "$KitSourceRoot" $0
+  ${If} $0 == ""
+  ${OrIf} $0 == $KitSourceRoot
     SetErrorLevel 1603
     Abort "Core files are present, but the optional component inbox could not be resolved. Existing components and data were preserved."
   ${EndIf}
-  WriteINIStr "$INSTDIR\installation.ini" "Setup" "ComponentPackageSource" "$0"
+  WriteINIStr "$INSTDIR\installation.ini" "Setup" "ComponentPackageSource" "$0\Plugins"
   WriteINIStr "$INSTDIR\installation.ini" "Setup" "ComponentsPendingOwnerConfiguration" "1"
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "components-pending-owner-configuration"
   SetOutPath "$INSTDIR"
