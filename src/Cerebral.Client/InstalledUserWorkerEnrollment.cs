@@ -37,7 +37,14 @@ public static class InstalledUserWorkerEnrollment
             ownerSid, workerExecutable, dataDirectory);
         binding.Validate();
         if (existing is not null && existing != binding)
-            throw new InvalidOperationException("The resident enrollment has a different owner or path. Use an explicit reviewed migration; it was preserved.");
+        {
+            var previousLayout = Path.Combine(Path.GetDirectoryName(binding.WorkerExecutable)!,
+                "Applications", "Worker", "Cerebral.Worker.exe");
+            if (existing.OwnerSid != binding.OwnerSid ||
+                !InstalledWorkerBinding.PathEquals(existing.DataDirectory, binding.DataDirectory, true) ||
+                !InstalledWorkerBinding.PathEquals(existing.WorkerExecutable, previousLayout, false))
+                throw new InvalidOperationException("The resident enrollment has a different owner or path. It was preserved.");
+        }
         if (legacy is not null) InstalledUserWorkerAdmission.RequireLegacyTransition(legacy, binding);
         return new(binding, existing, legacy);
     }
@@ -96,7 +103,7 @@ public static class InstalledUserWorkerEnrollment
             {
                 RequireDataProtection(plan.Binding.DataDirectory, confirmedOwnerSid, requireOwnerWrite: true);
                 return PublishPrepared(plan, InstalledWorkerBindingStore.ReadRegisteredUser,
-                    InstalledWorkerBindingStore.ReadOptionalRegisteredService, _ => throw new InvalidOperationException("An exact enrollment must not be rewritten."));
+                    InstalledWorkerBindingStore.ReadOptionalRegisteredService, InstalledWorkerEnrollment.WriteRegisteredUserValue);
             }
             // Only the admitted owner gains access; retain existing safe machine/service
             // entries and all data. Foreign-writable roots were refused before this point.
@@ -117,7 +124,7 @@ public static class InstalledUserWorkerEnrollment
     {
         if (readUser() != plan.ExpectedUser || readService() != plan.ExpectedService)
             throw new InvalidOperationException("Cerebral enrollment changed after preview. No replacement was admitted.");
-        if (plan.ExpectedUser is null) write(plan.Binding);
+        if (plan.ExpectedUser != plan.Binding) write(plan.Binding);
         var result = readUser() ?? throw new IOException("Resident enrollment publication was not confirmed. Inspect it before another attempt.");
         if (result != plan.Binding) throw new IOException("Resident enrollment changed during readback. Do not replay registration automatically.");
         return result;

@@ -68,6 +68,64 @@ function Assert-CerebralNoReparsePoints {
     }
 }
 
+function Get-CerebralCortexCompanion {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$SigningModule)
+
+    $root = [IO.Path]::GetFullPath($Path).TrimEnd('\','/')
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+        throw "The original signed Cortex companion is missing: $root"
+    }
+    for ($directory = [IO.DirectoryInfo]::new($root); $null -ne $directory; $directory = $directory.Parent) {
+        if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "A Cortex companion ancestor is redirected: $($directory.FullName)"
+        }
+    }
+    Assert-CerebralNoReparsePoints $root
+    $modulePath = [IO.Path]::GetFullPath($SigningModule)
+    if ($modulePath.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The Cortex package cannot supply its own verification code.'
+    }
+    $verifier = Import-Module $modulePath -PassThru -ErrorAction Stop
+    $verifySignature = $verifier.ExportedCommands['Test-PegasusDetachedManifestSignature']
+    $verifyContent = $verifier.ExportedCommands['Test-PegasusPackageContent']
+    if (-not $verifySignature -or -not $verifyContent) {
+        throw 'The selected signing module does not expose the Cortex package verifier.'
+    }
+
+    $contractPath = Join-Path $root 'installer-contract.v7.json'
+    if ((Get-Item -LiteralPath $contractPath -ErrorAction Stop).Length -gt 64KB) {
+        throw 'The Cortex companion contract is oversized.'
+    }
+    $contract = Get-Content -LiteralPath $contractPath -Raw | ConvertFrom-Json
+    if ($contract.contract -cne 'pegasus-cortex-nsis-installer' -or $contract.version -ne 7 -or
+        $contract.payloadLayout -cne 'adjacent-uncompressed-product-directory' -or $contract.payloadDirectory -cne 'product' -or
+        $contract.releaseVersion -cnotmatch '^[12]\.\d{4}\.\d{2}\.\d{2}\.\d{2}\.\d{2}\.[A-D]$') {
+        throw 'The Cortex companion contract is incompatible with Cerebral setup.'
+    }
+    $outer = & $verifySignature -PackageRoot $root -ExpectedRole product-installer -ExpectedReleaseVersion $contract.releaseVersion
+    & $verifyContent -PackageRoot $root -Manifest $outer.Manifest
+    if ($outer.Trust.Root.Thumbprint -cne 'C5A084A372E3FD021A91C3B8A17F4C0F14C0A8CB' -or
+        $outer.Trust.Publisher.Thumbprint -cne '6AE355621D021F7189D9511488DB4A8CB6240F12' -or
+        'PegasusCortexInstaller.exe' -cnotin @($outer.Manifest.files.path) -or
+        'installer-contract.v7.json' -cnotin @($outer.Manifest.files.path)) {
+        throw 'The Cortex companion lacks the pinned Pegasus signer or required installer entries.'
+    }
+    $product = Join-Path $root 'product'
+    $inner = & $verifySignature -PackageRoot $product -ExpectedRole product -ExpectedReleaseVersion $contract.releaseVersion
+    if ($inner.Trust.Root.Thumbprint -cne $outer.Trust.Root.Thumbprint -or
+        $inner.Trust.Publisher.Thumbprint -cne $outer.Trust.Publisher.Thumbprint -or
+        (Get-FileHash -LiteralPath $inner.ManifestPath).Hash -ine $contract.companionProductManifestSha256 -or
+        (Get-FileHash -LiteralPath $inner.SignaturePath).Hash -ine $contract.companionProductSignatureSha256) {
+        throw 'The nested Cortex payload does not match its signed installer contract.'
+    }
+    & $verifyContent -PackageRoot $product -Manifest $inner.Manifest
+    [pscustomobject]@{
+        ReleaseVersion = $contract.releaseVersion
+        ManifestSha256 = (Get-FileHash -LiteralPath $outer.ManifestPath).Hash
+        SignatureSha256 = (Get-FileHash -LiteralPath $outer.SignaturePath).Hash
+    }
+}
+
 function Assert-CerebralInstallationKitRoot {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -644,4 +702,4 @@ function Invoke-CerebralInstallationKitPublish {
     } finally { $held.Dispose() }
 }
 
-Export-ModuleMember -Function Copy-CerebralInstallationKitDirectory, Invoke-CerebralInstallationKitPublish, New-CerebralInstallationKitIniContent
+Export-ModuleMember -Function Copy-CerebralInstallationKitDirectory, Get-CerebralCortexCompanion, Invoke-CerebralInstallationKitPublish, New-CerebralInstallationKitIniContent

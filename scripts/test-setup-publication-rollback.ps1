@@ -162,6 +162,12 @@ function Invoke-PublicationCase([string]$Kind, [string]$Mode, [string]$Target = 
         }
         $oldFiles['Resources\Branding\Cerebral\retired.txt'] = 'retired'
         $oldFiles['Worker\legacy.txt'] = 'legacy'
+        if ($Target -eq 'grouped') {
+            foreach ($role in @('Worker', 'Integrator', 'Orchestrator')) {
+                $group = if ($role -eq 'Worker') { 'Worker' } else { 'Desktop' }
+                $oldFiles["Applications\$group\Cerebral.$role.exe"] = "previous $role"
+            }
+        }
         $targetRelative = switch ($Target) { 'file' { 'z-file.txt' } 'legacy' { 'Worker' } default { 'Resources' } }
         $targetMarker = switch ($Target) { 'file' { 'z-file.txt' } 'legacy' { 'Worker\legacy.txt' } default { 'Resources\Branding\Cerebral\brand.ini' } }
         $earlierMarker = 'Cerebral.Worker.exe'
@@ -189,13 +195,14 @@ function Invoke-PublicationCase([string]$Kind, [string]$Mode, [string]$Target = 
     if ($Kind -eq 'core') {
         $sourceEngines = Join-Path $source 'Engines'
         $destinationEngines = Join-Path $destination 'Engines'
+        $previousEngines = if ($Target -eq 'grouped') { Join-Path $destination 'Applications\Worker\Engines' } else { $destinationEngines }
         Write-FixtureEngine $sourceEngines 'A' 'bundled-source-A'
         if (-not $Fresh) {
-            Write-FixtureEngine $destinationEngines 'A' 'owner-custom-A'
-            Write-FixtureEngine $destinationEngines 'B' 'owner-custom-B'
+            Write-FixtureEngine $previousEngines 'A' 'owner-custom-A'
+            Write-FixtureEngine $previousEngines 'B' 'owner-custom-B'
         }
-        $expectedEngineFiles = if ($Fresh) { Get-FixtureSnapshot $sourceEngines } else { Get-FixtureSnapshot $destinationEngines }
-        $selectionEngines = if ($Fresh) { $sourceEngines } else { $destinationEngines }
+        $expectedEngineFiles = if ($Fresh) { Get-FixtureSnapshot $sourceEngines } else { Get-FixtureSnapshot $previousEngines }
+        $selectionEngines = if ($Fresh) { $sourceEngines } else { $previousEngines }
         $selectionSlot = if ($Fresh) { 'A' } else { 'B' }
         $expectedSelection = Write-FixtureSelection (Join-Path $destination 'Data\Engine\selection.ini') $selectionEngines $selectionSlot
     }
@@ -228,6 +235,17 @@ function Invoke-PublicationCase([string]$Kind, [string]$Mode, [string]$Target = 
 
     if ($Mode -eq 'Success') {
         Assert-Fixture ($null -eq $caught -and $state.ok) "$name failed: $caught"
+        if ($Target -eq 'grouped') {
+            $legacy = Join-Path $destination 'Applications'
+            Assert-Fixture (Test-Path -LiteralPath (Join-Path $legacy 'Worker\Cerebral.Worker.exe')) 'Core publication retired the old Worker before setup finalization.'
+            $coreInstaller = Join-Path $projectRoot 'setup\Install-CerebralCore.ps1'
+            $refused = $false
+            try { & $coreInstaller -DestinationRoot $destination -FinalizeLegacyLayout -RetainedRoots (Join-Path $legacy 'state') }
+            catch { $refused = $true }
+            Assert-Fixture ($refused -and (Test-Path -LiteralPath $legacy)) 'Finalization admitted a covered retained folder.'
+            & $coreInstaller -DestinationRoot $destination -FinalizeLegacyLayout -RetainedRoots (Join-Path $destination 'Data')
+            Assert-Fixture (-not (Test-Path -LiteralPath $legacy)) 'Finalization kept the previous application layout.'
+        }
         foreach ($relative in $newFiles.Keys) {
             Assert-Fixture ([IO.File]::ReadAllText((Join-Path $destination $relative)) -ceq $newFiles[$relative]) "$name did not publish $relative."
         }
@@ -441,6 +459,8 @@ try {
     }
     foreach ($mode in @('OldMove','NewMove','RollbackMove')) { Invoke-PublicationCase 'core' $mode 'file' }
     Invoke-PublicationCase 'core' 'OldMove' 'legacy'
+    Invoke-PublicationCase 'core' 'Success' 'grouped'
+    Invoke-PublicationCase 'core' 'NewMove' 'grouped'
     Invoke-PublicationCase 'feature' 'FileCollision'
     foreach ($fault in @('MissingFreshEngine','MissingManifest','HashMismatch','BadProtocol','BadEntryType','BadInterface','BadContract','BrokenAssembly','ExistingReparse','SourceReparse','EngineRootReparse','BrokenEngineRootReparse')) {
         Invoke-EngineRejectionCase $fault

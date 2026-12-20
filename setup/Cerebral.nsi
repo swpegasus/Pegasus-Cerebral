@@ -1788,8 +1788,10 @@ FunctionEnd
 Section "-Pegasus Cerebral core" Main
   SectionIn RO
   IfFileExists "$INSTDIR\Applications\*" 0 root_layout_ready
+  ReadINIStr $0 "$INSTDIR\installation.ini" "Cerebral" "Product"
+  StrCmp $0 "PegasusCerebral" root_layout_ready
     SetErrorLevel 1
-    Abort "This package installs the new Cerebral file layout. Select a clean program folder."
+    Abort "This is not a recognized Cerebral installation. Select the existing Cerebral installation or an empty program folder."
   root_layout_ready:
   StrCpy $EarlyGateDiagnosticsStarted 1
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "starting"
@@ -2078,6 +2080,15 @@ Section "-Pegasus Cerebral core" Main
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.WorkerInvitation\DefaultIcon" "" '"$INSTDIR\Cerebral.Integrator.exe",0'
     WriteRegStr HKLM "Software\Classes\Pegasus.Cerebral.WorkerInvitation\shell\open\command" "" '"$INSTDIR\Cerebral.Integrator.exe" --import-worker "%1"'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PegasusCerebralConfiguration"
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PegasusCerebral"
+    ${If} $0 == '"$INSTDIR\Applications\Desktop\Cerebral.Orchestrator.exe" --tray'
+      ClearErrors
+      WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "PegasusCerebral" '"$INSTDIR\Cerebral.Orchestrator.exe" --tray'
+      ${If} ${Errors}
+        SetErrorLevel 1
+        Abort "Cerebral was updated, but Setup could not redirect the existing Windows startup preference. The previous program files were kept."
+      ${EndIf}
+    ${EndIf}
     ${If} $DesktopShortcuts == 1
       Delete "$DESKTOP\Pegasus Cerebral Configuration.lnk"
       Delete "$DESKTOP\Pegasus Cerebral.lnk"
@@ -2087,6 +2098,15 @@ Section "-Pegasus Cerebral core" Main
     ${EndIf}
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   ${EndIf}
+  IfFileExists "$INSTDIR\Applications\*" 0 legacy_layout_finalized
+    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Install-CerebralCore.ps1" -DestinationRoot "$INSTDIR" -FinalizeLegacyLayout -RetainedRoots "$StateDir|$UserDataDir|$ProjectsDir|$ModelsDir|$ToolsDir|$SharedDir"'
+    Pop $0
+    ${If} $0 != 0
+      WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "core-published-legacy-layout-cleanup-incomplete"
+      SetErrorLevel 1
+      Abort "Cerebral was updated, but Setup could not fully remove the previous program layout. Your data was retained. Review the setup log."
+    ${EndIf}
+  legacy_layout_finalized:
   Call SaveComponentVersions
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "complete"
   SetErrorLevel 0

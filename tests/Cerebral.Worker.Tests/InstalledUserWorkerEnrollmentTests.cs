@@ -42,6 +42,22 @@ internal static class InstalledUserWorkerEnrollmentTests
         Check(published == existing && writes == 1, "An admitted fake publication occurs exactly once and confirms its readback.");
         _ = InstalledUserWorkerEnrollment.PublishPrepared(retained, () => stored, () => null, _ => writes++);
         Check(writes == 1, "Idempotent publication rewrote an existing exact document.");
+        const string groupedWorker = @"C:\Program Files\Pegasus\Cerebral\Cerebral.Worker.exe";
+        var upgrade = InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data, existing);
+        Check(upgrade.Binding == existing with { WorkerExecutable = groupedWorker },
+            "Only the Worker executable path should change when updating the prior application layout.");
+        Refuse(() => InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data + "Other", existing),
+            "A layout migration redirected the existing data root.");
+        Refuse(() => InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data,
+            existing with { WorkerExecutable = worker.Replace("Cerebral\\Applications", "Other\\Applications") }),
+            "A layout migration adopted the Worker of another installation.");
+        var migrationWrites = 0;
+        InstalledUserWorkerBinding? migrating = existing;
+        var upgraded = InstalledUserWorkerEnrollment.PublishPrepared(upgrade, () => migrating, () => null,
+            value => { migrationWrites++; migrating = value; });
+        Check(upgraded == upgrade.Binding && migrationWrites == 1, "The grouped Worker binding was not published exactly once.");
+        Refuse(() => InstalledUserWorkerEnrollment.PublishPrepared(upgrade, () => migrating, () => null, _ => migrationWrites++),
+            "A consumed layout migration was replayed.");
         Refuse(() => InstalledUserWorkerEnrollment.PublishPrepared(fresh, () => stored, () => null, _ => writes++), "A changed current enrollment was overwritten.");
         Check(writes == 1, "A changed enrollment reached the fake writer.");
         Refuse(() => InstalledUserWorkerEnrollment.PublishPrepared(fresh, () => throw new InvalidDataException("malformed fixture"), () => null, _ => writes++),

@@ -6,6 +6,12 @@ Local development and conversation platform with one durable Worker and two Wind
 
 ## Build and install
 
+[**Windows installation kit releases**](https://github.com/swpegasus/Pegasus-Cerebral/releases) ·
+[**Installation guide**](docs/INSTALLATION.md)
+
+The signed Windows kit includes the original Cortex companion in `Pegasus-Cortex-Setup`.
+Open `Prerequisites/Downloads.html` for the companion source, guides and prerequisite downloads.
+
 ```powershell
 .\scripts\build.ps1
 ```
@@ -36,7 +42,7 @@ deploy/
   Core/win-x64/runtime/ (model backend)
 ```
 
-On a clean x64 installation, Setup places the three executables directly under `C:\Program Files\Pegasus\Cerebral` by default. The applications share compatible files in that product folder and use the installed Windows .NET runtime. Use a clean program directory for the new layout.
+On x64, Setup places the three executables directly under the registered product directory, normally `C:\Program Files\Pegasus\Cerebral`. The applications share compatible files there and use the installed Windows .NET runtime. Setup can update the recognized previous `Applications` layout in place, retaining the Worker enrollment, engine selection, and data locations. It removes the previous program tree after confirming the new application paths.
 
 Install **Pegasus Cortex 1.2026.09.27.09.32.A or later** before installing Cerebral. The Windows installer checks Cortex offline before changing Cerebral's destination, including in portable mode. It requires the compatible product catalog and execution components; a newer catalog selecting older execution binaries is insufficient. If Cortex is missing or incompatible and the complete separately built `Pegasus-Cortex-Setup` release directory is beside Cerebral setup, interactive setup offers to run its original `PegasusCortexInstaller.exe`, waits for its exit code, and then repeats the admission check. When the installed release is too old, the prompt identifies the action as an upgrade; Cortex owns reuse of its registered locations and installed feature selections. The directory retains Cortex's installer contract, detached signed manifest and public trust metadata unchanged. Cerebral does not re-sign, repack, register, repair, modify trust, or silently select Cortex's optional Codex integration. Cortex remains a separate installation. Without the companion, setup stops with an actionable error.
 

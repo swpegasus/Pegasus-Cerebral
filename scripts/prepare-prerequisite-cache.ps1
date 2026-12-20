@@ -2,7 +2,8 @@
 param(
     [string]$DestinationRoot = (Join-Path $PSScriptRoot '..\.runtime\prerequisites'),
     [string]$ManifestPath = (Join-Path $PSScriptRoot '..\setup\prerequisites.json'),
-    [switch]$SkipVisualStudioLayout
+    [switch]$SkipVisualStudioLayout,
+    [switch]$LinksOnly
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -10,7 +11,71 @@ $destination = [IO.Path]::GetFullPath($DestinationRoot)
 $manifestFile = [IO.Path]::GetFullPath($ManifestPath)
 $manifest = Get-Content -LiteralPath $manifestFile -Raw | ConvertFrom-Json
 if ($manifest.contract -cne 'pegasus.cerebral.prerequisites' -or $manifest.schemaVersion -ne 1) { throw 'Unsupported prerequisite manifest.' }
+
+function New-ReferenceLink([string]$Url, [string]$Label) {
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.UserInfo) {
+        throw "Invalid prerequisite reference URL for $Label."
+    }
+    '<a href="{0}">{1}</a>' -f [Net.WebUtility]::HtmlEncode($uri.AbsoluteUri), [Net.WebUtility]::HtmlEncode($Label)
+}
+
+$rows = foreach ($item in $manifest.components) {
+    $name = [Net.WebUtility]::HtmlEncode([string]$item.name)
+    $version = [Net.WebUtility]::HtmlEncode([string]$item.version)
+    $reference = New-ReferenceLink ([string]$item.source) 'Publisher reference'
+    $download = New-ReferenceLink ([string]$item.download) 'Download'
+    "<tr><th scope=`"row`">$name</th><td>$version</td><td>$reference</td><td>$download</td></tr>"
+}
+$linksPage = @"
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pegasus Cerebral downloads and prerequisites</title>
+<style>
+  body { font: 1rem/1.5 "Segoe UI", sans-serif; margin: 2rem auto; max-width: 55rem; padding: 0 1rem; }
+  td, th { padding: .45rem .75rem; text-align: left; border-bottom: 1px solid GrayText; }
+  table { border-collapse: collapse; }
+  .downloads { margin: 1rem 0; }
+  a { text-underline-offset: .15em; }
+</style>
+<main>
+  <h1>Pegasus Cerebral downloads and prerequisites</h1>
+  <ul class="downloads">
+    <li><a href="https://github.com/swpegasus/Pegasus-Cerebral/releases">Signed Windows kit on GitHub Releases</a></li>
+    <li><a href="https://cerebral.shaynewinter.com/">Pegasus Cerebral website</a></li>
+    <li><a href="https://github.com/swpegasus/Pegasus-Cerebral/blob/main/docs/INSTALLATION.md">Cerebral installation guide</a></li>
+    <li><a href="https://cerebral.shaynewinter.com/cortex/">Cortex product guide</a></li>
+    <li><a href="https://github.com/swpegasus/Pegasus-Cortex/">Cortex source code</a></li>
+  </ul>
+  <p>Keep the extracted kit together and run Cerebral-Setup.exe. The kit includes the signed Cortex prerequisite in Pegasus-Cortex-Setup. A compatible installed Cortex is reused.</p>
+  <h2>Third-party prerequisites</h2>
+  <p>The Windows kit includes the versions below. Setup offers the applicable components.</p>
+  <table>
+    <thead><tr><th>Component</th><th>Kit version</th><th>Reference</th><th>Download</th></tr></thead>
+    <tbody>
+$($rows -join "`n")
+    </tbody>
+  </table>
+</main>
+</html>
+"@
 [IO.Directory]::CreateDirectory($destination) | Out-Null
+$linksPath = Join-Path $destination 'Downloads.html'
+if (-not (Test-Path -LiteralPath $linksPath -PathType Leaf) -or [IO.File]::ReadAllText($linksPath) -cne $linksPage) {
+    $temporaryLinks = $linksPath + '.' + [Guid]::NewGuid().ToString('N') + '.partial'
+    try {
+        [IO.File]::WriteAllText($temporaryLinks, $linksPage)
+        [IO.File]::Move($temporaryLinks, $linksPath, $true)
+    } finally {
+        if (Test-Path -LiteralPath $temporaryLinks -PathType Leaf) { Remove-Item -LiteralPath $temporaryLinks -Force }
+    }
+}
+if ($LinksOnly) {
+    [pscustomobject]@{ links = $linksPath; components = @($manifest.components).Count }
+    return
+}
 Copy-Item -LiteralPath $manifestFile -Destination (Join-Path $destination 'manifest.json') -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\setup\Install-CerebralPrerequisites.ps1') -Destination (Join-Path $destination 'Install-CerebralPrerequisites.ps1') -Force
 

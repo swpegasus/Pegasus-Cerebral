@@ -7,7 +7,8 @@ param(
     [string]$SigningModule,
     [string]$SigningTrustBundleRoot,
     [string]$PublisherThumbprint,
-    [string]$SigningProvider = 'Microsoft Software Key Storage Provider'
+    [string]$SigningProvider = 'Microsoft Software Key Storage Provider',
+    [string]$CortexCompanionRoot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -415,6 +416,16 @@ $pluginRoot = Join-Path $DeployRoot 'Plugins'
 $featureRoot = Join-Path $DeployRoot 'Features'
 $coreRoot = Join-Path $DeployRoot 'win-x64'
 $cortexRoot = Join-Path $DeployRoot 'Pegasus-Cortex-Setup'
+if ($PSBoundParameters.ContainsKey('CortexCompanionRoot')) {
+    if (-not [IO.Path]::IsPathFullyQualified($CortexCompanionRoot)) {
+        throw 'CortexCompanionRoot must be the absolute directory of the original signed Cortex release.'
+    }
+    if ([string]::IsNullOrWhiteSpace($SigningModule)) {
+        throw 'Supply the reviewed Pegasus signing module to verify the original Cortex companion.'
+    }
+    $cortexRoot = [IO.Path]::GetFullPath($CortexCompanionRoot)
+    $admittedCortex = Get-CerebralCortexCompanion -Path $cortexRoot -SigningModule $SigningModule
+}
 Initialize-HostSqlitePackagingGate ([IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')))
 Assert-HostSqlitePackagingRoot $coreRoot
 Assert-HostSqlitePackagingRoot (Join-Path $workerRoot 'win-x64')
@@ -519,7 +530,8 @@ foreach ($required in $supportScripts) {
 }
 $prerequisiteManifest = Join-Path $PrerequisiteRoot 'manifest.json'
 $prerequisiteInstaller = Join-Path $PrerequisiteRoot 'Install-CerebralPrerequisites.ps1'
-foreach ($required in @($prerequisiteManifest, $prerequisiteInstaller)) {
+$prerequisiteDownloads = Join-Path $PrerequisiteRoot 'Downloads.html'
+foreach ($required in @($prerequisiteManifest, $prerequisiteInstaller, $prerequisiteDownloads)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Prerequisite cache is incomplete: $required" }
 }
 $prerequisiteMetadata = Get-Content -LiteralPath $prerequisiteManifest -Raw | ConvertFrom-Json
@@ -620,7 +632,15 @@ $copyReceipts.Add((Invoke-HostSqlitePackagingCopy -Source (Join-Path $workerRoot
     }))
 Assert-HostSqlitePackagingRoot (Join-Path $staging 'Core\win-x64')
 Assert-HostSqlitePackagingRoot (Join-Path $staging 'Workers\win-x64')
-$copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $cortexRoot -Destination (Join-Path $staging 'Pegasus-Cortex-Setup') -Label 'stage/cortex'))
+$stagedCortex = Join-Path $staging 'Pegasus-Cortex-Setup'
+$copyReceipts.Add((Copy-CerebralInstallationKitDirectory -Source $cortexRoot -Destination $stagedCortex -Label 'stage/cortex'))
+if ($PSBoundParameters.ContainsKey('CortexCompanionRoot')) {
+    $copiedCortex = Get-CerebralCortexCompanion -Path $stagedCortex -SigningModule $SigningModule
+    if ($copiedCortex.ManifestSha256 -cne $admittedCortex.ManifestSha256 -or
+        $copiedCortex.SignatureSha256 -cne $admittedCortex.SignatureSha256) {
+        throw 'The Cortex companion changed between selection and staging.'
+    }
+}
     [IO.Directory]::CreateDirectory((Join-Path $staging 'Support')) | Out-Null
     foreach ($support in $supportScripts) { Copy-Item -LiteralPath $support -Destination (Join-Path $staging 'Support') }
 if ($reusablePayloads.Prerequisites -and (New-CerebralHardLinkPayloadClone -Existing (Join-Path $DestinationRoot 'Prerequisites') -Destination (Join-Path $staging 'Prerequisites'))) {
@@ -637,8 +657,8 @@ if ($installerVersion.FileDescription -cne 'Pegasus Cerebral offline installer')
 $version = $installerVersion.FileVersion
 if ([string]::IsNullOrWhiteSpace($version)) { throw 'The Cerebral installer does not contain a file version.' }
 $coreBytes = [long](($corePayloadFiles | Measure-Object Length -Sum).Sum)
-$cortexManifest = Get-Content -LiteralPath (Join-Path $cortexRoot 'package-manifest.json') -Raw | ConvertFrom-Json
-$cortexBytes = [long]((Get-ChildItem -LiteralPath $cortexRoot -File -Recurse | Measure-Object Length -Sum).Sum)
+$cortexManifest = Get-Content -LiteralPath (Join-Path $stagedCortex 'package-manifest.json') -Raw | ConvertFrom-Json
+$cortexBytes = [long]((Get-ChildItem -LiteralPath $stagedCortex -File -Recurse | Measure-Object Length -Sum).Sum)
 $modelIniRows = @($models | ForEach-Object { @{ Name=[string]$_.Name; Bytes=[long]$_.Length } })
 $behaviorPackIniRows = @($behaviorPacks | ForEach-Object {
     @{ PackId=[string]$_.PackId; PackRevision=[string]$_.PackRevision; Bytes=[long]$_.Bytes
@@ -670,6 +690,7 @@ Version: $version
 
 1. Keep the adjacent BehaviorPacks, Core, Models, Prerequisites, Support, Workers, and Pegasus-Cortex-Setup folders together. Run Cerebral-Setup.exe for the Windows x64 desktop and its local x64 Worker. Run Cerebral-Worker-Setup.exe on a Worker-only Windows machine; it selects the native x64 or ARM64 payload automatically. Core application files remain uncompressed; setup stages and atomically publishes them without unpacking one large executable.
 2. Setup silently installs or upgrades the required Pegasus Cortex core from Pegasus-Cortex-Setup. The optional Windows trust certificate is selected by default when absent; the secure Cerebral pipe itself authenticates signed service identity without requiring that certificate. Codex registration and guidance are separate optional components.
+   Open Prerequisites/Downloads.html for the release page, installation guide, and publisher references.
 3. Review prerequisites on the Components page. The machine-wide .NET 10 desktop runtime/SDK and Visual C++ x64 runtime are required and stay selected. Other developer tools are optional, selected by default for the complete workstation profile, and may be deselected. A version-pinned portable build environment belongs in an independently versioned plugin rather than being duplicated by core. WSL may require a restart after its Windows features are enabled. Offline installation-source caching is optional and unchecked by default.
 4. Choose one or more model packages on the Model packages page. The starter package includes Qwen text weights and its matching vision projector. Setup automatically fits context and GPU layers to the detected memory at model load.
 5. Components are installed and updated independently. Put prepackaged .CerebralPlugin and .CerebralFeature archives in the sibling Plugins inbox, then review them in ordinary Cerebral Configuration. Setup only records that inbox; it does not activate component code or publish plugin resources.

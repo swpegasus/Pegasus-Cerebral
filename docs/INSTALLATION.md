@@ -131,6 +131,8 @@ The source worksheet uses these standard locations; existing registered choices 
 
 The reviewed kit includes its admitted installer, adjacent payload/support folders, `kit.ini`, the data-only manifest and detached signature. Version 2 requires both named executables in the same joined inventory; version 1 remains compatible only with the main installer. The first-run source verifies fixed public Pegasus root and publisher pins plus the signed inventory before any optional Windows trust installation. If the admitted kit is not yet trusted by Windows, it can offer a separate confirmation that defaults to **No** before installing the pinned public root/publisher certificates; Setup then uses normal UAC elevation. Invalid or unexpected signatures are rejected. Main, Configuration and the resident Worker remain ordinary-user applications. Development mode refuses automatic installation/trust bootstrap and is not the normal first-run route.
 
+An update from the recognized `Applications` layout keeps the registered data location and moves the Worker executable binding to the product root under the same owner and enrollment ID. The prior program tree remains available until Setup confirms the replacement paths and enrollment. Cortex keeps its own registered data and credentials. A native Cortex credential tied to the prior Worker path requires an owner-approved connection for the new executable.
+
 The original installer process is retained through its outcome and is not automatically replayed after uncertainty. After a successful installer outcome, source first-run code verifies the registration, enrollment and installed payload, then asks the user to close the original copy and open the installed application. It does not continue that original copy against newly registered data. Native outer/direct installer admission and new signed/native bootstrap qualification remain pending as described above.
 
 ## Core operational database folder diagnostics
@@ -148,6 +150,10 @@ pao pwsh src=C:\path\to\Pegasus-Cerebral\scripts\build-installation-kit.ps1 cwd=
 ```
 
 `X:` is the example destination in the retained command. The kit contract accepts a writable local or removable destination; no drive letter is compiled into Cerebral or its packages.
+
+For a combined kit, pass `-CortexCompanionRoot` with the absolute directory of the original signed Cortex release and `-SigningModule` with the reviewed Pegasus signing module. The builder verifies the original Cortex package and copies it directly into `Pegasus-Cortex-Setup` in the kit. A separate copy in the Cerebral deploy tree is unnecessary. Setup reuses Cortex when its registered installation already meets the prerequisites.
+
+Open `Prerequisites/Downloads.html` from the extracted kit for download links, publisher references, and installation guides. The prerequisite cache builder generates this page from its pinned component catalog. Use `scripts/prepare-prerequisite-cache.ps1 -LinksOnly` to refresh that page in the cache without downloading prerequisites again.
 
 The retained publication implementation validates required payloads, checks available space, and builds a sibling staging directory with bounded `robocopy` retries, unbuffered large-file transfer and per-operation file/byte receipts. When model packages or third-party prerequisites are unchanged, a same-volume refresh reuses their existing files through hard links and replaces only changed Cerebral, Cortex, Codex, plugin and catalog-owned payloads. It normally replaces the named kit with one directory rename. If Windows keeps the removable-drive root open, it uses a journaled contained swap: the previous admission marker and payload move into a confined rollback sibling, the new payload moves into place, and `kit.ini` is published last. An ordinary failure restores the previous admitted kit; unresolved cleanup paths are reported instead of silently discarded. The script never cleans the drive root.
 

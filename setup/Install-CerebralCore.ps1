@@ -1,8 +1,10 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Publish')]
 param(
-    [Parameter(Mandatory)][string]$SourceRoot,
+    [Parameter(Mandatory, ParameterSetName='Publish')][string]$SourceRoot,
     [Parameter(Mandatory)][string]$DestinationRoot,
-    [string]$ReceiptPath
+    [string]$ReceiptPath,
+    [Parameter(Mandatory, ParameterSetName='Finalize')][switch]$FinalizeLegacyLayout,
+    [Parameter(Mandatory, ParameterSetName='Finalize')][string]$RetainedRoots
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,22 +38,84 @@ trap {
     }
     throw $failure
 }
-$SourceRoot = [IO.Path]::GetFullPath($SourceRoot)
 $DestinationRoot = [IO.Path]::GetFullPath($DestinationRoot)
 $destinationParent = [IO.Path]::GetDirectoryName($DestinationRoot)
 if ([string]::IsNullOrWhiteSpace($destinationParent) -or $DestinationRoot -eq [IO.Path]::GetPathRoot($DestinationRoot)) {
     throw 'DestinationRoot must be a product directory, not a drive root.'
 }
+$legacyApplications = Join-Path $DestinationRoot 'Applications'
+$applications = @('Worker', 'Integrator', 'Orchestrator')
+
+function Assert-LegacyApplicationLayout {
+    $pending = [Collections.Generic.Stack[string]]::new()
+    $pending.Push($legacyApplications)
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        $attributes = [IO.File]::GetAttributes($directory)
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or -not ($attributes -band [IO.FileAttributes]::Directory)) {
+            throw "The previous application layout is not an ordinary directory: $directory"
+        }
+        foreach ($entry in Get-ChildItem -LiteralPath $directory -Force) {
+            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "The previous application layout contains a redirected file or directory: $($entry.FullName)"
+            }
+            if ($directory -eq $legacyApplications -and ($entry.Name -notin 'Desktop','Worker' -or -not $entry.PSIsContainer)) {
+                throw "The previous application layout contains an unrecognized entry: $($entry.FullName)"
+            }
+            if ($entry.PSIsContainer) { $pending.Push($entry.FullName) }
+        }
+    }
+    foreach ($application in $applications) {
+        $group = if ($application -eq 'Worker') { 'Worker' } else { 'Desktop' }
+        if (-not (Test-Path -LiteralPath (Join-Path $legacyApplications "$group\Cerebral.$application.exe") -PathType Leaf)) {
+            throw "The previous $application program image is missing."
+        }
+    }
+}
+
+for ($ancestor = $DestinationRoot; $null -ne $ancestor; $ancestor = [IO.Path]::GetDirectoryName($ancestor)) {
+    try { $attributes = [IO.File]::GetAttributes($ancestor) }
+    catch [IO.FileNotFoundException] { continue }
+    catch [IO.DirectoryNotFoundException] { continue }
+    if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "The Cerebral program path is redirected: $ancestor" }
+}
+
+if ($FinalizeLegacyLayout) {
+    if (-not (Test-Path -LiteralPath $legacyApplications)) { return }
+    foreach ($path in $RetainedRoots.Split('|')) {
+        if ([string]::IsNullOrWhiteSpace($path)) { continue }
+        $data = [IO.Path]::GetFullPath($path).TrimEnd('\','/')
+        if ($data.Equals($legacyApplications, [StringComparison]::OrdinalIgnoreCase) -or
+            $data.StartsWith($legacyApplications + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The previous application directory overlaps a retained folder.'
+        }
+    }
+    foreach ($application in $applications) {
+        if (-not (Test-Path -LiteralPath (Join-Path $DestinationRoot "Cerebral.$application.exe") -PathType Leaf)) {
+            throw 'The new root-level application layout is incomplete.'
+        }
+    }
+    Assert-LegacyApplicationLayout
+    # This step runs after setup has confirmed the new enrollment, paths, and
+    # shortcuts. Earlier failures leave the prior application tree available.
+    $retired = Join-Path $DestinationRoot ('.core-retired-' + [Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::Move($legacyApplications, $retired)
+    try { Remove-Item -LiteralPath $retired -Recurse -Force }
+    catch { throw [IO.IOException]::new("Cerebral was updated, but the retired program files at '$retired' could not be fully removed.", $_.Exception) }
+    return
+}
+
+$SourceRoot = [IO.Path]::GetFullPath($SourceRoot)
 if (-not (Test-Path -LiteralPath $SourceRoot -PathType Container)) {
     throw "The adjacent Cerebral core payload is missing: $SourceRoot"
 }
 if ($SourceRoot.TrimEnd('\') -eq $DestinationRoot.TrimEnd('\')) {
     throw 'The Cerebral core source and destination must be different directories.'
 }
-if ((Test-Path -LiteralPath (Join-Path $SourceRoot 'Applications')) -or
-    (Test-Path -LiteralPath (Join-Path $DestinationRoot 'Applications'))) {
+if (Test-Path -LiteralPath (Join-Path $SourceRoot 'Applications')) {
     throw 'The Cerebral core package requires a product-root application layout.'
 }
+if (Test-Path -LiteralPath $legacyApplications) { Assert-LegacyApplicationLayout }
 
 function Get-EngineTreeSnapshot([string]$Root) {
     $resolved = [IO.Path]::GetFullPath($Root).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
@@ -127,7 +191,6 @@ function Assert-EngineTreeSnapshot($Expected, $Actual, [string]$Context) {
     }
 }
 
-$applications = @('Worker', 'Integrator', 'Orchestrator')
 foreach ($application in $applications) {
 
     $executable = Join-Path $SourceRoot "Cerebral.$application.exe"
@@ -144,15 +207,26 @@ if (-not (Test-Path -LiteralPath $brandingManifest -PathType Leaf)) {
 # deliberate engine update must use its own lifecycle, independently of core files.
 $sourceEngineRoot = Join-Path $SourceRoot 'Engines'
 $existingEngineRoot = Join-Path $DestinationRoot 'Engines'
+$existingEngineSource = $existingEngineRoot
 $sourceEngineSnapshot = Get-EngineTreeSnapshot $sourceEngineRoot
 $existingEngineSnapshot = Get-EngineTreeSnapshot $existingEngineRoot
+$legacyEngineRoot = Join-Path $legacyApplications 'Worker\Engines'
+$legacyEngineSnapshot = Get-EngineTreeSnapshot $legacyEngineRoot
+if ($null -ne $legacyEngineSnapshot) {
+    if ($null -eq $existingEngineSnapshot) {
+        $existingEngineSource = $legacyEngineRoot
+        $existingEngineSnapshot = $legacyEngineSnapshot
+    } else {
+        Assert-EngineTreeSnapshot $legacyEngineSnapshot $existingEngineSnapshot 'layout upgrade recovery'
+    }
+}
 if ($null -eq $existingEngineSnapshot -and $null -eq $sourceEngineSnapshot) {
     throw 'The fresh core payload is missing its default engine package.'
 }
 $validationWorker = Join-Path $SourceRoot 'Cerebral.Worker.exe'
 $sourceEnginePackages = if ($null -ne $sourceEngineSnapshot) { Get-ValidatedEnginePackages $validationWorker $sourceEngineRoot } else { $null }
 if ($null -ne $existingEngineSnapshot) {
-    Get-ValidatedEnginePackages $validationWorker $existingEngineRoot | Out-Null
+    Get-ValidatedEnginePackages $validationWorker $existingEngineSource | Out-Null
 }
 elseif (-not ($sourceEnginePackages.slots | Where-Object { $_.slot -ceq 'A' -and $_.available })) {
     throw 'The fresh core payload requires a validated default A engine package.'
@@ -201,9 +275,9 @@ try {
             Get-EngineTreeSnapshot $stagedEngineRoot | Out-Null
             Remove-Item -LiteralPath $stagedEngineRoot -Recurse -Force
         }
-        Copy-Item -LiteralPath $existingEngineRoot -Destination $stagePayload -Recurse
+        Copy-Item -LiteralPath $existingEngineSource -Destination $stagePayload -Recurse
         Assert-EngineTreeSnapshot $existingEngineSnapshot (Get-EngineTreeSnapshot $stagedEngineRoot) 'staging'
-        Assert-EngineTreeSnapshot $existingEngineSnapshot (Get-EngineTreeSnapshot $existingEngineRoot) 'pre-publication validation'
+        Assert-EngineTreeSnapshot $existingEngineSnapshot (Get-EngineTreeSnapshot $existingEngineSource) 'pre-publication validation'
     }
     else {
         Assert-EngineTreeSnapshot $sourceEngineSnapshot (Get-EngineTreeSnapshot $stagedEngineRoot) 'fresh staging'
