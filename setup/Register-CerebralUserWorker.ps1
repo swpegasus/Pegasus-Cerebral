@@ -108,11 +108,11 @@ function New-ResidentDataSecurity {
     return $private
 }
 
-function Initialize-ResidentDefault([string]$Selected, [ValidateSet('Cerebral','CerebralProjects')][string]$Leaf) {
+function Initialize-ResidentDefault([string]$Selected) {
     $common = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
     if (!$common) { throw 'Windows did not identify the machine data folder.' }
     $parent = Join-Path $common 'Pegasus'
-    $target = Join-Path $parent $Leaf
+    $target = Join-Path $parent 'Cerebral'
     # Custom locations retain the existing Worker admission rules.
     if ($Selected.TrimEnd('\') -ine $target) { return }
     Assert-PlainAncestors $target
@@ -177,7 +177,7 @@ try {
         exit 0
     }
     if ($PSCmdlet.ParameterSetName -eq 'Data') {
-        Initialize-ResidentDefault $DataDirectory 'Cerebral'
+        Initialize-ResidentDefault $DataDirectory
         exit 0
     }
     $WorkerPath = [IO.Path]::GetFullPath($WorkerPath)
@@ -226,7 +226,9 @@ try {
         }
     } finally { foreach ($lease in $leases) { $lease.Dispose() } }
     if ($PreflightOnly) {
-        if ($ProjectsDirectory) { Initialize-ResidentDefault $ProjectsDirectory 'CerebralProjects' }
+        # The Worker creates the workspace only after checking it against all
+        # private roots. Project files have a separate sharing policy.
+        if ($ProjectsDirectory) { Assert-PlainAncestors $ProjectsDirectory }
         Write-Receipt $true 'Desktop replacement preflight observed no active installed Cerebral process or root owner; no SCM change.' @{ preflightOnly=$true; serviceChanged=$false; started=$false }
         exit 0
     }

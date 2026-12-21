@@ -11,6 +11,12 @@ Open **Kit → Prerequisites → Downloads.html** for the optional developer too
 
 For an existing installation, keep the registered data and project locations. Close the running applications normally before updating. Setup protects new default folders when it creates them. If an existing folder allows other users to change the Worker's data, pause and review those permissions with the machine administrator. Setup leaves existing permissions in place.
 
+## Project access in the next desktop build
+
+A new default `CerebralProjects` workspace lets signed-in Windows users and local Workers create projects and edit their contents. Keep secrets and trusted executables outside this folder. Cerebral still checks each agent's allowed paths and tools. Windows folder access alone gives no access to the Worker connection, database or Cortex.
+
+Setup preserves existing shared permissions and keeps private custom workspaces private. Give a shared workspace its own path outside application data, profiles, models, tools and internal Shared storage. The December 21 download predates this change and can reject a shared project directory during an update.
+
 ## Windows x64 verification
 
 The [December 21 combined kit](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221) pairs Cerebral 0.2.23 with Cortex 2.2026.12.21.02.15.A. Download all five parts. Allow extra time on an offline PC. Windows took about one hour to install the prerequisites in the clean test environment.

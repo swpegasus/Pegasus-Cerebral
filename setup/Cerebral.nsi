@@ -619,7 +619,7 @@ Function ProjectsPageCreate
   ${NSD_CreateBrowseButton} 80% 78u 20% 16u "Browse..."
   Pop $BaseBrowseButton
   ${NSD_OnClick} $BaseBrowseButton BrowseData
-  ${NSD_CreateLabel} 0 100u 100% 12u "Agent workspace root:"
+  ${NSD_CreateLabel} 0 100u 100% 12u "Projects (new default shared by Windows users and Workers)"
   Pop $ProjectsTitleLabel
   ${NSD_CreateDirRequest} 0 115u 78% 14u "$ProjectsDir"
   Pop $ProjectsInput

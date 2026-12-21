@@ -734,17 +734,27 @@ public static class ManagementCommands
             requested = InstallationPaths.RegisteredProjectsDirectory(install, data) ??
                 (string.IsNullOrWhiteSpace(previous?.ProjectsDirectory) ? DefaultInstalledProjectsDirectory() : previous.ProjectsDirectory);
         projects = ValidateInstallerProjectDirectory(requested, data, install, cortex);
-        Directory.CreateDirectory(projects);
-        projects = ValidateInstallerProjectDirectory(projects, data, install, cortex);
         var models = ValidateInstallerMutableDirectory(options.GetValueOrDefault("--models") ?? previous?.ModelDirectory ?? Path.Combine(data, "models"), install, cortex, "Model");
         var tools = ValidateInstallerMutableDirectory(options.GetValueOrDefault("--tools") ?? previous?.ToolsDirectory ?? Path.Combine(data, "Tools"), install, cortex, "Portable tool");
         var shared = ValidateInstallerMutableDirectory(options.GetValueOrDefault("--shared") ?? previous?.SharedDirectory ?? Path.Combine(data, "Shared"), install, cortex, "Shared");
+        var sharedProjects = false;
+        if (resident)
+        {
+            var registration = InstallationPaths.InspectRegistration();
+            if (registration.State != InstallationPaths.RegistrationState.Complete ||
+                registration.BaseDirectory is null || registration.UserDataDirectory is null)
+                throw new InvalidDataException("Complete Cerebral registration is required before configuring project access.");
+            sharedProjects = InstallerProjectAccess.EnsureWorkspace(projects, identity.User!.Value,
+                [data, registration.BaseDirectory, registration.UserDataDirectory, models, tools, shared]);
+        }
+        else Directory.CreateDirectory(projects);
+        projects = ValidateInstallerProjectDirectory(projects, data, install, cortex);
         Directory.CreateDirectory(models);
         Directory.CreateDirectory(tools);
         Directory.CreateDirectory(shared);
         if (resident)
             InstalledUserWorkerEnrollment.GrantInstallerMutableRoots(Path.Combine(AppContext.BaseDirectory, "Cerebral.Worker.exe"),
-                data, [projects, models, tools, shared]);
+                data, sharedProjects ? [models, tools, shared] : [projects, models, tools, shared]);
         else foreach (var (path, label) in new[] { (projects, "project"), (models, "model"), (tools, "portable tool"), (shared, "shared") })
         {
             var acl = await RunAsync(Path.Combine(Environment.SystemDirectory, "icacls.exe"), [path, "/grant", "*S-1-5-19:(OI)(CI)M"]);
@@ -974,7 +984,7 @@ public static class ManagementCommands
         return path;
     }
 
-    private static bool DirectoryInside(string candidate, string root) =>
+    internal static bool DirectoryInside(string candidate, string root) =>
         candidate.Equals(root, StringComparison.OrdinalIgnoreCase) || candidate.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     private static async Task<int> ConnectorAsync(string action, string? dataDirectory, string? settingsPath, string? keyPath, string? workerPath)
