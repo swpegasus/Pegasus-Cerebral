@@ -122,10 +122,7 @@ internal static class WorkerInvitationOutput
             using var handle = OpenDirectory(path, FileListDirectory, 3, IntPtr.Zero, 3,
                 FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
             if (handle.IsInvalid) throw new IOException("Invitation directory inspection is unavailable.");
-            RequireHeldPath(handle, path, directory: true);
-            var security = SecurityFromHandle(handle, sid, nearest && leafExists, directory: true);
-            if (nearest && leafExists) RequirePrivateSecurity(security, sid);
-            else RequireSafeAncestor((DirectorySecurity)security, sid);
+            RequireDirectory(handle, path, sid, privateLeaf: nearest && leafExists);
             nearest = false;
         }
     }
@@ -162,10 +159,7 @@ internal static class WorkerInvitationOutput
                 FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
             if (handle.IsInvalid) { handle.Dispose(); throw new IOException("Invitation directory custody is unavailable."); }
             handles.Add(handle);
-            RequireHeldPath(handle, path, directory: true);
-            var security = SecurityFromHandle(handle, sid, path.Equals(directory, Paths), directory: true);
-            if (path.Equals(directory, Paths)) RequirePrivateSecurity(security, sid);
-            else RequireSafeAncestor((DirectorySecurity)security, sid);
+            RequireDirectory(handle, path, sid, privateLeaf: path.Equals(directory, Paths));
         }
     }
 
@@ -204,7 +198,32 @@ internal static class WorkerInvitationOutput
     }
 
     [SupportedOSPlatform("windows")]
-    private static FileSystemSecurity SecurityFromHandle(SafeFileHandle handle, string sid, bool privateLeaf, bool directory)
+    private static void RequireDirectory(SafeFileHandle handle, string path, string sid, bool privateLeaf)
+    {
+        RequireHeldPath(handle, path, directory: true);
+        var systemVolume = !privateLeaf && path.Equals(Path.GetPathRoot(Environment.SystemDirectory), Paths) &&
+            new DriveInfo(path).DriveType == DriveType.Fixed && IsVolumeRoot(handle);
+        var security = SecurityFromHandle(handle, sid, privateLeaf, directory: true, systemVolume);
+        if (privateLeaf) RequirePrivateSecurity(security, sid);
+        else RequireSafeAncestor((DirectorySecurity)security, sid, systemVolume);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool IsVolumeRoot(SafeFileHandle handle)
+    {
+        // Require the opened directory itself to be the volume, never a mapped subfolder.
+        const string prefix = @"\\?\Volume{";
+        var final = new StringBuilder(64);
+        var count = GetFinalPathNameByHandle(handle, final, final.Capacity, 1); // VOLUME_NAME_GUID
+        if (count != prefix.Length + 38 || final.Length != count) return false;
+        var path = final.ToString();
+        return path.StartsWith(prefix, Paths) && path.EndsWith(@"}\", StringComparison.Ordinal) &&
+            Guid.TryParseExact(path.AsSpan(prefix.Length, 36), "D", out _);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static FileSystemSecurity SecurityFromHandle(SafeFileHandle handle, string sid, bool privateLeaf, bool directory,
+        bool systemVolume = false)
     {
         var status = GetSecurityInfo(handle, 1, 5, out _, out _, out _, out _, out var descriptor);
         if (status != 0 || descriptor == IntPtr.Zero)
@@ -215,7 +234,7 @@ internal static class WorkerInvitationOutput
             if (length is 0 or > 65536) throw new InvalidDataException("The invitation security descriptor is not bounded.");
             var bytes = new byte[checked((int)length)];
             Marshal.Copy(descriptor, bytes, 0, bytes.Length);
-            RequireRawAccessDescriptor(bytes, sid, privateLeaf);
+            RequireRawAccessDescriptor(bytes, sid, privateLeaf, systemVolume);
             FileSystemSecurity security = directory ? new DirectorySecurity() : new FileSecurity();
             security.SetSecurityDescriptorBinaryForm(bytes);
             return security;
@@ -251,9 +270,9 @@ internal static class WorkerInvitationOutput
     }
 
     [SupportedOSPlatform("windows")]
-    private static void RequireSafeAncestor(DirectorySecurity security, string sid)
+    private static void RequireSafeAncestor(DirectorySecurity security, string sid, bool systemVolume)
     {
-        RequireRawAccessDescriptor(security.GetSecurityDescriptorBinaryForm(), sid, privateLeaf: false);
+        RequireRawAccessDescriptor(security.GetSecurityDescriptorBinaryForm(), sid, privateLeaf: false, systemVolume);
         var owner = security.GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
         if (owner is null || owner.Value != sid && owner.Value is not ("S-1-5-18" or "S-1-5-32-544" or
                 "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"))
@@ -266,14 +285,21 @@ internal static class WorkerInvitationOutput
             if (rule.AccessControlType == AccessControlType.Allow &&
                 (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
                 rule.IdentityReference.Value != sid && rule.IdentityReference.Value is not ("S-1-5-18" or "S-1-5-32-544") &&
-                (rule.FileSystemRights & replacement) != 0)
+                (rule.FileSystemRights & replacement) != 0 &&
+                !IsVolumeModify(systemVolume, rule.IdentityReference.Value, (uint)rule.FileSystemRights))
                 throw new PrivateDefaultIneligibleException("An invitation ancestor permits foreign replacement.");
     }
+
+    // Modify on the Windows volume itself grants no right to delete a child,
+    // change permissions or take ownership. Each child still has its own checks.
+    private static bool IsVolumeModify(bool systemVolume, string principal, uint rights) =>
+        systemVolume && principal == "S-1-5-11" &&
+        rights == (uint)(FileSystemRights.Modify | FileSystemRights.Synchronize);
 
     // This pure check precedes .NET's common-rule projection; a null DACL or an
     // unprojected ACE must never appear to be an empty, harmless rule list.
     [SupportedOSPlatform("windows")]
-    internal static void RequireRawAccessDescriptor(byte[] bytes, string sid, bool privateLeaf)
+    internal static void RequireRawAccessDescriptor(byte[] bytes, string sid, bool privateLeaf, bool systemVolume = false)
     {
         if (bytes is null || bytes.Length is < 20 or > 65536)
             throw new InvalidDataException("Invitation access policy is unavailable or oversized.");
@@ -299,7 +325,7 @@ internal static class WorkerInvitationOutput
             var rights = unchecked((uint)common.AccessMask);
             if ((rights & ~(knownFileRights | genericRights)) != 0 ||
                 (!trusted && (privateLeaf || (ace.AceFlags & AceFlags.InheritOnly) == 0 &&
-                    (rights & ~foreignReadAndAppend) != 0)))
+                    (rights & ~foreignReadAndAppend) != 0 && !IsVolumeModify(systemVolume, principal, rights))))
                 throw new UnauthorizedAccessException("Invitation access policy grants unsupported or foreign mutation rights.");
         }
     }

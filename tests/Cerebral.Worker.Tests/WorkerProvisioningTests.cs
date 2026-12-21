@@ -102,6 +102,17 @@ public static class WorkerProvisioningTests
                 var foreign = new SecurityIdentifier("S-1-5-11");
                 var ownerAllow = Allow(operatorSid, (int)FileSystemRights.FullControl);
                 var safeRead = Allow(foreign, unchecked((int)0x001200A9));
+                var volumeModify = Descriptor(new SecurityIdentifier("S-1-5-18"), Allow(foreign, 0x001301bf), ownerAllow);
+                WorkerInvitationOutput.RequireRawAccessDescriptor(volumeModify, operatorSid.Value, false, systemVolume: true);
+                Check(RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(volumeModify, operatorSid.Value, false)) &&
+                      RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(volumeModify, operatorSid.Value, true, true)) &&
+                      RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                          Descriptor(operatorSid, Allow(new SecurityIdentifier("S-1-5-32-545"), 0x001301bf)), operatorSid.Value, false, true)),
+                    "only a verified system volume can carry the authenticated-users Modify rule");
+                foreach (var dangerous in new[] { 0x40, 0x40000, 0x80000 })
+                    Check(RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(
+                        Descriptor(operatorSid, Allow(foreign, 0x001301bf | dangerous)), operatorSid.Value, false, true)),
+                        "volume cannot grant child deletion, DACL changes or ownership");
                 var safeDescriptor = Descriptor(operatorSid, Deny(foreign, 0x2), safeRead, ownerAllow);
                 WorkerInvitationOutput.RequireRawAccessDescriptor(safeDescriptor, operatorSid.Value, privateLeaf: false);
                 Check(RejectsAccess(() => WorkerInvitationOutput.RequireRawAccessDescriptor(safeDescriptor,
