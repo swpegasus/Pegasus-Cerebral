@@ -26,3 +26,4 @@ tools/SharedInstallerNative/v1/PegasusBootstrapGuard.cpp -text !eol
 *.ico binary
 *.woff binary
 *.woff2 binary
+tools/SharedInstallerPublication/v1/Pegasus.InstallerPublication.psm1 text eol=lf

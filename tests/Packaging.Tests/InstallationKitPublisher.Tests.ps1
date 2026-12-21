@@ -43,6 +43,29 @@ function New-TestKit([string]$Path, [string]$Tag, [switch]$Legacy, [switch]$PreM
 }
 
 try {
+    if ($IsWindows) {
+        Import-Module (Join-Path $projectRoot 'scripts\Cerebral.InstallationManifest.psm1') -Force
+        $deepKit = Join-Path $testRoot 'deep'
+        $deep = Join-Path (Join-Path $deepKit ('a' * 115)) ('b' * 115)
+        [void][IO.Directory]::CreateDirectory($deep)
+        foreach ($exe in 'Cerebral-Setup.exe','Cerebral-Worker-Setup.exe') {
+            [IO.File]::WriteAllText((Join-Path $deepKit $exe), 'fixture')
+        }
+        $payload = Join-Path $deep 'payload.vsix'
+        [IO.File]::WriteAllText($payload, 'fixture')
+        $unsigned = New-CerebralInstallationManifest -Root $deepKit -ReleaseVersion '0.0.1'
+        Assert-CerebralInstallationManifestInventory -Manifest $unsigned
+        foreach ($target in $deep,$payload) {
+            $ads = '\\?\' + $target + ':test'
+            [IO.File]::WriteAllText($ads, 'unlisted')
+            try {
+                Assert-CerebralInstallationManifestInventory -Manifest $unsigned
+                throw 'Deep layout alternate stream was accepted.'
+            } catch {
+                if ($_.Exception.Message -notmatch 'must not contain alternate data streams') { throw }
+            } finally { [IO.File]::Delete($ads) }
+        }
+    }
     $rootFiles = @(foreach ($entry in 'PegasusCortex','PegasusCortex.Setup','pao','PegasusCortex.Semantics',
         'PegasusCortex.Host','PegasusCortex.ExecutionService','Pegasus.AgentOps.ProcessHost','Pegasus.AgentOps.UiHost') {
         foreach ($ext in 'exe','dll','deps.json','runtimeconfig.json') { "$entry.$ext" }
@@ -379,6 +402,60 @@ selection=review-required
     Assert-True (-not (Test-Path -LiteralPath (Split-Path -Parent $unsignedDestination))) 'The signing gate created a destination parent before refusing.'
 
     $kitBuilderSource = Get-Content -LiteralPath (Join-Path $projectRoot 'scripts\build-installation-kit.ps1') -Raw
+    # Exercise the real preflight in isolation with inert ZIP entries. No setup
+    # program, compiler or download is run by this layout-shape fixture.
+    $kitErrors = $null
+    $kitAst = [Management.Automation.Language.Parser]::ParseInput($kitBuilderSource,[ref]$null,[ref]$kitErrors)
+    Assert-True ($kitErrors.Count -eq 0) 'The installation kit builder must parse.'
+    $vsGate = $kitAst.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Assert-CerebralVisualStudioLayout'
+    },$false).Body.GetScriptBlock()
+    Assert-True ($kitBuilderSource.Contains('Assert-CerebralVisualStudioLayout -Root $PrerequisiteRoot -Components $prerequisiteMetadata.components')) 'The builder must check the Visual Studio cache before staging.'
+    $vsRoot = Join-Path $testRoot 'prerequisites'
+    $layout = Join-Path $vsRoot 'vs-buildtools-layout'
+    $component = [pscustomobject]@{ id='vs-buildtools'; file='vs-buildtools-layout/vs_BuildTools.exe' }
+    [void][IO.Directory]::CreateDirectory($layout)
+    [IO.File]::WriteAllText((Join-Path $vsRoot $component.file),'MZ-inert-bootstrapper')
+    function Assert-VsRefused([string]$Case) {
+        $refused = $false
+        try { & $vsGate $vsRoot @($component) } catch { $refused = $true }
+        Assert-True $refused "Visual Studio layout admitted $Case."
+    }
+    function New-InertZip([string]$Path, [string[]]$Entries) {
+        $zip = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($name in $Entries) {
+                $part = $zip.CreateEntry($name).Open()
+                try { $part.WriteByte(1) } finally { $part.Dispose() }
+            }
+        } finally { $zip.Dispose() }
+    }
+    Assert-VsRefused 'only a bootstrapper'
+    $layoutPath = Join-Path $layout 'Layout.json'
+    $request = '{"productId":"Microsoft.VisualStudio.Product.BuildTools","installChannelUri":".\\ChannelManifest.json","installCatalogUri":".\\Catalog.json","add":["Microsoft.VisualStudio.Workload.VCTools;includeRecommended"]}'
+    [IO.File]::WriteAllText($layoutPath, $request)
+    $channelPath = Join-Path $layout 'ChannelManifest.json'
+    $channelContents = '{"info":{"buildVersion":"18.1.2.3"},"channelItems":[{"type":"ChannelProduct","id":"Microsoft.VisualStudio.Product.BuildTools","version":"18.1.2.3"}]}'
+    [IO.File]::WriteAllText($channelPath, $channelContents)
+    [IO.File]::WriteAllText((Join-Path $layout 'Catalog.json'), '{"info":{"buildVersion":"18.1.2.3"},"packages":[{"id":"Microsoft.VisualCpp.Tools.HostX64.TargetX64","chip":"x64","dependencies":{"Microsoft.VC.14.50.Tools.HostX64.TargetX64.base":"14.50.1"}}]}')
+    New-InertZip (Join-Path $layout 'vs_installer.opc') @('Contents/setup.exe')
+    Assert-VsRefused 'metadata without the compiler payload'
+    $vc = Join-Path $layout 'Microsoft.VC.14.50.Tools.HostX64.TargetX64.base,version=14.50.1,chip=x64'
+    [void][IO.Directory]::CreateDirectory($vc)
+    $bin = 'Contents/VC/Tools/MSVC/14.50.1/bin/Hostx64/x64'
+    $archive = Join-Path $vc 'payload.vsix'
+    New-InertZip $archive @("$bin/cl.exe")
+    Assert-VsRefused 'a compiler without the linker'
+    [IO.File]::Move($archive, (Join-Path $vc 'incomplete.zip'))
+    New-InertZip $archive @("$bin/cl.exe","$bin/link.exe")
+    & $vsGate $vsRoot @($component)
+    [IO.File]::Move($channelPath, (Join-Path $layout 'previous.json'))
+    Assert-VsRefused 'a missing channel manifest'
+    [IO.File]::WriteAllText($channelPath, $channelContents.Replace('18.1.2.3','18.1.2.4'))
+    Assert-VsRefused 'a channel manifest from another build'
+    [IO.File]::WriteAllText($channelPath, $channelContents)
+    [IO.File]::WriteAllText($layoutPath, $request.Replace(';includeRecommended', ''))
+    Assert-VsRefused 'an incomplete workload selection'
     $finalPairBoundary = $kitBuilderSource.IndexOf('function Assert-CerebralFinalNativeOuterPair {',[StringComparison]::Ordinal)
     $pairGate = $kitBuilderSource.IndexOf("throw 'The two native outer entrypoints and their embedded bootstrap resources must be qualified before a version 2 installation kit can be staged or signed.'",[StringComparison]::Ordinal)
     Assert-True ($finalPairBoundary -ge 0 -and $pairGate -gt $finalPairBoundary -and

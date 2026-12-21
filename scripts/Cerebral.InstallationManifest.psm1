@@ -1,6 +1,16 @@
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'Cerebral.ReleaseImage.ps1')
 
+function Assert-CerebralKitStreams([IO.FileSystemInfo]$Item) {
+    # FindFirstStreamW needs extended names for deep VS offline layout entries.
+    # Use only the enumerated, non-reparse local path, never a manifest field.
+    $path = $Item.FullName
+    if ($path -match '^[A-Za-z]:\\' -and $path.Length -ge 248) { $path = '\\?\' + $path }
+    foreach ($stream in @(Get-Item -LiteralPath $path -Force -Stream * -ErrorAction Stop)) {
+        if ($stream.Stream -ne ':$DATA') { throw 'Kit entries must not contain alternate data streams.' }
+    }
+}
+
 function Assert-CerebralInstallationCms {
     param([byte[]]$Content, [byte[]]$Signature, $RootCertificate, $Publisher)
 
@@ -60,9 +70,7 @@ function New-CerebralInstallationManifest {
     $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\','/')
     $rootItem = Get-Item -LiteralPath $rootPath -Force -ErrorAction Stop
     if (-not $rootItem.PSIsContainer -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Kit root must be an ordinary directory.' }
-    foreach ($stream in @(Get-Item -LiteralPath $rootPath -Stream * -ErrorAction Stop)) {
-        if ($stream.Stream -ne ':$DATA') { throw 'Kit directories must not contain alternate data streams.' }
-    }
+    Assert-CerebralKitStreams $rootItem
     $envelope = Join-Path $rootPath 'installation-manifest.ps1'
     $signaturePath = Join-Path $rootPath 'installation-manifest.p7s'
     if ((Test-Path -LiteralPath $envelope) -or (Test-Path -LiteralPath $signaturePath)) { throw 'Installation manifest or bootstrap signature already exists.' }
@@ -73,9 +81,7 @@ function New-CerebralInstallationManifest {
         $relative = [IO.Path]::GetRelativePath($rootPath, $entry.FullName).Replace('\','/')
         if ([IO.Path]::IsPathRooted($relative) -or $relative.Contains(':') -or @($relative.Split('/') | Where-Object { $_ -in @('', '.', '..') }).Count) { throw 'Invalid kit path.' }
         if (-not $names.Add($relative)) { throw 'Case-colliding kit paths.' }
-        foreach ($stream in @(Get-Item -LiteralPath $entry.FullName -Stream * -ErrorAction Stop)) {
-            if ($stream.Stream -ne ':$DATA') { throw 'Kit entries must not contain alternate data streams.' }
-        }
+        Assert-CerebralKitStreams $entry
         if ($entry.PSIsContainer) { continue }
         if ($relative -iin @('installation-manifest.ps1', 'installation-manifest.p7s')) { throw 'Reserved manifest path exists.' }
         if ($items.Count -ge 20000) { throw 'Kit exceeds the manifest file limit.' }
@@ -225,16 +231,12 @@ function Assert-CerebralInstallationManifestInventory {
     }
     & $checkEnvelope
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($stream in @(Get-Item -LiteralPath $rootPath -Stream * -ErrorAction Stop)) {
-        if ($stream.Stream -ne ':$DATA') { throw 'Kit directory acquired an alternate data stream.' }
-    }
+    Assert-CerebralKitStreams $rootItem
     foreach ($entry in Get-ChildItem -LiteralPath $rootPath -Force -Recurse -ErrorAction Stop) {
         if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Kit acquired a link or reparse point.' }
         $relative = [IO.Path]::GetRelativePath($rootPath, $entry.FullName).Replace('\','/')
         if (-not $seen.Add($relative)) { throw 'Kit acquired a case-colliding path.' }
-        foreach ($stream in @(Get-Item -LiteralPath $entry.FullName -Stream * -ErrorAction Stop)) {
-            if ($stream.Stream -ne ':$DATA') { throw 'Kit entry acquired an alternate data stream.' }
-        }
+        Assert-CerebralKitStreams $entry
         if ($entry.PSIsContainer -or $relative -ceq 'installation-manifest.ps1' -or $relative -ceq 'installation-manifest.p7s') { continue }
         $row = $null
         if (-not $expectedByPath.TryGetValue($relative, [ref]$row)) { throw "Kit acquired an undeclared file: $relative" }

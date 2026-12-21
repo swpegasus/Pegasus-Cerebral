@@ -80,7 +80,7 @@ function Initialize-HostSqlitePackagingGate([string]$ProjectRoot) {
     if ('Cerebral.Worker.HostSqlitePackagingCohort' -as [type]) { throw 'A packaging cohort type was loaded before its fixed source admission.' }
     $sourceRows = @(
         @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Worker\HostSqliteProfileAdmission.cs'); Bytes=7997; Sha='8f51ddfb8c3d90b1522f2b3342be9b2ef5c171cd65f206e0a3fa943b56c58cbc' },
-        @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Worker\HostPhysicalResourceCustody.cs'); Bytes=29454; Sha='b2755ae43081b207578837efc75ded1bb974383ae050d3355ca9c337ee6ad312' },
+        @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Worker\HostPhysicalResourceCustody.cs'); Bytes=29664; Sha='c21236ed45a006da24e6fc9ced58a1a8f83492d8e1a7bc8942fd0c1c7f0df4b9' },
         @{ Path=(Join-Path $ProjectRoot 'src\Cerebral.Core\CanonicalLocalPathValidation.cs'); Bytes=1844; Sha='fa30535bc4779dba8e0ef4323df18e154a0695ef4f5e168c50429f00c7dbcdc1' }
     )
     $sourceStreams = [Collections.Generic.List[IO.FileStream]]::new()
@@ -573,6 +573,68 @@ function Assert-InstallerPayload([string]$Path) {
         default { throw "Unsupported prerequisite installer type: $Path" }
     }
 }
+function Assert-CerebralVisualStudioLayout {
+    param([string]$Root, [object[]]$Components)
+    # Setup requests this workload with --noWeb. A valid PE bootstrapper cannot
+    # supply the installer engine or compiler when the machine is offline.
+    $vs = @($Components | Where-Object id -eq 'vs-buildtools')
+    if ($vs.Count -ne 1 -or $vs[0].file -cne 'vs-buildtools-layout/vs_BuildTools.exe') {
+        throw 'The prerequisite cache must contain one Visual Studio Build Tools offline layout.'
+    }
+    $layout = Join-Path $Root 'vs-buildtools-layout'
+    function Require-LayoutItem([string]$Path, [bool]$Directory = $false) {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $item.PSIsContainer -ne $Directory -or (-not $Directory -and $item.Length -eq 0) -or
+            ($item.Extension -ieq '.json' -and $item.Length -gt 64MB)) {
+            throw "Invalid Visual Studio offline layout entry: $Path"
+        }
+    }
+    Require-LayoutItem $layout $true
+    foreach ($name in 'vs_BuildTools.exe','ChannelManifest.json','Catalog.json','Layout.json','vs_installer.opc') {
+        Require-LayoutItem (Join-Path $layout $name)
+    }
+
+    $request = Get-Content -LiteralPath (Join-Path $layout 'Layout.json') -Raw | ConvertFrom-Json -AsHashtable
+    $channel = Get-Content -LiteralPath (Join-Path $layout 'ChannelManifest.json') -Raw | ConvertFrom-Json -AsHashtable
+    $catalog = Get-Content -LiteralPath (Join-Path $layout 'Catalog.json') -Raw | ConvertFrom-Json -AsHashtable
+    $build = $catalog.info.buildVersion
+    if ($request.productId -cne 'Microsoft.VisualStudio.Product.BuildTools' -or
+        $request.installChannelUri -ine '.\ChannelManifest.json' -or $request.installCatalogUri -ine '.\Catalog.json' -or
+        $request.add -cnotcontains 'Microsoft.VisualStudio.Workload.VCTools;includeRecommended' -or
+        $build -isnot [string] -or $build -notmatch '^18\.\d+\.\d+\.\d+$' -or $channel.info.buildVersion -cne $build -or
+        -not $channel.channelItems.Where({ $_.type -eq 'ChannelProduct' -and $_.id -eq $request.productId -and $_.version -eq $build })) {
+        throw 'The offline layout must select the Visual Studio 18 Build Tools C++ workload with matching channel and catalog.'
+    }
+
+    # Follow the catalog's current toolset dependency instead of accepting a
+    # leftover compiler from another layout version. Only inspect ZIP directories.
+    $tool = @($catalog.packages.Where({ $_.id -eq 'Microsoft.VisualCpp.Tools.HostX64.TargetX64' -and $_.chip -eq 'x64' }))
+    if ($tool.Count -ne 1) { throw 'The offline catalog must identify one native x64 C++ toolset.' }
+    $base = @($tool[0].dependencies.Keys -match '^Microsoft\.VC\.\d+\.\d+\.Tools\.HostX64\.TargetX64\.base$')
+    if ($base.Count -ne 1 -or $tool[0].dependencies[$base[0]] -isnot [string] -or
+        $tool[0].dependencies[$base[0]] -notmatch '^\d+\.\d+\.\d+$') {
+        throw 'The offline catalog lacks a versioned x64 C++ compiler dependency.'
+    }
+    $package = Join-Path $layout ("{0},version={1},chip=x64" -f $base[0], $tool[0].dependencies[$base[0]])
+    Require-LayoutItem $package $true
+    $payload = Join-Path $package 'payload.vsix'
+    Require-LayoutItem $payload
+    $engine = [IO.Compression.ZipFile]::OpenRead((Join-Path $layout 'vs_installer.opc'))
+    try {
+        $setup = $engine.GetEntry('Contents/setup.exe')
+        if ($null -eq $setup -or $setup.Length -le 0) { throw 'The offline Visual Studio installer engine is missing.' }
+    } finally { $engine.Dispose() }
+    $tools = [IO.Compression.ZipFile]::OpenRead($payload)
+    try {
+        $compiler = @($tools.Entries.Where({ $_.FullName -match '^Contents/VC/Tools/MSVC/[\d.]+/bin/Hostx64/x64/cl\.exe$' -and $_.Length -gt 0 }))
+        $linker = if ($compiler.Count -eq 1) { $tools.GetEntry(($compiler[0].FullName -replace '/cl\.exe$', '/link.exe')) }
+        if ($null -eq $linker -or $linker.Length -le 0) {
+            throw 'The offline Visual Studio workload lacks the x64 compiler and linker.'
+        }
+    } finally { $tools.Dispose() }
+}
+Assert-CerebralVisualStudioLayout -Root $PrerequisiteRoot -Components $prerequisiteMetadata.components
 foreach ($item in $prerequisiteMetadata.components) {
     if ($null -eq $item.PSObject.Properties['required'] -or $item.required -isnot [bool] -or
         $null -eq $item.PSObject.Properties['default'] -or $item.default -isnot [bool]) {
