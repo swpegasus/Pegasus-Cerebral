@@ -78,6 +78,7 @@ if ($LinksOnly) {
 }
 Copy-Item -LiteralPath $manifestFile -Destination (Join-Path $destination 'manifest.json') -Force
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\setup\Install-CerebralPrerequisites.ps1') -Destination (Join-Path $destination 'Install-CerebralPrerequisites.ps1') -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\setup\Cerebral.PrerequisiteDiscovery.ps1') -Destination (Join-Path $destination 'Cerebral.PrerequisiteDiscovery.ps1') -Force
 
 function AssertInstallerPayload([string]$Path, [string]$ExpectedExtension = '') {
     $stream = [IO.File]::OpenRead($Path)

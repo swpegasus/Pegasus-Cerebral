@@ -17,14 +17,14 @@ public static class CortexManagedCredentialLocator
             : Resolve(binding, ownerSid, InstalledCortexDiscovery.ReadRegistered());
     }
 
-    /// <summary>Pure location projection for callers with an already admitted Cortex registration.</summary>
+    /// <summary>Relocate only an exact old state reference whose host is still selected by the active catalog.</summary>
     public static Resolution Resolve(CortexNativeConnection binding, string ownerSid, InstalledCortexLocation? registered)
     {
         var legacy = LegacyCandidate(binding, ownerSid);
         if (legacy is null || registered is null ||
             !string.Equals(Path.TrimEndingDirectorySeparator(registered.InstallDirectory), legacy.InstallDirectory, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(registered.NativeHostPath, binding.HostExecutable, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(Path.TrimEndingDirectorySeparator(registered.DataDirectory), legacy.DataDirectory, StringComparison.OrdinalIgnoreCase))
+            string.Equals(Path.TrimEndingDirectorySeparator(registered.DataDirectory), legacy.DataDirectory, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(registered.NativeHostPath, binding.HostExecutable, StringComparison.OrdinalIgnoreCase))
             return new(binding.CredentialFile, null);
 
         // Cortex owns the physical copy and protected key. This changes only the reference;
@@ -47,23 +47,24 @@ public static class CortexManagedCredentialLocator
             !ownerSid.StartsWith("S-1-", StringComparison.Ordinal) ||
             ownerSid[2..].Any(character => !char.IsAsciiDigit(character) && character != '-')) return null;
 
-        var hostDirectory = Path.GetDirectoryName(binding.HostExecutable);
-        if (!string.Equals(Path.GetFileName(hostDirectory), "host", StringComparison.OrdinalIgnoreCase)) return null;
-        var binDirectory = Path.GetDirectoryName(hostDirectory);
-        if (!string.Equals(Path.GetFileName(binDirectory), "bin", StringComparison.OrdinalIgnoreCase)) return null;
-        var installDirectory = Path.GetDirectoryName(binDirectory);
-        if (installDirectory is null ||
-            !string.Equals(binding.HostExecutable,
-                Path.Combine(installDirectory, "bin", "host", "PegasusCortex.Host.exe"), StringComparison.OrdinalIgnoreCase))
-            return null;
-
         var file = Path.GetFileName(binding.CredentialFile);
         if (file.Length is < 5 or > 68 || !file.EndsWith(".key", StringComparison.Ordinal)) return null;
         var clientId = file[..^4];
         if (clientId.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('-' or '_'))) return null;
-        var legacyData = Path.Combine(installDirectory, "state");
-        var expected = Path.Combine(legacyData, "users", ownerSid, "config", "connections", file);
-        return string.Equals(binding.CredentialFile, expected, StringComparison.OrdinalIgnoreCase)
-            ? new(installDirectory, legacyData, clientId) : null;
+        // This only recognizes references worth checking against registration. Neither shape
+        // can redirect a key until the registered catalog selects that exact host.
+        foreach (var flat in new[] { true, false })
+        {
+            var suffix = Path.DirectorySeparatorChar +
+                CortexPrerequisite.RolePath(flat, "host").Replace('/', Path.DirectorySeparatorChar);
+            if (!binding.HostExecutable.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) continue;
+            var installDirectory = binding.HostExecutable[..^suffix.Length];
+            if (!Path.IsPathFullyQualified(installDirectory)) continue;
+            var legacyData = Path.Combine(installDirectory, "state");
+            var expected = Path.Combine(legacyData, "users", ownerSid, "config", "connections", file);
+            if (string.Equals(binding.CredentialFile, expected, StringComparison.OrdinalIgnoreCase))
+                return new(installDirectory, legacyData, clientId);
+        }
+        return null;
     }
 }

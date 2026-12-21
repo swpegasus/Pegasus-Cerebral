@@ -26,18 +26,33 @@ public static class CortexPrerequisiteTests
             var location = InstalledCortexDiscovery.FromRegistration(install, data)!;
             var legacyPao = Path.Combine(install, "bin", "pao.exe");
             var roles = new JsonArray();
-            foreach (var (role, component) in new[]
+            var flatRoles = new JsonArray();
+            string Fixture(string relative, string content = "path-only fixture; not an executable")
             {
-                ("mcp", "semantics"), ("host", "execution"), ("service", "execution"), ("pao", "execution"),
-                ("process-host", "execution"), ("ui-host", "execution"), ("launcher", "launcher"), ("setup", "installer")
+                var path = Path.Combine(install, relative.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, content);
+                return path;
+            }
+            foreach (var (role, component, legacy, flat) in new[]
+            {
+                ("mcp", "semantics", "bin/semantics/PegasusCortex.exe", "PegasusCortex.Semantics.exe"),
+                ("host", "execution", "bin/host/PegasusCortex.Host.exe", "PegasusCortex.Host.exe"),
+                ("service", "execution", "bin/service/PegasusCortex.ExecutionService.exe", "PegasusCortex.ExecutionService.exe"),
+                ("pao", "execution", "bin/pao.exe", "pao.exe"),
+                ("process-host", "execution", "bin/host/Pegasus.AgentOps.ProcessHost.exe", "Pegasus.AgentOps.ProcessHost.exe"),
+                ("ui-host", "execution", "bin/ui/Pegasus.AgentOps.UiHost.exe", "Pegasus.AgentOps.UiHost.exe"),
+                ("launcher", "launcher", "PegasusCortex.exe", "PegasusCortex.exe"),
+                ("setup", "installer", "installer/PegasusCortex.Setup.exe", "PegasusCortex.Setup.exe")
             })
             {
-                var relative = role == "pao" ? "bin/pao.exe" : $"versions/{component}/{CortexPrerequisite.MinimumRelease}/{role}.exe";
-                var file = Path.Combine(install, relative.Replace('/', Path.DirectorySeparatorChar));
-                Directory.CreateDirectory(Path.GetDirectoryName(file)!); File.WriteAllText(file, "path-only fixture; not an executable");
-                roles.Add(new JsonObject { ["role"] = role, ["component"] = component, ["componentVersion"] = CortexPrerequisite.MinimumRelease, ["relativePath"] = relative });
+                if (role != "host") Fixture(legacy);
+                Fixture(flat);
+                JsonObject Row(string path) => new() { ["role"] = role, ["component"] = component,
+                    ["componentVersion"] = CortexPrerequisite.MinimumRelease, ["relativePath"] = path };
+                roles.Add(Row(legacy));
+                flatRoles.Add(Row(flat));
             }
-            File.WriteAllText(location.ExecutablePath, "path-only fixture; not an executable");
             var catalogPath = Path.Combine(data, "install", "active.v1.json"); Directory.CreateDirectory(Path.GetDirectoryName(catalogPath)!);
             var staleLegacyPath = Path.Combine(install, "state", "install", "active.v1.json");
             Directory.CreateDirectory(Path.GetDirectoryName(staleLegacyPath)!);
@@ -56,10 +71,10 @@ public static class CortexPrerequisiteTests
             }
             void RejectCatalog(Action<JsonObject> edit, string message) { Catalog(edit); Reject(() => CortexPrerequisite.Inspect(location), message); }
             Check(InstalledCortexDiscovery.FindInstalledTray(null) is null, "missing Cortex registration offers no guessed tray");
-            Reject(() => InstalledCortexDiscovery.FindInstalledTray(location), "a CLI-only installation does not fall back when the registered tray is missing");
-            Directory.CreateDirectory(Path.GetDirectoryName(location.NativeHostPath)!);
-            File.WriteAllText(location.NativeHostPath, "path-only fixture; not an executable");
-            Check(InstalledCortexDiscovery.FindInstalledTray(location) == location.NativeHostPath,
+            Catalog();
+            Reject(() => InstalledCortexDiscovery.FindInstalledTray(location), "a missing legacy tray does not fall back to the unselected root host");
+            var legacyHost = Fixture("bin/host/PegasusCortex.Host.exe");
+            Check(InstalledCortexDiscovery.FindInstalledTray(location) == legacyHost && location.NativeHostPath == legacyHost,
                 "the tray resolver honors a custom registered installation root");
             Check(InstalledCortexDiscovery.ValidateExplicitPath(location.ExecutablePath) == location.ExecutablePath,
                 "tray discovery preserves the separate CLI/MCP executable contract");
@@ -130,16 +145,87 @@ public static class CortexPrerequisiteTests
             var componentFile = Path.Combine(install, roles[1]!["relativePath"]!.GetValue<string>().Replace('/', Path.DirectorySeparatorChar));
             File.Delete(componentFile); Reject(() => CortexPrerequisite.Inspect(location), "missing execution component is rejected");
             File.WriteAllText(componentFile, "path-only fixture; not an executable");
+            void CheckClosure(bool flat)
+            {
+                var mcp = flat ? "PegasusCortex.Semantics" : "bin/semantics/PegasusCortex";
+                var host = flat ? "PegasusCortex.Host" : "bin/host/PegasusCortex.Host";
+                var selection = CortexPrerequisite.Select(location);
+                Check(selection.Flat == flat && selection.CliPath == Path.Combine(install, mcp.Replace('/', Path.DirectorySeparatorChar) + ".exe")
+                    && selection.HostPath == Path.Combine(install, host.Replace('/', Path.DirectorySeparatorChar) + ".exe"),
+                    "enrollment resolves the same semantic and resident host generation, flat=" + flat);
+                foreach (var entry in new[] { mcp, host })
+                {
+                    var prefix = entry[..(entry.LastIndexOf('/') + 1)];
+                    var runtime = new JsonObject();
+                    foreach (var asset in new[] { entry[prefix.Length..] + ".dll",
+                        entry == mcp ? "PegasusCortex.Mcp.Local.dll" : "PegasusCortex.Execution.dll",
+                        "PegasusCortex.Core.dll", "PegasusCortex.Contracts.dll", "PegasusCortex.Product.dll",
+                        "PegasusCortex.Mcp.dll", "PegasusCortex.LocalTransport.dll", "lib/net8.0/Pegasus.Shared.dll" })
+                    {
+                        runtime[asset] = new JsonObject();
+                        Fixture(prefix + Path.GetFileName(asset));
+                    }
+                    const string target = ".NETCoreApp,Version=v10.0/win-x64";
+                    Fixture(entry + ".deps.json", new JsonObject
+                    {
+                        ["runtimeTarget"] = new JsonObject { ["name"] = target },
+                        ["targets"] = new JsonObject { [target] = new JsonObject
+                        {
+                            ["Fixture/1.0.0"] = new JsonObject { ["runtime"] = runtime }
+                        } }
+                    }.ToJsonString());
+                    Fixture(entry + ".runtimeconfig.json",
+                        """{"runtimeOptions":{"framework":{"name":"Microsoft.NETCore.App","version":"10.0.0"}}}""");
+                }
+                using (var closure = CortexFirstRunEnrollment.OpenCodeClosure(selection))
+                {
+                    var manifests = closure.Manifest.Split('\n');
+                    Check(manifests.Count(row => row.StartsWith("asset\t", StringComparison.Ordinal) &&
+                        row.EndsWith("Pegasus.Shared.dll", StringComparison.Ordinal)) == 2 &&
+                        manifests.Count(row => row.StartsWith("Pegasus.Shared.dll\t", StringComparison.Ordinal)) == (flat ? 1 : 0) &&
+                        manifests.Any(row => row.StartsWith(mcp + ".dll\t", StringComparison.Ordinal)) &&
+                        manifests.Any(row => row.StartsWith(host + ".dll\t", StringComparison.Ordinal)),
+                        "both dependency projections and their exact physical entry files are pinned, flat=" + flat);
+                }
+                var local = flat ? "PegasusCortex.Mcp.Local.dll" : "bin/semantics/PegasusCortex.Mcp.Local.dll";
+                File.Delete(Path.Combine(install, local.Replace('/', Path.DirectorySeparatorChar)));
+                Reject(() => CortexFirstRunEnrollment.OpenCodeClosure(selection).Dispose(),
+                    "the selected semantic library cannot come from a different directory, flat=" + flat);
+                Fixture(local);
+            }
+            CheckClosure(false);
             var rootPao = Path.Combine(install, "pao.exe");
-            File.WriteAllText(rootPao, "root PAO fixture");
             File.Delete(legacyPao);
             Reject(() => CortexPrerequisite.Inspect(location), "missing selected PAO does not fall back to an unselected root executable");
-            Catalog(c => c["roles"]!.AsArray().Single(x => x!["role"]!.GetValue<string>() == "pao")!["relativePath"] = "pao.exe");
-            Check(CortexPrerequisite.Inspect(location).PaoPath == rootPao && location.PaoPath == rootPao,
-                "a clean Cortex layout selects its PAO from the product root");
+            Fixture("bin/pao.exe");
+            RejectCatalog(c => c["roles"]![3]!["relativePath"] = "pao.exe",
+                "moving PAO alone cannot switch a legacy catalog to root executables");
+            Catalog(c => c["roles"] = flatRoles.DeepClone());
+            var flatHost = Path.Combine(install, "PegasusCortex.Host.exe");
+            Check(CortexPrerequisite.Inspect(location).PaoPath == rootPao && location.PaoPath == rootPao &&
+                location.NativeHostPath == flatHost && InstalledCortexDiscovery.FindInstalledTray(location) == flatHost,
+                "a clean Cortex layout selects PAO and the resident host from the product root");
+            CheckClosure(true);
+            const string owner = "S-1-5-21-1-2-3-1001";
+            var key = Path.Combine(install, "state", "users", owner, "config", "connections", "fixture.key");
+            var binding = new Cerebral.Core.CortexNativeConnection(flatHost, key, 2);
+            Check(CortexManagedCredentialLocator.Resolve(binding, owner, location).ManagedClientId == "fixture" &&
+                CortexManagedCredentialLocator.Resolve(binding with { HostExecutable = legacyHost }, owner, location).ManagedClientId is null,
+                "only the active root host may resolve a managed state reference after data relocation");
+            foreach (var index in new[] { 0, 1, 2, 3, 4, 5, 7 })
+                RejectCatalog(c =>
+                {
+                    c["roles"] = flatRoles.DeepClone();
+                    c["roles"]![index] = roles[index]!.DeepClone();
+                }, "a single stale role is rejected even with both complete sets of files present: " + index);
+            RejectCatalog(c =>
+            {
+                c["roles"] = flatRoles.DeepClone();
+                c["roles"]![1]!["relativePath"] = "PegasusCortex.ExecutionService.exe";
+                c["roles"]![2]!["relativePath"] = "PegasusCortex.Host.exe";
+            }, "two real execution files cannot exchange their roles");
             RejectCatalog(c => c["roles"]!.AsArray().Single(x => x!["role"]!.GetValue<string>() == "pao")!["relativePath"] = "unknown/pao.exe",
                 "PAO accepts only its exact clean and existing layout paths");
-            File.WriteAllText(legacyPao, "path-only fixture; not an executable");
             Catalog();
             File.WriteAllText(catalogPath, "{"); Reject(() => CortexPrerequisite.Inspect(location), "malformed catalog JSON is rejected");
             Check(CortexFirstRunDiscovery.Inspect(location).State == "incompatible",

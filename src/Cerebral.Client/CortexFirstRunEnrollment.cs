@@ -50,7 +50,6 @@ public sealed class CortexConnectionStatusUnconfirmedException : InvalidOperatio
 public static class CortexFirstRunEnrollment
 {
     private const string MinimumMcpComponent = "2.2026.10.07.15.19.A";
-    private const int MaximumCatalogBytes = 65536;
     private const int MaximumCliOutputChars = 16384;
     private static readonly TimeSpan CliDeadline = TimeSpan.FromSeconds(15);
     private static readonly byte[] EmptyDefaults = "{\"readNamespaces\":[],\"writeNamespaces\":[],\"pao\":false}"u8.ToArray();
@@ -61,7 +60,8 @@ public static class CortexFirstRunEnrollment
     public static CortexFirstRunEnrollmentPlan Prepare(string workerExecutable)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Cortex native enrollment requires Windows.");
-        var prerequisite = CortexPrerequisite.InspectRegistered();
+        var selection = CortexPrerequisite.Select(InstalledCortexDiscovery.ReadRegistered());
+        var prerequisite = selection.Report;
         var worker = RequireWorker(workerExecutable);
         using var workerInput = new FileStream(worker, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         var workerSha = Convert.ToHexStringLower(SHA256.HashData(workerInput));
@@ -72,33 +72,13 @@ public static class CortexFirstRunEnrollment
         if (session <= 0 || sid is "S-1-5-18" or "S-1-5-19" or "S-1-5-20")
             throw new UnauthorizedAccessException("Cortex enrollment requires the signed-in non-service owner session.");
 
-        var active = Path.Combine(prerequisite.DataDirectory, "install", "active.v1.json");
-        InstalledCortexDiscovery.RejectLinks(active);
-        using var input = new FileStream(active, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-        if (input.Length is < 1 or > MaximumCatalogBytes) throw new InvalidDataException("The Cortex active catalog is unavailable or oversized.");
-        var catalogBytes = new byte[checked((int)input.Length)];
-        input.ReadExactly(catalogBytes);
-        using var catalog = JsonDocument.Parse(catalogBytes, new JsonDocumentOptions { MaxDepth = 16 });
-        var root = catalog.RootElement;
-        RequireUnambiguousObject(root);
-        if (RequiredText(root, "releaseVersion") != prerequisite.ReleaseVersion ||
-            !root.TryGetProperty("roles", out var roles) || roles.ValueKind != JsonValueKind.Array)
-            throw new InvalidDataException("The Cortex installed catalog changed during enrollment preparation.");
-        var mcp = roles.EnumerateArray().Where(role =>
-        {
-            RequireUnambiguousObject(role);
-            return RequiredText(role, "role") == "mcp";
-        }).ToArray();
-        if (mcp.Length != 1) throw new InvalidDataException("The installed Cortex semantic role is ambiguous.");
-        var version = RequiredText(mcp[0], "componentVersion");
-        if (RequiredText(mcp[0], "component") != "semantics" ||
-            RequiredText(mcp[0], "relativePath") != "bin/semantics/PegasusCortex.exe" ||
-            !SupportedComponent(version))
+        var version = selection.McpVersion;
+        if (!SupportedComponent(version))
             throw new InvalidDataException("The installed Cortex semantic component does not advertise owner-local enrollment. Update Cortex first.");
 
-        var selected = Path.Combine(prerequisite.InstallDirectory, "bin", "semantics", "PegasusCortex.exe");
-        var app = Path.Combine(prerequisite.InstallDirectory, "bin", "semantics", "PegasusCortex.dll");
-        var local = Path.Combine(prerequisite.InstallDirectory, "bin", "semantics", "PegasusCortex.Mcp.Local.dll");
+        var selected = selection.CliPath;
+        var app = Path.ChangeExtension(selected, ".dll");
+        var local = Path.Combine(Path.GetDirectoryName(selected)!, "PegasusCortex.Mcp.Local.dll");
         RequireInstalledFile(selected);
         RequireInstalledFile(app);
         RequireInstalledFile(local);
@@ -109,9 +89,11 @@ public static class CortexFirstRunEnrollment
             !ContainsBinaryMarker(local, "windows-current-user-dpapi"))
             throw new InvalidDataException("The selected installed Cortex CLI does not advertise the required connection contract.");
 
-        var host = Path.Combine(prerequisite.InstallDirectory, "bin", "host", "PegasusCortex.Host.exe");
+        var host = selection.HostPath;
         RequireInstalledFile(host);
-        using var code = OpenCodeClosure(prerequisite.InstallDirectory);
+        using var code = OpenCodeClosure(selection);
+        if (CortexPrerequisite.Select(InstalledCortexDiscovery.ReadRegistered()) != selection)
+            throw new InvalidDataException("The Cortex installed catalog changed during enrollment preparation.");
         var clientId = ClientIdForWorker(worker, sid);
         var credential = Path.Combine(prerequisite.DataDirectory, "users", sid, "config", "connections", clientId + ".key");
         InstalledCortexDiscovery.RejectLinks(credential);
@@ -323,9 +305,13 @@ public static class CortexFirstRunEnrollment
             EnrollmentAttempts.Create(plan, defaultsSha256);
         public IDisposable AcquireCodeLeases(CortexFirstRunEnrollmentPlan plan)
         {
-            var installRoot = Path.GetDirectoryName(plan.CortexExecutablePath)
-                ?? throw new InvalidDataException("The registered Cortex install root is unavailable.");
-            var code = OpenCodeClosure(installRoot);
+            var selection = CortexPrerequisite.Select(InstalledCortexDiscovery.ReadRegistered());
+            if (selection.Report.ExecutablePath != plan.CortexExecutablePath || selection.CliPath != plan.CliExecutablePath ||
+                selection.HostPath != plan.HostExecutablePath || selection.Report.ReleaseVersion != plan.ReleaseVersion ||
+                selection.McpVersion != plan.McpComponentVersion || plan.CredentialFile !=
+                    Path.Combine(selection.Report.DataDirectory, "users", plan.OwnerSid, "config", "connections", plan.ClientId + ".key"))
+                throw new InvalidDataException("The Cortex enrollment target changed after review.");
+            var code = OpenCodeClosure(selection);
             FileStream? worker = null;
             try
             {
@@ -709,22 +695,6 @@ public static class CortexFirstRunEnrollment
             throw new InvalidDataException("Cortex returned an unexpected public contract shape.");
     }
 
-    private static void RequireUnambiguousObject(JsonElement value)
-    {
-        if (value.ValueKind != JsonValueKind.Object ||
-            value.EnumerateObject().Select(property => property.Name).Distinct(StringComparer.Ordinal).Count() !=
-            value.EnumerateObject().Count())
-            throw new InvalidDataException("The Cortex installed catalog is ambiguous.");
-    }
-
-    private static string RequiredText(JsonElement value, string name)
-    {
-        if (!value.TryGetProperty(name, out var property) || property.ValueKind != JsonValueKind.String ||
-            property.GetString() is not { Length: > 0 } text)
-            throw new InvalidDataException("The Cortex installed catalog has an invalid " + name + ".");
-        return text;
-    }
-
     private static string RequireWorker(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || path.Length > 240 || path.Any(char.IsControl) ||
@@ -760,17 +730,18 @@ public static class CortexFirstRunEnrollment
             Encoding.Unicode.GetString(bytes, 1, bytes.Length - 1).Contains(marker, StringComparison.Ordinal);
     }
 
-    // The selected role's deps file names the product-managed managed runtime assets.
-    // Pin the two role directories separately; equal DLL names are distinct physical files.
-    private sealed class CodeClosure(string manifest, string manifestSha256, List<FileStream> streams) : IDisposable
+    // The catalog chooses one physical layout for both roles. Legacy copies are distinct,
+    // while flat roles hold one shared file handle and retain each declaring role in the manifest.
+    internal sealed class CodeClosure(string manifest, string manifestSha256, List<FileStream> streams) : IDisposable
     {
         internal string Manifest { get; } = manifest;
         internal string ManifestSha256 { get; } = manifestSha256;
         public void Dispose() { foreach (var stream in streams) stream.Dispose(); }
     }
 
-    private static CodeClosure OpenCodeClosure(string installRoot)
+    internal static CodeClosure OpenCodeClosure(CortexPrerequisite.Selection selection)
     {
+        var installRoot = selection.Report.InstallDirectory;
         var opened = new SortedDictionary<string, FileStream>(StringComparer.Ordinal);
         var projections = new SortedSet<string>(StringComparer.Ordinal);
         void Add(string relative)
@@ -797,16 +768,13 @@ public static class CortexFirstRunEnrollment
         {
             foreach (var role in new[] { "semantics", "host" })
             {
-                var entry = role == "semantics" ? "PegasusCortex" : "PegasusCortex.Host";
-                Add($"bin/{role}/{entry}.exe");
-                Add($"bin/{role}/{entry}.dll"); // The managed entry must be pinned even if deps omits it.
-                Add($"bin/{role}/{entry}.deps.json");
-                Add($"bin/{role}/{entry}.runtimeconfig.json");
-            }
-            foreach (var role in new[] { "semantics", "host" })
-            {
-                var entry = role == "semantics" ? "PegasusCortex" : "PegasusCortex.Host";
-                var deps = opened[$"bin/{role}/{entry}.deps.json"];
+                var entry = RoleEntry(role, selection.Flat);
+                var prefix = entry[..(entry.LastIndexOf('/') + 1)];
+                Add(entry + ".exe");
+                Add(entry + ".dll"); // The managed entry must be pinned even if deps omits it.
+                Add(entry + ".deps.json");
+                Add(entry + ".runtimeconfig.json");
+                var deps = opened[entry + ".deps.json"];
                 deps.Position = 0;
                 using var document = JsonDocument.Parse(deps, new JsonDocumentOptions { MaxDepth = 32 });
                 RejectDuplicateProperties(document.RootElement);
@@ -833,12 +801,13 @@ public static class CortexFirstRunEnrollment
                             !Regex.IsMatch(filename, @"^[A-Za-z0-9._-]+\.(dll|exe)$", RegexOptions.CultureInvariant))
                             continue;
                         if (!RecordProductAsset(selectedAssets, filename, path)) continue;
-                        var physical = $"bin/{role}/{filename}";
-                        projections.Add($"asset\tbin/{role}/{path}\t{physical}\n");
+                        var physical = prefix + filename;
+                        var declared = selection.Flat ? $"{entry}.deps.json/{path}" : prefix + path;
+                        projections.Add($"asset\t{declared}\t{physical}\n");
                         Add(physical);
                     }
                 }
-                RequireRoleClosure(role, selectedAssets, relative => opened.ContainsKey(relative));
+                RequireRoleClosure(role, selectedAssets, opened.ContainsKey, selection.Flat);
             }
             var manifest = new StringBuilder();
             foreach (var projection in projections) manifest.Append(projection);
@@ -876,19 +845,20 @@ public static class CortexFirstRunEnrollment
         return true;
     }
 
+    private static string RoleEntry(string role, bool flat) =>
+        CortexPrerequisite.RolePath(flat, role == "semantics" ? "mcp" : "host")[..^4];
+
     internal static void RequireRoleClosure(string role, IReadOnlyDictionary<string, string> selectedAssets,
-        Func<string, bool> physicalPresent)
+        Func<string, bool> physicalPresent, bool flat = false)
     {
         if (role is not ("semantics" or "host") || selectedAssets.Count is < 8 or > 32)
             throw new InvalidDataException("The selected Cortex product-managed runtime closure is incomplete or oversized.");
-        var entry = role == "semantics" ? "PegasusCortex" : "PegasusCortex.Host";
-        if (!physicalPresent($"bin/{role}/{entry}.exe") ||
-            !physicalPresent($"bin/{role}/{entry}.dll") ||
-            !physicalPresent($"bin/{role}/{entry}.deps.json") ||
-            !physicalPresent($"bin/{role}/{entry}.runtimeconfig.json") ||
+        var entry = RoleEntry(role, flat);
+        if (!physicalPresent(entry + ".exe") || !physicalPresent(entry + ".dll") ||
+            !physicalPresent(entry + ".deps.json") || !physicalPresent(entry + ".runtimeconfig.json") ||
             (role == "semantics" &&
                 (!selectedAssets.ContainsKey("PegasusCortex.Mcp.Local.dll") ||
-                 !physicalPresent("bin/semantics/PegasusCortex.Mcp.Local.dll"))))
+                 !physicalPresent(flat ? "PegasusCortex.Mcp.Local.dll" : "bin/semantics/PegasusCortex.Mcp.Local.dll"))))
             throw new InvalidDataException("The selected Cortex role entry or semantic MCP payload is missing.");
     }
 

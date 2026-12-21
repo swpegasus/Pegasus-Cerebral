@@ -9,7 +9,7 @@ public sealed record InstalledCortexLocation(string InstallDirectory, string Dat
 {
     public string ExecutablePath => Path.Combine(InstallDirectory, "PegasusCortex.exe");
     public string PaoPath => CortexPrerequisite.Inspect(this).PaoPath;
-    public string NativeHostPath => Path.Combine(InstallDirectory, "bin", "host", "PegasusCortex.Host.exe");
+    public string NativeHostPath => CortexPrerequisite.Select(this).HostPath;
 }
 
 /// <summary>Machine-installed registration only; no Codex, plugin, PATH or default-folder guessing.</summary>

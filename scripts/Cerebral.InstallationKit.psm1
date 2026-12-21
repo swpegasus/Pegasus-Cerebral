@@ -68,6 +68,22 @@ function Assert-CerebralNoReparsePoints {
     }
 }
 
+function Assert-CerebralCortexRootPrograms {
+    param([Parameter(Mandatory)][string[]]$Paths)
+    $files = [Collections.Generic.HashSet[string]]::new($Paths, [StringComparer]::Ordinal)
+    foreach ($name in 'PegasusCortex','PegasusCortex.Setup','pao','PegasusCortex.Semantics',
+        'PegasusCortex.Host','PegasusCortex.ExecutionService','Pegasus.AgentOps.ProcessHost','Pegasus.AgentOps.UiHost') {
+        foreach ($extension in 'exe','dll','deps.json','runtimeconfig.json') {
+            if (-not $files.Contains("$name.$extension")) {
+                throw "The signed Cortex product lacks $name.$extension at its root."
+            }
+        }
+    }
+    if ($Paths -match '^bin[\\/]' -or $Paths -match '^(coreclr|hostfxr|hostpolicy)\.dll$') {
+        throw 'The Cortex companion includes a split program tree or a private framework.'
+    }
+}
+
 function Get-CerebralCortexCompanion {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$SigningModule)
 
@@ -123,13 +139,9 @@ function Get-CerebralCortexCompanion {
         throw 'The nested Cortex payload does not match its signed installer contract.'
     }
     & $verifyContent -PackageRoot $product -Manifest $inner.Manifest
-    # A legacy updater cannot provide the clean desktop layout. Require the
-    # three entrypoints in the signed product, irrespective of folder names.
-    foreach ($entry in 'PegasusCortex.exe','PegasusCortex.Setup.exe','pao.exe') {
-        if ($entry -cnotin @($inner.Manifest.files.path)) {
-            throw "Cortex $($contract.releaseVersion) lacks the clean-install product-root file $entry."
-        }
-    }
+    # Existing registrations have a compatibility path in the client. A new
+    # kit must ship one coherent Windows layout, even if an old kit was signed.
+    Assert-CerebralCortexRootPrograms -Paths @($inner.Manifest.files.path)
     [pscustomobject]@{
         ReleaseVersion = $contract.releaseVersion
         ManifestSha256 = (Get-FileHash -LiteralPath $outer.ManifestPath).Hash

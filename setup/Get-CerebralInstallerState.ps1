@@ -6,7 +6,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$programFiles = [Environment]::GetFolderPath('ProgramFiles')
+# In a signed kit, Support and Prerequisites are sibling directories.
+$discoveryRoot = if ((Split-Path -Leaf $PSScriptRoot) -ieq 'Support') {
+    Join-Path (Split-Path -Parent $PSScriptRoot) 'Prerequisites'
+} else { $PSScriptRoot }
+. (Join-Path $discoveryRoot 'Cerebral.PrerequisiteDiscovery.ps1')
 
 function Read-Ini([string]$Path) {
     $result = [ordered]@{}
@@ -38,25 +42,6 @@ function Read-JsonVersion([string[]]$Paths) {
     return $null
 }
 
-function Find-ExecutableVersion([string[]]$Names, [string[]]$FixedPaths = @()) {
-    foreach ($path in $FixedPaths) {
-        if (Test-Path -LiteralPath $path -PathType Leaf) {
-            $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).ProductVersion
-            if ([string]::IsNullOrWhiteSpace($version)) { $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($path).FileVersion }
-            if (-not [string]::IsNullOrWhiteSpace($version)) { return ($version -split '[ +]')[0] }
-        }
-    }
-    foreach ($name in $Names) {
-        try {
-            $command = Get-Command $name -CommandType Application -ErrorAction Stop | Select-Object -First 1
-            $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($command.Source).ProductVersion
-            if ([string]::IsNullOrWhiteSpace($version)) { $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($command.Source).FileVersion }
-            if (-not [string]::IsNullOrWhiteSpace($version)) { return ($version -split '[ +]')[0] }
-        } catch { }
-    }
-    return $null
-}
-
 function Read-RegistryValue([string]$Path, [string]$Name) {
     $hive = if ($Path.StartsWith('HKLM:\', [StringComparison]::OrdinalIgnoreCase)) {
         [Microsoft.Win32.RegistryHive]::LocalMachine
@@ -78,39 +63,6 @@ function Read-RegistryValue([string]$Path, [string]$Name) {
         finally {
             if ($key) { $key.Dispose() }
             if ($base) { $base.Dispose() }
-        }
-    }
-    return $null
-}
-
-function Find-UninstallVersion([string[]]$Patterns) {
-    foreach ($hive in @([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryHive]::CurrentUser)) {
-        foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
-            $base = $null
-            $uninstall = $null
-            try {
-                $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, $view)
-                $uninstall = $base.OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', $false)
-                if (-not $uninstall) { continue }
-                foreach ($subKeyName in $uninstall.GetSubKeyNames()) {
-                    $item = $null
-                    try {
-                        $item = $uninstall.OpenSubKey($subKeyName, $false)
-                        $displayName = [string]$item.GetValue('DisplayName')
-                        $displayVersion = [string]$item.GetValue('DisplayVersion')
-                        foreach ($pattern in $Patterns) {
-                            if ($displayName -like $pattern -and -not [string]::IsNullOrWhiteSpace($displayVersion)) {
-                                return $displayVersion
-                            }
-                        }
-                    } catch { }
-                    finally { if ($item) { $item.Dispose() } }
-                }
-            } catch { }
-            finally {
-                if ($uninstall) { $uninstall.Dispose() }
-                if ($base) { $base.Dispose() }
-            }
         }
     }
     return $null
@@ -175,23 +127,10 @@ function Installed-Component([string]$Id) {
                 return [pscustomobject]@{ Present = $false; Version = $null }
             }
         }
-        'vc-redist' {
-            $value = Read-RegistryValue 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' 'Version'
-            return [pscustomobject]@{ Present = -not [string]::IsNullOrWhiteSpace($value); Version = $value }
+        default {
+            $probe = Get-CerebralPrerequisite $Id
+            if ($null -ne $probe) { return $probe }
         }
-        'dotnet-sdk' {
-            $sdkRoot = Join-Path $programFiles 'dotnet\sdk'
-            $value = if (Test-Path -LiteralPath $sdkRoot) { Get-ChildItem -LiteralPath $sdkRoot -Directory -ErrorAction SilentlyContinue | Sort-Object { [version](($_.Name -split '-')[0]) } -Descending | Select-Object -First 1 -ExpandProperty Name } else { $null }
-            return [pscustomobject]@{ Present = -not [string]::IsNullOrWhiteSpace($value); Version = $value }
-        }
-        'powershell' { $value = Find-ExecutableVersion @('pwsh.exe') @((Join-Path $programFiles 'PowerShell\7\pwsh.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'git' { $value = Find-ExecutableVersion @('git.exe') @((Join-Path $programFiles 'Git\cmd\git.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'node' { $value = Find-ExecutableVersion @('node.exe') @((Join-Path $programFiles 'nodejs\node.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'python' { $value = Find-ExecutableVersion @('python.exe','python3.exe') @(); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'sevenzip' { $value = Find-ExecutableVersion @('7z.exe') @((Join-Path $programFiles '7-Zip\7z.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'nsis' { $value = Find-UninstallVersion @('Nullsoft Install System*','NSIS*'); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'vs-buildtools' { $value = Find-UninstallVersion @('Visual Studio Build Tools*','Microsoft Visual Studio*Build Tools*'); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'wsl' { $value = Find-ExecutableVersion @('wsl.exe') @((Join-Path $env:SystemRoot 'System32\wsl.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
     }
 
     # Component identities come from inspected metadata, not a publisher prefix.

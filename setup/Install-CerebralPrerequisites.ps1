@@ -24,7 +24,7 @@ foreach ($id in $forced) {
 }
 
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
-$programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+. (Join-Path $PSScriptRoot 'Cerebral.PrerequisiteDiscovery.ps1')
 $results = [Collections.Generic.List[object]]::new()
 $reboot = $false
 function Exists([string]$Path) { Test-Path -LiteralPath $Path -PathType Leaf }
@@ -45,48 +45,15 @@ function Run([string]$File, [string[]]$Arguments, [int[]]$Success = @(0, 1641, 3
     if ($code -in @(1641, 3010)) { $script:reboot = $true }
 }
 function Ready([string]$Id) {
-    switch ($Id) {
-        'dotnet-sdk' {
-            $exe = Join-Path $programFiles 'dotnet\dotnet.exe'
-            if (-not (Exists $exe)) { return $false }
-            # The protected installer omits PATHEXT. Windows PowerShell may
-            # otherwise open the executable without capturing its SDK list.
-            $start = [Diagnostics.ProcessStartInfo]::new($exe, '--list-sdks')
-            $start.UseShellExecute = $false
-            $start.CreateNoWindow = $true
-            $start.RedirectStandardOutput = $true
-            $start.RedirectStandardError = $true
-            $process = [Diagnostics.Process]::Start($start)
-            try {
-                $output = $process.StandardOutput.ReadToEndAsync()
-                $errors = $process.StandardError.ReadToEndAsync()
-                $process.WaitForExit()
-                $null = $errors.GetAwaiter().GetResult()
-                $sdks = $output.GetAwaiter().GetResult()
-                return ($process.ExitCode -eq 0 -and $sdks -match '(?m)^10\.\d+\.\d+')
-            } finally { $process.Dispose() }
-        }
-        'powershell' { return Exists (Join-Path $programFiles 'PowerShell\7\pwsh.exe') }
-        'git' { return Exists (Join-Path $programFiles 'Git\cmd\git.exe') }
-        'node' { return Exists (Join-Path $programFiles 'nodejs\node.exe') }
-        'python' { return Exists (Join-Path $programFiles 'Python314\python.exe') }
-        'sevenzip' { return Exists (Join-Path $programFiles '7-Zip\7z.exe') }
-        'vc-redist' {
-            $installed = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -Name Installed -ErrorAction SilentlyContinue
-            return $installed -eq 1
-        }
-        'nsis' { return Exists (Join-Path $programFilesX86 'NSIS\makensis.exe') }
-        'vs-buildtools' { return Exists (Join-Path $programFiles 'Microsoft Visual Studio\2026\BuildTools\MSBuild\Current\Bin\MSBuild.exe') }
-        'wsl' { return (Exists (Join-Path $programFiles 'WSL\wsl.exe')) -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss') }
-        default { return $false }
-    }
+    $probe = Get-CerebralPrerequisite $Id
+    return ($null -ne $probe -and $probe.Present)
 }
 function Install([string]$Id, [string]$File) {
     switch ($Id) {
         'dotnet-sdk' { Run $File @('/install','/quiet','/norestart') }
-        'powershell' { Run 'msiexec.exe' @('/i',$File,'/qn','/norestart','ADD_PATH=1','REGISTER_MANIFEST=1','ENABLE_PSREMOTING=0') }
+        'powershell' { Run (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') @('/i',$File,'/qn','/norestart','ADD_PATH=1','REGISTER_MANIFEST=1','ENABLE_PSREMOTING=0') }
         'git' { Run $File @('/VERYSILENT','/NORESTART','/NOCANCEL','/SP-','/CLOSEAPPLICATIONS') }
-        'node' { Run 'msiexec.exe' @('/i',$File,'/qn','/norestart') }
+        'node' { Run (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') @('/i',$File,'/qn','/norestart') }
         'python' { Run $File @('/quiet','InstallAllUsers=1','PrependPath=1','Include_test=0','Include_launcher=1','InstallLauncherAllUsers=1') }
         'sevenzip' { Run $File @('/S') }
         'vc-redist' { Run $File @('/install','/quiet','/norestart') }
@@ -99,9 +66,9 @@ function Install([string]$Id, [string]$File) {
         }
         'wsl' {
             foreach ($feature in @('VirtualMachinePlatform','Microsoft-Windows-Subsystem-Linux')) {
-                Run 'dism.exe' @('/online','/enable-feature',('/featurename:'+$feature),'/all','/norestart')
+                Run (Join-Path ([Environment]::SystemDirectory) 'dism.exe') @('/online','/enable-feature',('/featurename:'+$feature),'/all','/norestart')
             }
-            Run 'msiexec.exe' @('/i',$File,'/qn','/norestart')
+            Run (Join-Path ([Environment]::SystemDirectory) 'msiexec.exe') @('/i',$File,'/qn','/norestart')
         }
         default { throw "No installer is defined for $Id" }
     }

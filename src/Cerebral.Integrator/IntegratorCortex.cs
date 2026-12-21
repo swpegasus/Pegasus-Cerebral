@@ -400,7 +400,8 @@ public sealed partial class IntegratorWindow
         var profiles = await Get<List<AgentProfile>>("agents.list");
         var connector = await UserConnectorProcess.Manager.StatusAsync(Lifetime.Token);
         var relay = UserConnectorProcess.Manager.CreateCortexRelayBinding(ManagementProcess.WorkerPath);
-        var nativeHost = Path.Combine(Path.GetDirectoryName(executable)!, "bin", "host", "PegasusCortex.Host.exe");
+        var nativeHost = InstalledCortexDiscovery.FindInstalledTray()
+            ?? throw new InvalidOperationException("Install Pegasus Cortex and register its active catalog before connecting.");
         var existingCredential = existing?.CortexNative is { } savedNative
             ? CortexManagedCredentialLocator.Resolve(savedNative, InstalledWorkerWindows.ReadCurrentProcessIdentity().AccountSid)
             : null;
@@ -417,7 +418,7 @@ public sealed partial class IntegratorWindow
             if (picker.ShowDialog(dialog) == true) dialog.SetValue("path", picker.FileName);
         });
         form.Add("id", "Connection ID", existing?.Id ?? "cortex");
-        form.Add("host", "Installed Cortex resident host", existing?.CortexNative?.HostExecutable ?? nativeHost);
+        form.Add("host", "Installed Cortex resident host", nativeHost);
         form.Add("credential", "Cortex-enrolled protected client key file", existing?.CortexNative?.CredentialFile ?? "");
         form.ActionButton("Choose enrolled key file…", dialog =>
         {
@@ -438,8 +439,11 @@ public sealed partial class IntegratorWindow
         var endpoint = ConnectorProtocol.ValidateUrl(connector.Url).AbsoluteUri; // Existing connector management only; Cortex calls use pipes.
         var native = new CortexNativeConnection(form.Value("host"), form.Value("credential"), relay.SessionId, relay);
         native.Validate();
-        if (!native.HostExecutable.Equals(Path.Combine(Path.GetDirectoryName(executable)!, "bin", "host", "PegasusCortex.Host.exe"), StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Select the resident host from this exact Cortex installation's bin\\host folder.");
+        var current = InstalledCortexDiscovery.ReadRegistered();
+        if (current is null || !executable.Equals(current.ExecutablePath, StringComparison.OrdinalIgnoreCase) ||
+            !native.HostExecutable.Equals(nativeHost, StringComparison.OrdinalIgnoreCase) ||
+            !native.HostExecutable.Equals(current.NativeHostPath, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Select the registered Cortex executable and the resident host selected by its active catalog.");
         var credentialLocation = CortexManagedCredentialLocator.Resolve(native, InstalledWorkerWindows.ReadCurrentProcessIdentity().AccountSid);
         if (!File.Exists(native.HostExecutable) || !File.Exists(credentialLocation.EffectivePath))
             throw new InvalidOperationException("Cortex's resident host or enrolled protected key is missing. Complete Cortex native setup first; no MCP fallback will be used.");

@@ -541,12 +541,23 @@ foreach ($required in $supportScripts) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Installation support script is missing: $required" }
 }
 $prerequisiteManifest = Join-Path $PrerequisiteRoot 'manifest.json'
-$prerequisiteInstaller = Join-Path $PrerequisiteRoot 'Install-CerebralPrerequisites.ps1'
+foreach ($file in 'Install-CerebralPrerequisites.ps1','Cerebral.PrerequisiteDiscovery.ps1') {
+    $cached = Join-Path $PrerequisiteRoot $file
+    $authored = Join-Path $PSScriptRoot "..\setup\$file"
+    if (-not (Test-Path -LiteralPath $cached -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $cached).Hash -ne (Get-FileHash -LiteralPath $authored).Hash) {
+        throw "Refresh the prerequisite cache before packaging. Missing or stale $file."
+    }
+}
 $prerequisiteDownloads = Join-Path $PrerequisiteRoot 'Downloads.html'
-foreach ($required in @($prerequisiteManifest, $prerequisiteInstaller, $prerequisiteDownloads)) {
+foreach ($required in @($prerequisiteManifest, $prerequisiteDownloads)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Prerequisite cache is incomplete: $required" }
 }
 $prerequisiteMetadata = Get-Content -LiteralPath $prerequisiteManifest -Raw | ConvertFrom-Json
+$sdkComponent = @($prerequisiteMetadata.components | Where-Object id -eq 'dotnet-sdk')
+if ($sdkComponent.Count -ne 1 -or $sdkComponent[0].required -ne $true -or $sdkComponent[0].version -notmatch '^10\.0\.\d+$') {
+    throw 'The cache must provide a required .NET 10 SDK and desktop runtime. Refresh the prerequisite cache.'
+}
 function Assert-InstallerPayload([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     try {

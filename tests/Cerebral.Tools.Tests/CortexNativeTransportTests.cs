@@ -10,6 +10,37 @@ using Cerebral.Tools;
 
 internal static class CortexNativeTransportTests
 {
+    // Managed key relocation now also requires a matching active catalog. No image here is executable.
+    private static void WriteLegacyCatalog(string install, string data)
+    {
+        var rows = new[]
+        {
+            ("mcp", "semantics", "bin/semantics/PegasusCortex.exe"),
+            ("host", "execution", "bin/host/PegasusCortex.Host.exe"),
+            ("service", "execution", "bin/service/PegasusCortex.ExecutionService.exe"),
+            ("pao", "execution", "bin/pao.exe"),
+            ("process-host", "execution", "bin/host/Pegasus.AgentOps.ProcessHost.exe"),
+            ("ui-host", "execution", "bin/ui/Pegasus.AgentOps.UiHost.exe"),
+            ("launcher", "launcher", "PegasusCortex.exe"),
+            ("setup", "installer", "installer/PegasusCortex.Setup.exe")
+        };
+        foreach (var (_, _, relative) in rows)
+        {
+            var file = Path.Combine(install, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            File.WriteAllText(file, "path-only fixture");
+        }
+        var directory = Directory.CreateDirectory(Path.Combine(data, "install"));
+        File.WriteAllText(Path.Combine(directory.FullName, "active.v1.json"), JsonSerializer.Serialize(new
+        {
+            contract = "pegasus-cortex-product-catalog", version = 1, product = "Pegasus Cortex", channel = "Prod Alpha",
+            executionProtocol = "1.0", cortexMcpSchema = 2, paoSchema = 3, releaseVersion = CortexPrerequisite.MinimumRelease,
+            stateSchemas = new { install = 1, semantic = 2, execution = 1, userExecution = 1, tray = 1 },
+            roles = rows.Select(r => new { role = r.Item1, component = r.Item2,
+                componentVersion = CortexPrerequisite.MinimumRelease, relativePath = r.Item3 })
+        }));
+    }
+
     // Actual Windows pipe/process identity and DPAPI, with a deterministic semantic fixture.
     // This does not claim an installed Cortex, real persistence or model execution.
     public static async Task<int> RunAsync(bool policyOnly = false)
@@ -45,6 +76,7 @@ internal static class CortexNativeTransportTests
         var installedRoot = Path.Combine(root, "InstalledCortex");
         var legacyData = Path.Combine(installedRoot, "state");
         var relocatedData = Path.Combine(root, "RegisteredCortexData");
+        WriteLegacyCatalog(installedRoot, relocatedData);
         var installedHost = Path.Combine(installedRoot, "bin", "host", "PegasusCortex.Host.exe");
         var oldManagedKey = Path.Combine(legacyData, "users", owner.AccountSid, "config", "connections", managedClientId + ".key");
         var managed = new CortexNativeConnection(installedHost, oldManagedKey, owner.SessionId);

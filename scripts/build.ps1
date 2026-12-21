@@ -1071,4 +1071,8 @@ New-Item -ItemType Directory -Path $supportRoot -Force | Out-Null
 foreach ($helper in @('Install-CerebralCore.ps1','Install-CerebralWorker.ps1','Install-CerebralFeature.ps1','Install-CerebralPluginResources.ps1','Register-CerebralOwnerPipe.ps1','Register-CerebralUserWorker.ps1','Cache-CerebralInstallationSource.ps1','Get-CerebralInstallerState.ps1')) {
     Copy-Item -LiteralPath (Join-Path $projectRoot "setup\$helper") -Destination (Join-Path $supportRoot $helper) -Force
 }
+# The selection page reads the same discovery functions as the offline kit.
+$probeRoot = Join-Path $deployRoot 'Prerequisites'
+New-Item -ItemType Directory -Path $probeRoot -Force | Out-Null
+Copy-Item -LiteralPath (Join-Path $projectRoot 'setup\Cerebral.PrerequisiteDiscovery.ps1') -Destination $probeRoot -Force
 

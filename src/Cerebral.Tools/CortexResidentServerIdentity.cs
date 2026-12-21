@@ -39,7 +39,7 @@ internal static class CortexResidentServerIdentity
         try
         {
             registration = RegistryAnchor.Open();
-            var hostExecutable = CortexResidentServerPolicy.HostExecutable(registration.ReadCurrent());
+            var hostExecutable = registration.ReadCurrent();
             // File and ancestor handles deny replacement while their identity is being used.
             workerImage = CodeLease.Open(enrollment.WorkerExecutable, Path.GetDirectoryName(enrollment.WorkerExecutable)!);
             hostImage = CodeLease.Open(hostExecutable, registration.InstallDirectory);
@@ -63,7 +63,7 @@ internal static class CortexResidentServerIdentity
             void RequireCurrent()
             {
                 if (InstalledWorkerBindingStore.ReadRegisteredUser() != enrollment ||
-                    !InstalledWorkerBinding.PathEquals(CortexResidentServerPolicy.HostExecutable(retainedRegistration.ReadCurrent()), hostExecutable, false))
+                    !InstalledWorkerBinding.PathEquals(retainedRegistration.ReadCurrent(), hostExecutable, false))
                     throw CortexResidentServerPolicy.Refuse();
                 var currentCaller = retainedCaller.ReadCurrent(); var currentPeer = retainedPeer.ReadCurrent();
                 CortexResidentServerPolicy.RequireUnchanged(callerFacts, currentCaller);
@@ -106,13 +106,12 @@ internal static class CortexResidentServerIdentity
     {
         private const string RegistryPath = @"SOFTWARE\Pegasus\Cortex";
         private readonly RegistryKey machine, key;
-        private readonly string installDirectory;
-        internal string InstallDirectory => installDirectory;
+        private readonly InstalledCortexLocation registered;
+        internal string InstallDirectory => registered.InstallDirectory;
         private RegistryAnchor(RegistryKey machine, RegistryKey key)
         {
             this.machine = machine; this.key = key;
-            installDirectory = ReadProtectedValue();
-            _ = CortexResidentServerPolicy.HostExecutable(installDirectory);
+            registered = ReadRegistration();
         }
         internal static RegistryAnchor Open()
         {
@@ -128,18 +127,34 @@ internal static class CortexResidentServerIdentity
         }
         internal string ReadCurrent()
         {
-            var current = ReadProtectedValue();
-            if (!string.Equals(current, installDirectory, StringComparison.OrdinalIgnoreCase)) throw CortexResidentServerPolicy.Refuse();
-            return current;
+            var current = ReadRegistration();
+            if (current != registered) throw CortexResidentServerPolicy.Refuse();
+            return CortexResidentServerPolicy.HostExecutable(current.InstallDirectory, current.NativeHostPath);
         }
-        private string ReadProtectedValue()
+
+        // Resolve the active catalog only from the same protected, retained registry key.
+        private InstalledCortexLocation ReadRegistration()
+        {
+            var install = ReadProtectedValue("InstallLocation") ?? throw CortexResidentServerPolicy.Refuse();
+            CortexResidentServerPolicy.RequireInstallDirectory(install);
+            var location = InstalledCortexDiscovery.FromRegistration(install, ReadProtectedValue("DataLocation"))
+                ?? throw CortexResidentServerPolicy.Refuse();
+            return location with { ReleaseVersion = ReadProtectedValue("ReleaseVersion") };
+        }
+
+        private string? ReadProtectedValue(string name)
         {
             RequireRegistryProtection(key.Handle);
             uint size = 0;
-            var status = Native.RegQueryValueEx(key.Handle, "InstallLocation", 0, out var type, null, ref size);
+            var status = Native.RegQueryValueEx(key.Handle, name, 0, out var type, null, ref size);
+            if (status == 2) // ERROR_FILE_NOT_FOUND: only optional registration values may be absent.
+            {
+                RequireRegistryProtection(key.Handle);
+                return null;
+            }
             if (status != 0 || type != 1 || size is < 4 or > 482 || (size & 1) != 0) throw CortexResidentServerPolicy.Refuse();
             var bytes = new byte[checked((int)size)];
-            status = Native.RegQueryValueEx(key.Handle, "InstallLocation", 0, out type, bytes, ref size);
+            status = Native.RegQueryValueEx(key.Handle, name, 0, out type, bytes, ref size);
             if (status != 0 || type != 1 || size != bytes.Length || bytes[^1] != 0 || bytes[^2] != 0)
                 throw CortexResidentServerPolicy.Refuse();
             string value;
@@ -486,13 +501,19 @@ internal sealed record CortexResidentProcessFacts(int ProcessId, long CreationTi
 
 internal static class CortexResidentServerPolicy
 {
-    internal static string HostExecutable(string installDirectory)
+    internal static void RequireInstallDirectory(string installDirectory)
     {
         if (string.IsNullOrWhiteSpace(installDirectory) || installDirectory.Length > 240 || installDirectory.EndsWith('\\') ||
             !InstalledWorkerBinding.PathEquals(installDirectory, installDirectory, true)) throw Refuse();
-        var path = installDirectory + @"\bin\host\PegasusCortex.Host.exe";
-        if (path.Length > 240 || !InstalledWorkerBinding.PathEquals(path, path, false)) throw Refuse();
-        return path;
+    }
+    internal static string HostExecutable(string installDirectory, string catalogHost)
+    {
+        RequireInstallDirectory(installDirectory);
+        if (catalogHost.Length > 240 ||
+            (!InstalledWorkerBinding.PathEquals(catalogHost, installDirectory + @"\PegasusCortex.Host.exe", false) &&
+             !InstalledWorkerBinding.PathEquals(catalogHost, installDirectory + @"\bin\host\PegasusCortex.Host.exe", false)))
+            throw Refuse();
+        return catalogHost;
     }
     internal static void RequireProcess(InstalledUserWorkerBinding enrollment, int session, string executable, CortexResidentProcessFacts facts)
     {

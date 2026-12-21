@@ -12,8 +12,10 @@ internal static class CortexResidentServerIdentityTests
         const string root = @"C:\Program Files\Pegasus\Cortex";
         const string host = root + @"\bin\host\PegasusCortex.Host.exe";
         var facts = new CortexResidentProcessFacts(123, 133000000000000000, enrollment.OwnerSid, 2, false, host, "synthetic-token");
-        check(CortexResidentServerPolicy.HostExecutable(root) == host,
-            "resident host policy derives only the registered root's exact bin/host executable");
+        const string flatHost = root + @"\PegasusCortex.Host.exe";
+        check(CortexResidentServerPolicy.HostExecutable(root, host) == host &&
+            CortexResidentServerPolicy.HostExecutable(root, flatHost) == flatHost,
+            "resident host policy preserves the exact selected legacy or root host path");
         CortexResidentServerPolicy.RequireProcess(enrollment, 2, host, facts);
         check(true, "synthetic matching owner/session/ordinary host facts satisfy the pure policy only");
 
@@ -27,6 +29,11 @@ internal static class CortexResidentServerIdentityTests
         void RefusesPeer(CortexResidentProcessFacts changed, string label) =>
             Refuses(() => CortexResidentServerPolicy.RequireProcess(enrollment, 2, host, changed), label);
 
+        Refuses(() => CortexResidentServerPolicy.HostExecutable(root, root + @"\PegasusCortex.exe"),
+            "the registered launcher cannot replace a selected host");
+        RefusesPeer(facts with { Executable = flatHost }, "a root host cannot satisfy a retained legacy host identity");
+        Refuses(() => CortexResidentServerPolicy.RequireProcess(enrollment, 2, flatHost, facts),
+            "a legacy host cannot satisfy a retained root host identity");
         RefusesPeer(facts with { AccountSid = "S-1-5-21-1-2-3-1002" }, "resident peer with another owner SID is refused");
         RefusesPeer(facts with { AccountSid = InstalledWorkerBinding.LocalServiceSid }, "resident peer cannot substitute the service account for the ordinary owner");
         RefusesPeer(facts with { SessionId = 3 }, "resident peer from another interactive session is refused");
@@ -43,7 +50,7 @@ internal static class CortexResidentServerIdentityTests
         RefusesPeer(facts with { Executable = root + @"\PegasusCortex.exe" }, "the tray executable cannot replace the registered host image");
         RefusesPeer(facts with { Executable = @"C:\Program Files\Pegasus\Cortex\bin\host\..\PegasusCortex.Host.exe" }, "noncanonical image spelling is refused");
         foreach (var invalidRoot in new[] { @"%ProgramFiles%\Pegasus\Cortex", @"\\server\share\Cortex", @"C:\", root + "\\", root + @"\..\Cortex", root + ":alternate", "" })
-            Refuses(() => CortexResidentServerPolicy.HostExecutable(invalidRoot), "noncanonical or unregistered-root substitute is refused by the path policy");
+            Refuses(() => CortexResidentServerPolicy.HostExecutable(invalidRoot, host), "noncanonical or unregistered-root substitute is refused by the path policy");
 
         var observed = new InstalledWorkerProcessObservation(facts.ProcessId, facts.AccountSid, facts.Executable, facts.SessionId, facts.CreationTime);
         CortexResidentServerPolicy.RequireObservedGeneration(observed, facts);

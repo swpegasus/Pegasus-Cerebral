@@ -9,7 +9,8 @@ Local development and conversation platform with one durable Worker and two Wind
 [**Windows installation kit releases**](https://github.com/swpegasus/Pegasus-Cerebral/releases) ·
 [**Installation guide**](docs/INSTALLATION.md)
 
-The signed Windows kit includes the original Cortex companion in `Pegasus-Cortex-Setup`.
+The Windows kit under test includes the Cortex companion in `Pegasus-Cortex-Setup`.
+Cerebral Setup checks the machine-wide .NET 10 installation before it starts Cortex.
 Open `Prerequisites/Downloads.html` for the companion source, guides and prerequisite downloads.
 
 ```powershell
@@ -26,11 +27,10 @@ There is one replaceable deployment root:
 deploy/
   Pegasus-Cerebral-Setup.zip (portable release bundle for transfer)
   Cerebral-Setup.exe (full Windows x64 product)
-  Cerebral-Worker-Setup.exe (standalone Windows x64, ARM64, or x86 Worker bootstrap)
+  Cerebral-Worker-Setup.exe (standalone Windows x64 or ARM64 Worker bootstrap)
   Workers/
     win-x64/
     win-arm64/
-    win-x86/
     linux-arm64/Worker/
     linux-arm64/install-linux.sh
   Models/

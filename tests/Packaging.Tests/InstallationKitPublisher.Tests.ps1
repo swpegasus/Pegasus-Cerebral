@@ -43,6 +43,26 @@ function New-TestKit([string]$Path, [string]$Tag, [switch]$Legacy, [switch]$PreM
 }
 
 try {
+    $rootFiles = @(foreach ($entry in 'PegasusCortex','PegasusCortex.Setup','pao','PegasusCortex.Semantics',
+        'PegasusCortex.Host','PegasusCortex.ExecutionService','Pegasus.AgentOps.ProcessHost','Pegasus.AgentOps.UiHost') {
+        foreach ($ext in 'exe','dll','deps.json','runtimeconfig.json') { "$entry.$ext" }
+    })
+    $kitModule = Get-Module -Name Cerebral.InstallationKit
+    $validate = { param([string[]]$files) Assert-CerebralCortexRootPrograms -Paths $files }
+    & $kitModule $validate $rootFiles
+    foreach ($remove in $rootFiles) {
+        $refused = $false
+        try { & $kitModule $validate @($rootFiles -cne $remove) }
+        catch { $refused = $_.Exception.Message -like '*product lacks*' }
+        Assert-True $refused "A release cannot omit the Cortex root program file $remove."
+    }
+    foreach ($leak in 'bin/host/PegasusCortex.Host.exe','coreclr.dll') {
+        $refused = $false
+        try { & $kitModule $validate ($rootFiles + $leak) }
+        catch { $refused = $_.Exception.Message -like '*split program tree*' }
+        Assert-True $refused "A release cannot contain $leak."
+    }
+
     $iniFixture = @{
         ReleaseVersion='0.2.23'; CreatedAt='2026-12-03T00:00:00.0000000Z'
         PayloadBytes=[long]1000; InstallerBytes=[long]11; WorkerInstallerBytes=[long]12
@@ -514,6 +534,7 @@ selection=review-required
     $explicitChoice = $components.IndexOf('Call ApplyRequestedTrustSelection', [StringComparison]::Ordinal)
     Assert-True ($savedChoice -ge 0 -and $explicitChoice -gt $savedChoice) 'Explicit trust must follow the saved visible choice.'
     Assert-True ($main -match '(?s)IfSilent trust_apply_silent trust_apply_done.*?Call ApplyRequestedTrustSelection.*?Call InstallCortexPrerequisite') 'Silent trust selection must be reapplied before Cortex preparation.'
+    Assert-True ($main -match '(?s)known_install:.*?Call InstallOfflinePrerequisites.*?Call InstallCortexPrerequisite.*?Call RequireCortexPrerequisite') 'A clean install must prepare the shared Windows runtime before starting Cortex.'
     Assert-True ($installerSource -match '(?m)^Function InstallSelectedCortexBehaviorPacks\s+\$\{If\} \$Portable == 1\s+Return\s+\$\{EndIf\}') 'Portable Setup must return before it can import Cortex behavior packs.'
 
     Write-Output 'InstallationKitPublisher.Tests PASS (detached root shape and rollback, release signing gate, source-only bootstrap and trust argument contracts)'

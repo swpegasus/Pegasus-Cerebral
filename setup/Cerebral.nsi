@@ -1051,6 +1051,10 @@ Section "Microsoft Visual C++ x64 runtime" SecPrereqVcRedist
   SectionIn RO
   AddSize 50000
 SectionEnd
+Section ".NET 10 SDK and desktop runtime" SecPrereqDotnet
+  SectionIn RO
+  AddSize 1200000
+SectionEnd
 Section "Windows trust certificate" SecCortexTrust
   AddSize 10
 SectionEnd
@@ -1066,9 +1070,6 @@ SectionEnd
 SectionGroupEnd
 
 SectionGroup /e "Developer workstation tools" OptionalDeveloperGroup
-Section ".NET 10 SDK and desktop runtime" SecPrereqDotnet
-  AddSize 1200000
-SectionEnd
 Section "PowerShell 7" SecPrereqPowerShell
   AddSize 400000
 SectionEnd
@@ -1846,6 +1847,33 @@ Section "-Pegasus Cerebral core" Main
   trust_apply_silent:
     Call ApplyRequestedTrustSelection
   trust_apply_done:
+  # Validate the target before installing prerequisites. On a clean PC the
+  # Cortex companion uses the same machine .NET runtime as the desktop.
+  IfFileExists "$INSTDIR\installation.ini" check_install
+  IfFileExists "$INSTDIR\Worker\*" occupied_install
+  IfFileExists "$INSTDIR\Integrator\*" occupied_install
+  IfFileExists "$INSTDIR\Orchestrator\*" occupied_install
+  IfFileExists "$INSTDIR\Cerebral.Worker.exe" occupied_install
+  IfFileExists "$INSTDIR\Cerebral.Integrator.exe" occupied_install
+  IfFileExists "$INSTDIR\Cerebral.Orchestrator.exe" occupied_install
+  Goto known_install
+  occupied_install:
+    SetErrorLevel 1
+    Abort "The selected directory contains unrecognized application folders. Choose an empty product directory."
+  check_install:
+  ReadINIStr $0 "$INSTDIR\installation.ini" "Cerebral" "Product"
+  ${If} $0 != "PegasusCerebral"
+    Goto occupied_install
+  ${EndIf}
+  ReadINIStr $0 "$INSTDIR\installation.ini" "Cerebral" "Portable"
+  ${If} $0 != $Portable
+    SetErrorLevel 1
+    Abort "Use the same portable/service installation mode when updating this directory."
+  ${EndIf}
+  known_install:
+  WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "offline-prerequisites-started"
+  Call InstallOfflinePrerequisites
+  WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "offline-prerequisites-complete"
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "cortex-preparation-started"
   Call InstallCortexPrerequisite
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "cortex-preparation-complete"
@@ -1872,31 +1900,6 @@ Section "-Pegasus Cerebral core" Main
     Call ResolveProjectPath
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "project-path-complete"
   ${EndIf}
-  IfFileExists "$INSTDIR\installation.ini" check_install
-  IfFileExists "$INSTDIR\Worker\*" occupied_install
-  IfFileExists "$INSTDIR\Integrator\*" occupied_install
-  IfFileExists "$INSTDIR\Orchestrator\*" occupied_install
-  IfFileExists "$INSTDIR\Cerebral.Worker.exe" occupied_install
-  IfFileExists "$INSTDIR\Cerebral.Integrator.exe" occupied_install
-  IfFileExists "$INSTDIR\Cerebral.Orchestrator.exe" occupied_install
-  Goto known_install
-  occupied_install:
-    SetErrorLevel 1
-    Abort "The selected directory contains unrecognized application folders. Choose an empty product directory."
-  check_install:
-  ReadINIStr $0 "$INSTDIR\installation.ini" "Cerebral" "Product"
-  ${If} $0 != "PegasusCerebral"
-    Goto occupied_install
-  ${EndIf}
-  ReadINIStr $0 "$INSTDIR\installation.ini" "Cerebral" "Portable"
-  ${If} $0 != $Portable
-    SetErrorLevel 1
-    Abort "Use the same portable/service installation mode when updating this directory."
-  ${EndIf}
-  known_install:
-  WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "offline-prerequisites-started"
-  Call InstallOfflinePrerequisites
-  WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "offline-prerequisites-complete"
   ${If} $Portable == 0
     IfFileExists "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" +3 0
       SetErrorLevel 1
@@ -2165,7 +2168,7 @@ Function PrepareComponentsPage
   !insertmacro SetPrerequisiteInitial ${SecCortexCodexGuidance} "cortex-codex-guidance"
   !insertmacro SetBehaviorPackInitial ${SecCortexBehaviorPackCerebralGuides} "pegasus-cerebral-guides-v1"
   !insertmacro SetBehaviorPackInitial ${SecCortexBehaviorPackWindowsKnowledge} "windows-operational-knowledge-v1"
-  !insertmacro SetPrerequisiteInitial ${SecPrereqDotnet} "dotnet-sdk"
+  # .NET is now required. A saved opt-out from a self-contained kit no longer applies.
   !insertmacro SetPrerequisiteInitial ${SecPrereqPowerShell} "powershell"
   !insertmacro SetPrerequisiteInitial ${SecPrereqGit} "git"
   !insertmacro SetPrerequisiteInitial ${SecPrereqNode} "node"
