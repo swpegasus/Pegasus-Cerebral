@@ -11,6 +11,12 @@ Open **Kit → Prerequisites → Downloads.html** for the optional developer too
 
 For an existing installation, keep the registered data and project locations. Close the running applications normally before updating. Setup protects new default folders when it creates them. If an existing folder allows other users to change the Worker's data, pause and review those permissions with the machine administrator. Setup leaves existing permissions in place.
 
+## Windows x64 verification
+
+The [December 21 combined kit](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221) pairs Cerebral 0.2.23 with Cortex 2.2026.12.21.02.15.A. Download all five parts. Allow extra time on an offline PC. Windows took about one hour to install the prerequisites in the clean test environment.
+
+Both setup executables passed verification in an offline Windows x64 guest running build 26100. The desktop installation included the local Worker and Cortex. The test checked the registered paths and application files, the single PAO path entry, and installation, start, authenticated queue access and stop of the optional administrator service. Reinstalling Cerebral in the same guest preserved a test project and the owner's connection file. The test used the default desktop layout. A legacy directory migration, a standalone Worker installation or an ARM64 deployment needs separate verification.
+
 ## Development and release evidence
 
 Current source uses an ordinary signed-in-user resident Worker for desktop operation. Headless and standalone service deployments remain supported separately. Source includes a Books-free installer branch and admission of installation-kit JSON manifest v2 in the data-only `installation-manifest.ps1` envelope with detached CMS `installation-manifest.p7s`. The release builder inspects both native entrypoints and their embedded resources before signing the inventory. These current-source notes do not announce a new downloadable installer or replace the evidence for a previously published release.
