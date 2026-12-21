@@ -51,6 +51,28 @@ internal static class InstalledUserWorkerEnrollmentTests
         Refuse(() => InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data,
             existing with { WorkerExecutable = worker.Replace("Cerebral\\Applications", "Other\\Applications") }),
             "A layout migration adopted the Worker of another installation.");
+        var dual = InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data, existing, legacy);
+        Check(dual.Binding == upgrade.Binding && dual.ExpectedService == legacy && dual.ExpectedUser == existing,
+            "Updating the desktop must retain the previous service record unchanged.");
+        var reread = InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data, dual.Binding, legacy);
+        Check(reread.Binding == dual.Binding && reread.ExpectedService == legacy,
+            "A stopped service at the prior path prevented the desktop readback.");
+        Refuse(() => InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data, legacy: legacy),
+            "The previous service alone authorized a different executable.");
+        foreach (var conflict in new[] {
+            legacy with { OwnerSid = "S-1-5-21-100-200-300-1002" },
+            legacy with { DataDirectory = data + "Other" },
+            legacy with { BindingId = Guid.NewGuid().ToString("N") },
+            legacy with { WorkerExecutable = worker.Replace(@"Cerebral\Applications", @"Other\Applications") }
+        })
+        {
+            Refuse(() => InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data, existing, conflict),
+                "A foreign service record authorized a move.");
+            Refuse(() => InstalledUserWorkerEnrollment.Prepare(owner, groupedWorker, data, dual.Binding, conflict),
+                "A foreign service record passed readback.");
+        }
+        Refuse(() => InstalledUserWorkerEnrollment.PublishPrepared(dual, () => existing, () => null,
+            _ => throw new Exception("Service loss must prevent publication.")), "Service loss was ignored.");
         var migrationWrites = 0;
         InstalledUserWorkerBinding? migrating = existing;
         var upgraded = InstalledUserWorkerEnrollment.PublishPrepared(upgrade, () => migrating, () => null,

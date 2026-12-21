@@ -11,13 +11,21 @@ Open **Kit → Prerequisites → Downloads.html** for the optional developer too
 
 For an existing installation, keep the registered data and project locations. Close the running applications normally before updating. Setup protects new default folders when it creates them. If an existing folder allows other users to change the Worker's data, pause and review those permissions with the machine administrator. Setup leaves existing permissions in place.
 
-## Project access in the next desktop build
+## Project access in revision 2
 
 A new default `CerebralProjects` workspace lets signed-in Windows users and local Workers create projects and edit their contents. Keep secrets and trusted executables outside this folder. Cerebral still checks each agent's allowed paths and tools. Windows folder access alone gives no access to the Worker connection, database or Cortex.
 
-Setup preserves existing shared permissions and keeps private custom workspaces private. Give a shared workspace its own path outside application data, profiles, models, tools and internal Shared storage. The December 21 download predates this change and can reject a shared project directory during an update.
+Setup preserves existing shared permissions and keeps private custom workspaces private. Give a shared workspace its own path outside application data, profiles, models, tools and internal Shared storage. Use [revision 2](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221-r2) for shared projects. Keep all five parts from the same revision together. The original December 21 kit can reject a shared projects directory during an update.
+
+If desktop and legacy service registrations coexist, Setup requires them to identify the same owner, Worker, installation and data location. Keep the legacy service stopped during the desktop update. A user-writable parent under Program Files can also prevent enrollment. Review program folder permissions with the machine administrator before upgrading.
 
 ## Windows x64 verification
+
+[Revision 2](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221-r2) passed a clean desktop installation and an in-place upgrade in separate Windows x64 test sessions on build 26100. Both setup programs verified the kit. Installed Main, Configuration, Client and Worker files matched the release. The Worker recognized the registered Cortex installation, and the system path contained one PAO entry.
+
+A standard Windows account edited a project file created by the installer account and created its own project. Windows denied the same account a write to the private Worker data folder. The upgrade preserved the test project, project permissions, data paths, connection file and desktop Worker identity. These tests used the default layout. Older custom layouts and their existing permissions still need a local check.
+
+### Original December 21 kit
 
 The [December 21 combined kit](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221) pairs Cerebral 0.2.23 with Cortex 2.2026.12.21.02.15.A. Download all five parts. Allow extra time on an offline PC. Windows took about one hour to install the prerequisites in the clean test environment.
 

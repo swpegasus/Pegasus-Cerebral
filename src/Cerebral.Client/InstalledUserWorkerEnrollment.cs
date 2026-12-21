@@ -35,16 +35,26 @@ public static class InstalledUserWorkerEnrollment
         var binding = new InstalledUserWorkerBinding(1, existing?.BindingId ?? legacy?.BindingId ?? Guid.NewGuid().ToString("N"),
             ownerSid, workerExecutable, dataDirectory);
         binding.Validate();
+        var previousLayout = Path.Combine(Path.GetDirectoryName(binding.WorkerExecutable)!,
+            "Applications", "Worker", "Cerebral.Worker.exe");
         if (existing is not null && existing != binding)
         {
-            var previousLayout = Path.Combine(Path.GetDirectoryName(binding.WorkerExecutable)!,
-                "Applications", "Worker", "Cerebral.Worker.exe");
             if (existing.OwnerSid != binding.OwnerSid ||
                 !InstalledWorkerBinding.PathEquals(existing.DataDirectory, binding.DataDirectory, true) ||
                 !InstalledWorkerBinding.PathEquals(existing.WorkerExecutable, previousLayout, false))
                 throw new InvalidOperationException("The resident enrollment has a different owner or path. It was preserved.");
         }
-        if (legacy is not null) InstalledUserWorkerAdmission.RequireLegacyTransition(legacy, binding);
+        if (legacy is not null)
+        {
+            // Setup moves only the enrolled desktop Worker. A stopped service can
+            // still name its original executable, including on subsequent repairs.
+            // Require a matching desktop enrollment and the exact predecessor
+            // under this installation. Never authorize a live peer at that path.
+            var retainPriorService = existing is not null &&
+                InstalledWorkerBinding.PathEquals(legacy.WorkerExecutable, previousLayout, false);
+            InstalledUserWorkerAdmission.RequireLegacyTransition(legacy,
+                retainPriorService ? binding with { WorkerExecutable = previousLayout } : binding);
+        }
         return new(binding, existing, legacy);
     }
 
