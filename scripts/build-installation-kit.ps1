@@ -4,6 +4,7 @@ param(
     [string]$DeployRoot = (Join-Path $PSScriptRoot '..\deploy'),
     [string]$PrerequisiteRoot = (Join-Path $PSScriptRoot '..\.runtime\prerequisites'),
     [switch]$ValidateOnly,
+    [switch]$RequiredOnly,
     [string]$SigningModule,
     [string]$SigningTrustBundleRoot,
     [string]$PublisherThumbprint,
@@ -455,6 +456,13 @@ $supportScripts = @(
     [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Cerebral.PayloadReuse.psm1'))
     [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Cerebral.DesktopPluginPackage.psm1'))
 )
+if ($RequiredOnly) {
+    $notices = @(& (Join-Path $PSScriptRoot 'prepare-runtime-notices.ps1') -VerifyOnly)
+    if ($notices.Count -eq 0) { throw 'Missing verified runtime notices.' }
+    $supportScripts += [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\LICENSE'))
+    $supportScripts += [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\setup\Cerebral-Distribution.txt'))
+    $supportScripts += $notices
+}
 if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Missing Cerebral installer: $installer" }
 if (-not (Test-Path -LiteralPath $workerInstaller -PathType Leaf)) { throw "Missing standalone Worker installer: $workerInstaller" }
 if (-not (Test-Path -LiteralPath (Join-Path $cortexRoot 'PegasusCortexInstaller.exe') -PathType Leaf)) {
@@ -509,16 +517,45 @@ if (Test-Path -LiteralPath $featureRoot -PathType Container) {
 }
 if ($models.Count -eq 0) { throw 'The kit requires at least one .CerebralLLM package.' }
 Add-Type -AssemblyName System.IO.Compression
+function Assert-PublicStarter([IO.Compression.ZipArchive]$Archive) {
+    # The notices describe these exact two upstream files. Verify the contents,
+    # so repacking the same files with different ZIP timestamps remains possible.
+    $expected = @{
+        'model.gguf'     = @(6577841376L, 'dc2a39aef291f91a9116ad214058da0d86eb648743a124bd8c333787c4b9c91c')
+        'projector.gguf' = @(921705024L, '853698ce7aa6c7ba732478bad280240969ddf7b0fcbf93900046f63903a83383')
+    }
+    $manifest = $Archive.GetEntry('manifest.json')
+    if ($Archive.Entries.Count -ne 3 -or !$manifest -or $manifest.Length -gt 64KB) {
+        throw 'Review the starter model inventory before publishing.'
+    }
+    foreach ($name in $expected.Keys) {
+        $entry = $Archive.GetEntry($name)
+        if (!$entry -or $entry.Length -ne $expected[$name][0]) { throw "Unexpected starter model member $name" }
+        $contents = $entry.Open()
+        try { $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($contents)) }
+        finally { $contents.Dispose() }
+        if ($digest -ine $expected[$name][1]) { throw "Starter model differs from the published checksum for $name" }
+    }
+}
+if ($RequiredOnly -and ($models.Count -ne 1 -or $models[0].Name -cne 'Pegasus-Cerebral-Starter.CerebralLLM' -or
+    @(Get-ChildItem -LiteralPath $modelRoot -Force).Count -ne 1)) { throw 'Unexpected public model inventory.' }
 function Assert-ModelPackage([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     try {
         $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read, $false)
         try {
+            if ($RequiredOnly) { Assert-PublicStarter $archive }
             $manifestEntry = $archive.GetEntry('manifest.json')
             $weights = $archive.GetEntry('model.gguf')
             if ($null -eq $manifestEntry -or $null -eq $weights -or $weights.Length -le 0) { throw "Model package lacks manifest.json or model.gguf: $Path" }
             $reader = [IO.StreamReader]::new($manifestEntry.Open())
             try { $package = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            if ($RequiredOnly) {
+                $authored = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\setup\starter-model.json') -Raw | ConvertFrom-Json
+                if (($package | ConvertTo-Json -Compress -Depth 16) -cne ($authored | ConvertTo-Json -Compress -Depth 16)) {
+                    throw 'The public starter manifest differs from the source configuration.'
+                }
+            }
             if ($package.contract -cne 'pegasus.cerebral.model' -or $package.version -notin @(1, 2)) { throw "Unsupported model package contract: $Path" }
             if ($package.version -eq 2 -and ($package.model.visionProjectorPath -cne 'projector.gguf' -or $null -eq $archive.GetEntry('projector.gguf') -or $archive.GetEntry('projector.gguf').Length -le 0)) {
                 throw "Version 2 model package lacks its fixed projector.gguf component: $Path"
@@ -634,7 +671,42 @@ function Assert-CerebralVisualStudioLayout {
         }
     } finally { $tools.Dispose() }
 }
-Assert-CerebralVisualStudioLayout -Root $PrerequisiteRoot -Components $prerequisiteMetadata.components
+function Assert-CerebralRequiredPrerequisites([string]$Root) {
+    $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\setup\prerequisites.json') -Raw | ConvertFrom-Json
+    $source.components = @($source.components | Where-Object { $_.required -eq $true })
+    if (($source.components.id -join ',') -cne 'dotnet-sdk,vc-redist') {
+        throw 'Review the required Windows prerequisites before changing this profile.'
+    }
+    $actual = Get-Content -LiteralPath (Join-Path $Root 'manifest.json') -Raw | ConvertFrom-Json
+    if ($actual.distribution -cne 'required-only') { throw 'Expected the required-only prerequisite manifest.' }
+    $actual.PSObject.Properties.Remove('distribution')
+    if (($source | ConvertTo-Json -Depth 12 -Compress) -cne ($actual | ConvertTo-Json -Depth 12 -Compress)) {
+        throw 'The public prerequisite list must match the two required entries in the project.'
+    }
+    $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($name in @('manifest.json','Downloads.html','Install-CerebralPrerequisites.ps1','Cerebral.PrerequisiteDiscovery.ps1') + $source.components.file) {
+        if (!$names.Add($name)) { throw 'Duplicate prerequisite name.' }
+    }
+    foreach ($item in Get-ChildItem -LiteralPath $Root -Force -ErrorAction Stop) {
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$names.Remove($item.Name)) {
+            throw 'The required-only profile cannot carry extra files, links or developer workloads.'
+        }
+    }
+    if ($names.Count) { throw 'Required public prerequisite files are missing.' }
+    foreach ($row in $source.components) {
+        $sig = Get-AuthenticodeSignature -LiteralPath (Join-Path $Root $row.file)
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(?:^|, )O=Microsoft Corporation(?:,|$)') {
+            throw 'A required Microsoft installer has an invalid publisher signature.'
+        }
+    }
+}
+
+if ($RequiredOnly) {
+    Assert-CerebralRequiredPrerequisites -Root $PrerequisiteRoot
+} else {
+    if ($prerequisiteMetadata.PSObject.Properties['distribution']) { throw 'Select the matching prerequisite profile explicitly.' }
+    Assert-CerebralVisualStudioLayout -Root $PrerequisiteRoot -Components $prerequisiteMetadata.components
+}
 foreach ($item in $prerequisiteMetadata.components) {
     if ($null -eq $item.PSObject.Properties['required'] -or $item.required -isnot [bool] -or
         $null -eq $item.PSObject.Properties['default'] -or $item.default -isnot [bool]) {
@@ -767,11 +839,21 @@ $iniContent = New-CerebralInstallationKitIniContent -ReleaseVersion $version -Cr
     -PayloadBytes $requiredBytes -InstallerBytes ([long](Get-Item -LiteralPath $installer).Length) `
     -WorkerInstallerBytes ([long](Get-Item -LiteralPath $workerInstaller).Length) -CoreBytes $coreBytes `
     -CortexReleaseVersion ([string]$cortexManifest.releaseVersion) -CortexBytes $cortexBytes `
-    -Models $modelIniRows -BehaviorPacks $behaviorPackIniRows -Support $supportIniRows -Prerequisites $prerequisiteIniRows
+    -Models $modelIniRows -BehaviorPacks $behaviorPackIniRows -Support $supportIniRows -Prerequisites $prerequisiteIniRows -RequiredOnly:$RequiredOnly
+if ($RequiredOnly) {
+    Assert-CerebralRequiredPrerequisites -Root (Join-Path $staging 'Prerequisites')
+}
 $iniContent | Set-Content -LiteralPath (Join-Path $staging 'kit.ini') -Encoding utf8NoBOM
 
 # External archives are never part of the signed core inventory.
 Copy-CerebralComponentInbox -Packages $componentPackages -Inbox $componentInbox
+if ($RequiredOnly) {
+    $toolsHelp = 'Optional developer tools are separate downloads. Open Prerequisites/Downloads.html for official links.'
+    $distributionNotice = 'See Support/Cerebral-Distribution.txt and the adjacent license notices. Additional developer tools are available through Prerequisites/Downloads.html.'
+} else {
+    $toolsHelp = 'Other developer tools are selected by default for the complete workstation profile and may be deselected.'
+    $distributionNotice = 'The bundled Visual Studio Build Tools workload is subject to Microsoft license terms. Keep complete workstation media private.'
+}
 
     $readme = @"
 PEGASUS CEREBRAL INSTALLATION KIT
@@ -780,7 +862,7 @@ Version: $version
 1. Keep the adjacent BehaviorPacks, Core, Models, Prerequisites, Support, Workers, and Pegasus-Cortex-Setup folders together. Run Cerebral-Setup.exe for the Windows x64 desktop and its local x64 Worker. Run Cerebral-Worker-Setup.exe on a Worker-only Windows machine; it selects the native x64 or ARM64 payload automatically. Core application files remain uncompressed; setup stages and atomically publishes them without unpacking one large executable.
 2. Setup silently installs or upgrades the required Pegasus Cortex core from Pegasus-Cortex-Setup. The optional Windows trust certificate is selected by default when absent; the secure Cerebral pipe itself authenticates signed service identity without requiring that certificate. Codex registration and guidance are separate optional components.
    Open Prerequisites/Downloads.html for the release page, installation guide, and publisher references.
-3. Review prerequisites on the Components page. The machine-wide .NET 10 desktop runtime/SDK and Visual C++ x64 runtime are required and stay selected. Other developer tools are optional, selected by default for the complete workstation profile, and may be deselected. A version-pinned portable build environment belongs in an independently versioned plugin rather than being duplicated by core. WSL may require a restart after its Windows features are enabled. Offline installation-source caching is optional and unchecked by default.
+3. The machine-wide .NET 10 SDK with desktop runtime and Visual C++ x64 runtime stay selected. $toolsHelp
 4. Choose one or more model packages on the Model packages page. The starter package includes Qwen text weights and its matching vision projector. Setup automatically fits context and GPU layers to the detected memory at model load.
 5. Components are installed and updated independently. Put prepackaged .CerebralPlugin and .CerebralFeature archives in the sibling Plugins inbox, then review them in ordinary Cerebral Configuration. Setup only records that inbox; it does not activate component code or publish plugin resources.
 6. Choose independent local roots for replaceable program files, writable data, and agent workspaces. Defaults are C:\Program Files\Pegasus\Cerebral, C:\ProgramData\Pegasus\Cerebral, and C:\ProgramData\Pegasus\CerebralProjects. Models, portable plugin tools, shared files, user profiles, and plugin data derive from the writable-data root by default and can be changed in Configuration later.
@@ -789,7 +871,7 @@ The BehaviorPacks folder contains only the independently selectable Cerebral gui
 
 Keep BehaviorPacks, Models, Prerequisites, Support, Workers, and Pegasus-Cortex-Setup beside both setup executables. Keep the independent Plugins inbox one directory above this core kit; it may be empty. The Linux ARM64 Worker and its explicit systemd deployment helper are in Workers\linux-arm64; WSL is optional and is not used to build or run the Windows desktop. Selecting the offline-source option saves one replaceable Current copy under the configured Shared root for later repair or reinstall; normal use and uninstall do not require that copy.
 
-The bundled Visual Studio Build Tools payload remains subject to Microsoft's Visual Studio license terms. Upstream 7-Zip and NSIS installers are preserved from their named official distribution sources; the kit records provenance rather than inventing a Cerebral signature for third-party binaries.
+$distributionNotice
 "@
 Set-Content -LiteralPath (Join-Path $staging 'README.txt') -Value $readme -Encoding utf8NoBOM
 

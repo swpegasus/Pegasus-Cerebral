@@ -344,7 +344,8 @@ function New-CerebralInstallationKitIniContent {
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Models,
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$BehaviorPacks,
         [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Support,
-        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Prerequisites
+        [Parameter(Mandatory)][AllowEmptyCollection()][hashtable[]]$Prerequisites,
+        [switch]$RequiredOnly
     )
 
     # Pure schema-v2 formatter. Callers supply measured scalar metadata;
@@ -503,6 +504,15 @@ function New-CerebralInstallationKitIniContent {
         }
     }
     $ini.Add('')
+    if ($RequiredOnly) {
+        if (($Prerequisites.Id -join ',') -cne 'dotnet-sdk,vc-redist' -or
+            @($Prerequisites | Where-Object { !$_.Required -or !$_.Default }).Count) {
+            throw 'Required-only kits must contain the selected SDK and VC runtime only.'
+        }
+        $ini.Add('[developerTools]')
+        $ini.Add('source=links')
+        $ini.Add('')
+    }
     $ini.Add('[componentPackages]')
     $ini.Add('location=external-sibling')
     $ini.Add('relativePath=..\Plugins')

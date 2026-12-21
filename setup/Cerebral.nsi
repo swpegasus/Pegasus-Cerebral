@@ -172,6 +172,7 @@ Var ModelCheckbox6
 Var ModelCheckbox7
 Var PrerequisiteComponents
 Var PrerequisiteForceComponents
+Var DeveloperToolsSource
 Var NativePowerShell
 Var InstallationSourceCache
 Var CorePayloadDirectory
@@ -1111,6 +1112,14 @@ Section /o "Keep offline installation source for repair or reinstall" SecCacheIn
 SectionEnd
 SectionGroupEnd
 
+# Optional tools supplied by reference must never enter the install queue,
+# even when a previous full kit recorded them as selected.
+!macro SetDownloadOnly SectionId
+  SectionSetFlags ${SectionId} ${SF_RO}
+  SectionSetSize ${SectionId} 0
+  SectionSetText ${SectionId} ""
+!macroend
+
 !macro ApplyComponentMetadata SectionId ComponentId DisplayName
   ReadINIStr $0 "$KitSourceRoot\kit.ini" "component.${ComponentId}" "sizeKib"
   ${If} $0 != ""
@@ -1439,14 +1448,16 @@ Function SavePrerequisiteSelections
   ${EndIf}
   WriteINIStr "$INSTDIR\installation.ini" "Components" "Prerequisite.vc-redist" "1"
   !insertmacro SavePrerequisiteSelection ${SecPrereqDotnet} "dotnet-sdk"
-  !insertmacro SavePrerequisiteSelection ${SecPrereqPowerShell} "powershell"
-  !insertmacro SavePrerequisiteSelection ${SecPrereqGit} "git"
-  !insertmacro SavePrerequisiteSelection ${SecPrereqNode} "node"
-  !insertmacro SavePrerequisiteSelection ${SecPrereqPython} "python"
-  !insertmacro SavePrerequisiteSelection ${SecPrereqSevenZip} "sevenzip"
-  !insertmacro SavePrerequisiteSelection ${SecPrereqNsis} "nsis"
-  !insertmacro SavePrerequisiteSelection ${SecPrereqVsBuildTools} "vs-buildtools"
-  !insertmacro SavePrerequisiteSelection ${SecPrereqWsl} "wsl"
+  ${If} $DeveloperToolsSource != "links"
+    !insertmacro SavePrerequisiteSelection ${SecPrereqPowerShell} "powershell"
+    !insertmacro SavePrerequisiteSelection ${SecPrereqGit} "git"
+    !insertmacro SavePrerequisiteSelection ${SecPrereqNode} "node"
+    !insertmacro SavePrerequisiteSelection ${SecPrereqPython} "python"
+    !insertmacro SavePrerequisiteSelection ${SecPrereqSevenZip} "sevenzip"
+    !insertmacro SavePrerequisiteSelection ${SecPrereqNsis} "nsis"
+    !insertmacro SavePrerequisiteSelection ${SecPrereqVsBuildTools} "vs-buildtools"
+    !insertmacro SavePrerequisiteSelection ${SecPrereqWsl} "wsl"
+  ${EndIf}
   !insertmacro SavePrerequisiteSelection ${SecCacheInstallationSource} "installation-source-cache"
 FunctionEnd
 
@@ -1492,14 +1503,16 @@ Function InstallOfflinePrerequisites
   StrCpy $PrerequisiteForceComponents ""
   !insertmacro AppendPrerequisite ${SecPrereqVcRedist} "vc-redist"
   !insertmacro AppendPrerequisite ${SecPrereqDotnet} "dotnet-sdk"
-  !insertmacro AppendPrerequisite ${SecPrereqPowerShell} "powershell"
-  !insertmacro AppendPrerequisite ${SecPrereqGit} "git"
-  !insertmacro AppendPrerequisite ${SecPrereqNode} "node"
-  !insertmacro AppendPrerequisite ${SecPrereqPython} "python"
-  !insertmacro AppendPrerequisite ${SecPrereqSevenZip} "sevenzip"
-  !insertmacro AppendPrerequisite ${SecPrereqNsis} "nsis"
-  !insertmacro AppendPrerequisite ${SecPrereqVsBuildTools} "vs-buildtools"
-  !insertmacro AppendPrerequisite ${SecPrereqWsl} "wsl"
+  ${If} $DeveloperToolsSource != "links"
+    !insertmacro AppendPrerequisite ${SecPrereqPowerShell} "powershell"
+    !insertmacro AppendPrerequisite ${SecPrereqGit} "git"
+    !insertmacro AppendPrerequisite ${SecPrereqNode} "node"
+    !insertmacro AppendPrerequisite ${SecPrereqPython} "python"
+    !insertmacro AppendPrerequisite ${SecPrereqSevenZip} "sevenzip"
+    !insertmacro AppendPrerequisite ${SecPrereqNsis} "nsis"
+    !insertmacro AppendPrerequisite ${SecPrereqVsBuildTools} "vs-buildtools"
+    !insertmacro AppendPrerequisite ${SecPrereqWsl} "wsl"
+  ${EndIf}
   ${If} $PrerequisiteComponents == ""
     Return
   ${EndIf}
@@ -2187,14 +2200,30 @@ Function PrepareComponentsPage
   !insertmacro ApplyComponentMetadata ${SecCortexBehaviorPackCerebralGuides} "pegasus-cerebral-guides-v1" "Cerebral agent guides"
   !insertmacro ApplyComponentMetadata ${SecCortexBehaviorPackWindowsKnowledge} "windows-operational-knowledge-v1" "Windows operations guide"
   !insertmacro ApplyComponentMetadata ${SecPrereqDotnet} "dotnet-sdk" ".NET 10 SDK and desktop runtime"
-  !insertmacro ApplyComponentMetadata ${SecPrereqPowerShell} "powershell" "PowerShell 7"
-  !insertmacro ApplyComponentMetadata ${SecPrereqGit} "git" "Git for Windows"
-  !insertmacro ApplyComponentMetadata ${SecPrereqNode} "node" "Node.js LTS"
-  !insertmacro ApplyComponentMetadata ${SecPrereqPython} "python" "Python"
-  !insertmacro ApplyComponentMetadata ${SecPrereqSevenZip} "sevenzip" "7-Zip"
-  !insertmacro ApplyComponentMetadata ${SecPrereqNsis} "nsis" "NSIS installer builder"
-  !insertmacro ApplyComponentMetadata ${SecPrereqVsBuildTools} "vs-buildtools" "Visual Studio Build Tools"
-  !insertmacro ApplyComponentMetadata ${SecPrereqWsl} "wsl" "Windows Subsystem for Linux"
+  ReadINIStr $DeveloperToolsSource "$KitSourceRoot\kit.ini" "developerTools" "source"
+  ${If} $DeveloperToolsSource == "links"
+    SectionSetText ${OptionalDeveloperGroup} "Developer tools - see Prerequisites\Downloads.html"
+    SectionGetFlags ${OptionalDeveloperGroup} $0
+    IntOp $0 $0 | ${SF_RO}
+    SectionSetFlags ${OptionalDeveloperGroup} $0
+    !insertmacro SetDownloadOnly ${SecPrereqPowerShell}
+    !insertmacro SetDownloadOnly ${SecPrereqGit}
+    !insertmacro SetDownloadOnly ${SecPrereqNode}
+    !insertmacro SetDownloadOnly ${SecPrereqPython}
+    !insertmacro SetDownloadOnly ${SecPrereqSevenZip}
+    !insertmacro SetDownloadOnly ${SecPrereqNsis}
+    !insertmacro SetDownloadOnly ${SecPrereqVsBuildTools}
+    !insertmacro SetDownloadOnly ${SecPrereqWsl}
+  ${Else}
+    !insertmacro ApplyComponentMetadata ${SecPrereqPowerShell} "powershell" "PowerShell 7"
+    !insertmacro ApplyComponentMetadata ${SecPrereqGit} "git" "Git for Windows"
+    !insertmacro ApplyComponentMetadata ${SecPrereqNode} "node" "Node.js LTS"
+    !insertmacro ApplyComponentMetadata ${SecPrereqPython} "python" "Python"
+    !insertmacro ApplyComponentMetadata ${SecPrereqSevenZip} "sevenzip" "7-Zip"
+    !insertmacro ApplyComponentMetadata ${SecPrereqNsis} "nsis" "NSIS installer builder"
+    !insertmacro ApplyComponentMetadata ${SecPrereqVsBuildTools} "vs-buildtools" "Visual Studio Build Tools"
+    !insertmacro ApplyComponentMetadata ${SecPrereqWsl} "wsl" "Windows Subsystem for Linux"
+  ${EndIf}
   !insertmacro ApplyComponentMetadata ${SecCortexCodexRegistration} "cortex-codex-registration" "Register Cortex MCP and PAO tools with Codex"
   !insertmacro ApplyComponentMetadata ${SecCortexCodexGuidance} "cortex-codex-guidance" "Add Cortex guidance to Codex AGENTS.md"
   !insertmacro ApplyComponentMetadata ${SecCacheInstallationSource} "installation-source-cache" "Keep offline installation source for repair or reinstall"

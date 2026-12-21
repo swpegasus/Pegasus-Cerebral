@@ -1,0 +1,30 @@
+Pegasus Cerebral for Windows x64
+
+The Pegasus Community License in Support/LICENSE covers first-party Cerebral
+code and the included first-party plug-ins. Third-party terms remain in force.
+The Cortex companion includes its own license and notices.
+
+Starter chat and vision model
+
+Qwen3.5-9B by Qwen, converted to GGUF by Unsloth. The model files are
+distributed under the Apache License, Version 2.0. See Apache-2.0.txt and
+Qwen3.5-9B-GGUF-model-card.txt in this directory. The model card is reference
+documentation. No download or command from that document is required by Setup.
+
+https://huggingface.co/Qwen/Qwen3.5-9B
+https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/tree/3885219b6810b007914f3a7950a8d1b469d598a5
+
+The starter package includes a Cerebral model manifest and two unchanged
+files under shorter names. The following checksums are for unpacked files.
+
+model.gguf (Qwen3.5-9B-Q5_K_M.gguf)
+SHA-256 dc2a39aef291f91a9116ad214058da0d86eb648743a124bd8c333787c4b9c91c
+
+projector.gguf (mmproj-BF16.gguf)
+SHA-256 853698ce7aa6c7ba732478bad280240969ddf7b0fcbf93900046f63903a83383
+
+Windows prerequisites
+
+The Microsoft .NET SDK and Microsoft Visual C++ x64 redistributable carry
+their own terms. See Prerequisites/Downloads.html for the publishers' pages.
+Optional developer tools can be downloaded from the publishers separately.

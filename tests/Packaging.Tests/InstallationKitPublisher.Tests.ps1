@@ -100,6 +100,25 @@ try {
     $beforePure = @(Get-ChildItem -LiteralPath $testRoot -Force).Count
     $iniOutput = @(New-CerebralInstallationKitIniContent @iniFixture)
     Assert-True ($iniOutput.Count -eq 1 -and $iniOutput[0] -is [string]) 'The INI formatter must return one string.'
+    $links = $iniFixture.Clone()
+    $links.Prerequisites += @{ Id='vc-redist'; Name='Visual C++ runtime'; Version='14.x'
+        Bytes=[long]45; File='vc_redist.x64.exe'; Required=$true; Default=$true }
+    $publicIni = New-CerebralInstallationKitIniContent @links -RequiredOnly
+    Assert-True ($publicIni -match '\[developerTools\]\r?\nsource=links\r?\n' -and
+        $publicIni -match '\[prerequisites\]\r?\ncount=2\r?\n' -and
+        $publicIni.Contains('item1.metadata=id=vc-redist|version=14.x|required=True|selectedByDefault=True')) 'The public kit must identify both required packages and link the optional ones.'
+    $withTool = $links.Clone()
+    $withTool.Prerequisites += @{ Id='git'; Name='Git'; Version='2'; Bytes=[long]1; File='git.exe'; Required=$false; Default=$false }
+    foreach ($bad in @($iniFixture, $links.Clone(), $withTool)) {
+        if ($bad.Prerequisites.Count -eq 2) {
+            $bad.Prerequisites = @($bad.Prerequisites[0], $bad.Prerequisites[1].Clone())
+            $bad.Prerequisites[1].Default = $false
+        }
+        $refused = $false
+        try { New-CerebralInstallationKitIniContent @bad -RequiredOnly | Out-Null }
+        catch { if ($_.Exception.Message -notmatch 'Required-only kits') { throw }; $refused = $true }
+        Assert-True $refused 'An incomplete or optional package cannot qualify the required-only profile.'
+    }
     $golden = @'
 [kit]
 contract=pegasus.cerebral.installation-kit

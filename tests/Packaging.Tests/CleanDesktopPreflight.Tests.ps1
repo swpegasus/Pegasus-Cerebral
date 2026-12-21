@@ -32,6 +32,28 @@ try {
         -not $setup.Contains('-WorkerPath "$INSTDIR\Cerebral.Worker.exe"')) {
         throw 'Clean setup requires the self-contained checks and the installed desktop enrollment target.'
     }
+    # Link-only media must clear old optional choices and skip them on silent installs.
+    $links = $setup.IndexOf('ReadINIStr $DeveloperToolsSource "$KitSourceRoot\kit.ini" "developerTools" "source"')
+    $optional = $setup.IndexOf('${If} $DeveloperToolsSource == "links"', $links)
+    $fallback = $setup.IndexOf('${Else}', $optional)
+    $queue = [regex]::Match($setup, '(?ms)^Function InstallOfflinePrerequisites.*?^FunctionEnd').Value
+    $save = [regex]::Match($setup, '(?ms)^Function SavePrerequisiteSelections.*?^FunctionEnd').Value
+    $guard = '${If} $DeveloperToolsSource != "links"'
+    if ($links -lt 0 -or $optional -le $links -or $fallback -le $optional -or
+        $setup.IndexOf('SetPrerequisiteInitial ${SecPrereqWsl}') -ge $links -or
+        !$queue.Contains($guard) -or !$save.Contains($guard)) { throw 'Missing links-only media guards.' }
+    $hidden = $setup.Substring($optional, $fallback - $optional)
+    foreach ($name in 'PowerShell','Git','Node','Python','SevenZip','Nsis','VsBuildTools','Wsl') {
+        $section = '${SecPrereq' + $name + '}'
+        if (!$hidden.Contains("SetDownloadOnly $section")) { throw "Optional control still active on links-only media. $name" }
+        foreach ($fn in $queue,$save) {
+            $guardPosition = $fn.IndexOf($guard)
+            $position = $fn.IndexOf($section)
+            if ($position -le $guardPosition -or $position -gt $fn.IndexOf('${EndIf}', $guardPosition)) {
+                throw "Missing optional package guard for $name"
+            }
+        }
+    }
     $configure = $setup.IndexOf('manage set-project-path --resident-owner confirmed')
     $register = $setup.IndexOf('WriteRegStr HKLM "Software\Pegasus\Cerebral" "ProjectsDir" "$ProjectsDir"')
     $readback = $setup.IndexOf('Call ResolveProjectPath', $configure)
