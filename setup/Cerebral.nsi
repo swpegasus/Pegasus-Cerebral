@@ -1507,6 +1507,8 @@ Function InstallOfflinePrerequisites
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "offline-prerequisites-missing"
     SetErrorLevel 1603
     Abort "A required or selected prerequisite is missing from the installation kit. Keep the Prerequisites folder beside Cerebral-Setup.exe."
+  DetailPrint "Installing required and selected components. Windows may need several minutes to verify each package offline."
+  DetailPrint "Selected packages include $PrerequisiteComponents"
   nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$KitSourceRoot\Prerequisites\Install-CerebralPrerequisites.ps1" -PackageRoot "$KitSourceRoot\Prerequisites" -Components "$PrerequisiteComponents" -ForceComponents "$PrerequisiteForceComponents" -ReceiptPath "$StateDir\installation-prerequisites.json"'
   Pop $0
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "OfflinePrerequisitesExit" "$0"
