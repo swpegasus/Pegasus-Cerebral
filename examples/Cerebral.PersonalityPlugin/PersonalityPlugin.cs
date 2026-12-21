@@ -33,7 +33,9 @@ public sealed partial class PersonalityPlugin : DesktopPluginBase, IDesktopConfi
             HorizontalAlignment = HorizontalAlignment.Left
         };
         var title = Text("Personality preset", 22);
-        var explanation = Text("Manage shared custom styles and the shared default. Choose the personality for each chat from Main’s Personality selector. Templates here fill a custom draft; Save is explicit. Accepted work keeps its saved selection, and optional style may be omitted for context space.", 13);
+        var explanation = Text("Manage shared styles here. Templates fill a draft until you save it. " +
+            "To use A**hole mode in a chat, open Main, choose a personality beside the composer, then select A**. " +
+            "Changing the shared default leaves each chat’s selection alone.", 13);
         var enabled = new CheckBox
         {
             Content = "Enable this shared default where supported",

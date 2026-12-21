@@ -679,6 +679,20 @@ if (args.Length > 0 && args[0] == "--native-model-adapters-only")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--personality-host-only")
+{
+    if (args.Length != 3 || args[1] is not ("conversation" or "bindings" or "bridge") || !Path.IsPathFullyQualified(args[2]))
+        throw new ArgumentException("Use --personality-host-only conversation|bindings|bridge <absolute empty fixture directory>.");
+    var parent = Path.GetFullPath(args[2]);
+    ScopedFilePolicy.RejectLinks(parent);
+    if (!Directory.Exists(parent) || Directory.EnumerateFileSystemEntries(parent).Any())
+        throw new ArgumentException("Personality host fixtures require an existing empty private directory.");
+    if (args[1] == "conversation") Cerebral.Worker.Tests.ConversationPersonalityTests.Run();
+    else if (args[1] == "bindings") Cerebral.Worker.Tests.PersonalityPackageBindingTests.Run(parent);
+    else await Cerebral.Worker.Tests.PersonalityChatBridgeTests.RunAsync(parent);
+    return;
+}
+
 if (args.Length > 0 && args[0] == "--workflow-context-contributions-only")
 {
     if (args.Length != 2 || !Path.IsPathFullyQualified(args[1]))

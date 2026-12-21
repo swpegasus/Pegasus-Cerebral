@@ -4,7 +4,7 @@
   "apiVersion": 1,
   "id": "pegasus.personality",
   "name": "Personality Presets",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "description": "Native per-chat personality selection with optional candid mode, saved chat choices, and advanced shared-style editing.",
   "assembly": "Cerebral.PersonalityPlugin.dll",
   "entryType": "Cerebral.PersonalityPlugin.PersonalityPlugin",

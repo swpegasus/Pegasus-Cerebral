@@ -358,6 +358,31 @@ internal static class SuccessorTests
             effectiveText.EndsWith(Cerebral.PersonalityPlugin.PersonalityTemplates.BluntModeText, StringComparison.Ordinal) &&
             J(PersonalityContract.Resolution(plugin.Resolve(effectiveId, 1))).GetRawText().Length > 0,
             "one pinned effective contribution includes base and exact modifier text");
+        var gary = Cerebral.PersonalityPlugin.PersonalityTemplates.All.Single(t => t.PackageKey == "gary_2").Text;
+        var expected = gary + "\n" + Cerebral.PersonalityPlugin.PersonalityTemplates.BluntModeText;
+        check(effectiveText == expected && pinned.Payload!.Value.GetProperty("bluntPin").GetProperty("sha256").GetString() ==
+            PersonalityChatContract.BluntPin.Sha256, "the accepted source contains exactly the chosen base and one pinned modifier");
+        var yf = xf with { Identity = xf.Identity with { ConversationId = y } };
+        await reject(async () => { await production.RestoreAsync(accepted with { Accepted = yf }, pinned, default); },
+            "chat Y cannot restore X's mode even with the same request and profile");
+        var baseOnly = await ChooseChat(plugin, x, "packaged", "gary_2", false);
+        var next = xf with { Identity = xf.Identity with { RequestId = "request-x-next" } };
+        var plain = await production.CaptureAsync(next, default);
+        var plainRequest = await production.RestoreAsync(accepted with { Accepted = next, ConversationSequence = 12 }, plain, default);
+        var plainId = plainRequest.References.Single().SourceId;
+        check(plainId != effectiveId && plugin.Resolve(plainId, 1).Text == gary &&
+            plain.Payload!.Value.GetProperty("bluntPin").ValueKind == JsonValueKind.Null &&
+            JsonElement.DeepEquals(baseOnly.GetProperty("baseSelection"), xSelected.GetProperty("baseSelection")) &&
+            JsonElement.DeepEquals(ySelected, await GetChat(plugin, y)),
+            "switching off the modifier changes the next X context to the original base only and preserves Y");
+        await reject(async () => { await production.RestoreAsync(accepted, pinned with { Request = plain.Request }, default); },
+            "accepted modified context rejects a substituted base-only provider request");
+        var retained = await production.RestoreAsync(accepted, pinned, default);
+        check(retained.References.Single().SourceId == effectiveId && plugin.Resolve(effectiveId, 1).Text == expected,
+            "the original X turn still resolves its exact accepted style after a mode-only change");
+        var resumed = await ChooseChat(plugin, x, "packaged", "gary_2", true);
+        check(resumed.GetProperty("effectiveSource").GetProperty("sourceId").GetString() == effectiveId &&
+            plugin.Resolve(plainId, 1).Text == gary, "re-enabling the mode preserves both immutable source revisions");
         var changed = await Command(plugin, "personality.chat.save", new { schemaVersion = 1, conversationId = x,
             expectedRevision = 0, enabled = false, bluntMode = false });
         check(changed.GetProperty("outcome").GetString() == "rejected" &&

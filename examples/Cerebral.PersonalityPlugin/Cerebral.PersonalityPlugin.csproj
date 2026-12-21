@@ -3,7 +3,7 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <Version>1.2.4</Version>
+    <Version>1.2.5</Version>
     <Description>Optional owner-selected communication style presets for the Cerebral lead role</Description>
   </PropertyGroup>
   <ItemGroup>

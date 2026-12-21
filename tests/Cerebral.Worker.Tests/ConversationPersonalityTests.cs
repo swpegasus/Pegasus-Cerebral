@@ -93,8 +93,9 @@ public static class ConversationPersonalityTests
         Check(!ContextValidation.GetCoveredManifest(ready.Context).Any(x => x.Id == Style) &&
             !ContextValidation.GetCoveredLocators(ready.Context).Any(x => x.Id == Style),
             "optional style has no compactor summary coverage");
-        ready.ModelFinal();
-        Check(ready.Step.Next is CompleteWorkflow { Success: true }, "ordinary final outcome preserved");
+        ready.ModelAnswer();
+        Check(ready.Step.Next is CompleteWorkflow { Success: true } completed &&
+            completed.Result.GetProperty("summary").GetString() == "done", "direct Main answer preserved");
 
         var unavailable = new Fixture(); unavailable.History(Ready());
         unavailable.Result(WorkflowEffectState.Failed, CerebralJson.Element(new { failureKind = "source-unavailable" }));
@@ -303,9 +304,9 @@ public static class ConversationPersonalityTests
         public ContextProjection Projection(ContextProjectionStatus status = ContextProjectionStatus.Ready) =>
             new(status, Context.Revision, Context.ExclusionRevision,
                 Context.Contributions.Select(x => new ContextSourceReference(x.Id, x.SourceRevision)).ToArray(), [], Metadata(128));
-        public void ModelFinal() => Result(WorkflowEffectState.Succeeded, CerebralJson.Element(new
+        public void ModelAnswer() => Result(WorkflowEffectState.Succeeded, CerebralJson.Element(new
         {
-            generation = new ModelGenerationResult(ModelGenerationFinish.Stop, "{\"action\":\"final\",\"text\":\"done\"}"),
+            generation = new ModelGenerationResult(ModelGenerationFinish.Stop, "{\"action\":\"answer\",\"text\":\"done\"}"),
             context = Projection()
         }));
         public void Compact()

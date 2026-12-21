@@ -93,12 +93,20 @@ public sealed partial class PersonalityPlugin
         var label = new Label { Content = "Personality", Target = selector, FontSize = 11,
             Padding = new Thickness(0), VerticalContentAlignment = VerticalAlignment.Center };
         label.SetResourceReference(Control.ForegroundProperty, DesktopThemeResourceKeys.TextBrush);
+        static TextBlock WrappedHelp(string text) => new() { Text = text, MaxWidth = 340, TextWrapping = TextWrapping.Wrap };
+        const string modeHelp = "In Main, choose a personality beside the composer first. A** asks for candid, constructive feedback. " +
+            "The lead should challenge weak assumptions without agreeing by default or arguing for effect.\n\n" +
+            "Only the local lead can use this optional context. The Coordinator, delegated helpers and direct helper chats never receive it. " +
+            "Saving a style does not guarantee the workflow will use it.\n\n" +
+            "Turn A** off to keep your base style. Choose No personality to turn both off.";
         var blunt = new ToggleButton
         {
             Content = "A**", Width = 29, MinWidth = 29, MinHeight = 24, Height = 24, Padding = new Thickness(0),
             Margin = new Thickness(0, 0, 3, 0), IsEnabled = false,
-            ToolTip = "A**hole mode — " + PersonalityTemplates.BluntModeClarification
+            ToolTip = WrappedHelp("A**hole mode\n" + modeHelp)
         };
+        ToolTipService.SetShowOnDisabled(blunt, true);
+        ToolTipService.SetShowDuration(blunt, 30000);
         var reload = new Button { Content = "↻", Width = 25, MinWidth = 25, MinHeight = 24, Height = 24,
             Padding = new Thickness(0), Margin = new Thickness(0),
             ToolTip = "Reload this chat’s actual saved personality selection", IsEnabled = false };
@@ -117,8 +125,8 @@ public sealed partial class PersonalityPlugin
         AutomationProperties.SetAutomationId(status, "PersonalityComposerStatus");
         AutomationProperties.SetAutomationId(preview, "PersonalityComposerPreview");
         AutomationProperties.SetName(selector, "This chat’s personality selection");
-        AutomationProperties.SetName(blunt, "A**hole mode: constructive candid pushback for this chat");
-        AutomationProperties.SetHelpText(blunt, PersonalityTemplates.BluntModeClarification);
+        AutomationProperties.SetName(blunt, "A**hole mode for this chat");
+        AutomationProperties.SetHelpText(blunt, modeHelp);
         AutomationProperties.SetName(reload, "Reload this chat’s saved personality");
         AutomationProperties.SetName(status, "Selected personality status");
         AutomationProperties.SetName(preview, "Preview this chat’s saved personality context");
@@ -197,9 +205,9 @@ public sealed partial class PersonalityPlugin
             }
             finally { presenting = false; }
             var description = PersonalityEditor.ChatDescription(current);
-            selector.ToolTip = description;
+            selector.ToolTip = WrappedHelp(description);
             AutomationProperties.SetHelpText(selector, description);
-            preview.ToolTip = description + "\nPreview the exact saved context without sending or changing anything.";
+            preview.ToolTip = WrappedHelp(description + "\nPreview the exact saved context without sending or changing anything.");
             if (!current.Enabled) Status(current.Diagnostic is null ? "Saved: No personality · future turns." :
                 "Saved: No personality. Library unavailable: " + current.Diagnostic, current.Diagnostic is not null, saved: true);
             else if (!current.Available)
@@ -424,7 +432,7 @@ internal sealed partial class PersonalityEditor
 
     internal static string ChatDescription(PersonalityChatSnapshot value)
     {
-        if (!value.Enabled) return "No personality is saved for future turns in this chat. Both the base style and A**hole mode are off.";
+        if (!value.Enabled) return "Both the base style and A**hole mode are off. Choose a personality first to enable the A** button.";
         var description = SavedTemplate(value)?.Description ?? (value.Base?.Kind switch
         {
             "packaged" when value.Base?.Id == "cerebral" => "Direct, candid and practical communication, with evidence, uncertainty and useful next steps.",
@@ -433,7 +441,7 @@ internal sealed partial class PersonalityEditor
             "private" => "A private saved style. Its body is not available through this preview; no private retrieval is attempted.",
             _ => "The exact saved personality definition is unavailable; no replacement will be selected."
         });
-        return description + (value.BluntMode ? " A**hole mode adds constructive candid pushback without changing accuracy or permissions." : "");
+        return description + (value.BluntMode ? "\nA**hole mode — " + PersonalityTemplates.BluntModeClarification : "");
     }
 
     internal async Task<PersonalityChatPreview> PreviewChatAsync(PersonalityChatSnapshot baseline, CancellationToken token = default)

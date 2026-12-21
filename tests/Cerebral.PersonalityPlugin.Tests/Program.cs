@@ -128,7 +128,7 @@ internal static partial class Program
             var builtin=baseline.Presets.Single(x=>x.Id=="cerebral");await Reject(()=>editor.SaveAsync(baseline,true,builtin.Id,builtin.Name,builtin.Text),"changed local legacy preimage refused");
             Check(host.Mutations.Count==count&&File.ReadAllBytes(store.Path).SequenceEqual(bytes),"changed local legacy data is preserved without owner mutation");
         }
-        Check(typeof(PersonalityPlugin).Assembly.GetName().Version?.ToString()=="1.2.4.0","native accessible quick-selector edition is1.2.4");
+        Check(typeof(PersonalityPlugin).Assembly.GetName().Version?.ToString()=="1.2.5.0","native accessible quick-selector edition is 1.2.5");
     }
     private static async Task FailureCases()
     {
@@ -233,8 +233,8 @@ internal static partial class Program
         File.Copy(manifestSource,manifest);
         var identity=NativeDesktopPluginPackage.Inspect(manifest);
         NativeDesktopPluginPackage.ValidateEntryPoint(identity);
-        Check(identity.Id==PersonalityPlugin.PluginId&&identity.Version=="1.2.4"&&identity.EntryType==typeof(PersonalityPlugin).FullName,
-            "actual native manifest entry and compiled1.2.4 identity are admitted");
+        Check(identity.Id==PersonalityPlugin.PluginId&&identity.Version=="1.2.5"&&identity.EntryType==typeof(PersonalityPlugin).FullName,
+            "actual native manifest entry and compiled 1.2.5 identity are admitted");
         var paths=new DesktopProductPaths(Path.Combine(root,"program"),Path.Combine(root,"data"),Path.Combine(root,"user"),
             Path.Combine(root,"projects"),Path.Combine(root,"models"),Path.Combine(root,"tools"),Path.Combine(root,"shared"));
         var info=new DesktopPluginInfo(identity.Id,identity.Name,identity.Version,identity.Description,false,input,manifest,null);
@@ -543,6 +543,16 @@ internal static partial class Program
             Check(AutomationProperties.GetName(combo).Length>0&&AutomationProperties.GetName(reload).Length>0&&
                 AutomationProperties.GetName(mode).Contains("A**hole",StringComparison.Ordinal)&&AutomationProperties.GetHelpText(mode).Contains("constructive",StringComparison.Ordinal),
                 "selector, Reload and optional mode have accessible names and a nearby constructive-pushback explanation");
+            var modeHelp=AutomationProperties.GetHelpText(mode);
+            Check(!mode.IsEnabled&&ToolTipService.GetShowOnDisabled(mode)&&
+                mode.ToolTip is TextBlock{TextWrapping:TextWrapping.Wrap} tip&&tip.Text=="A**hole mode\n"+modeHelp&&
+                AutomationProperties.GetHelpText(combo).Contains("Choose a personality first",StringComparison.Ordinal)&&
+                modeHelp.Contains("beside the composer",StringComparison.Ordinal)&&modeHelp.Contains("arguing for effect",StringComparison.Ordinal),
+                "disabled A** toggle explains how to start and gives mouse and screen reader users the same guidance");
+            Check(modeHelp.Contains("local lead",StringComparison.Ordinal)&&modeHelp.Contains("Coordinator",StringComparison.Ordinal)&&
+                modeHelp.Contains("delegated helpers and direct helper chats",StringComparison.Ordinal)&&
+                modeHelp.Contains("does not guarantee",StringComparison.Ordinal)&&modeHelp.Contains("No personality",StringComparison.Ordinal),
+                "mode help distinguishes optional local lead context from helper chats and explains how to clear both layers");
             combo.SelectedValue="packaged:gary_2";await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var aState=await Chat(host,"chat-a");
             Check(aState.GetProperty("enabled").GetBoolean()&&aState.GetProperty("baseSelection").GetProperty("id").GetString()=="gary_2"&&
@@ -569,6 +579,20 @@ internal static partial class Program
             Check((string)combo.SelectedValue=="packaged:gary_2"&&mode.IsChecked==true&&
                 JsonElement.DeepEquals(aSaved,await Chat(host,"chat-a")),
                 "reopening the same stable chat ID restores the saved persona and mode despite a new view generation");
+            mode.IsChecked=false;mode.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            var baseOnly=await Chat(host,"chat-a");
+            Check(mode.IsEnabled&&mode.IsChecked==false&&(string)combo.SelectedValue=="packaged:gary_2"&&
+                baseOnly.GetProperty("enabled").GetBoolean()&&!baseOnly.GetProperty("bluntMode").GetBoolean()&&
+                baseOnly.GetProperty("bluntPin").ValueKind==JsonValueKind.Null&&
+                JsonElement.DeepEquals(baseOnly.GetProperty("baseSelection"),aSaved.GetProperty("baseSelection"))&&
+                baseOnly.GetProperty("effectiveSource").GetProperty("sha256").GetString()==baseOnly.GetProperty("baseSelection").GetProperty("sha256").GetString()&&
+                JsonElement.DeepEquals(bSaved,await Chat(host,"chat-b")),
+                "turning off A**hole mode keeps the exact selected base for A and leaves B unchanged");
+            mode.IsChecked=true;mode.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(mode.IsChecked==true&&JsonElement.DeepEquals(aSaved.GetProperty("effectiveSource"),(await Chat(host,"chat-a")).GetProperty("effectiveSource")),
+                "re-enabling the mode restores the same effective source without stacking modifiers");
             mutations=host.Mutations.Count;combo.SelectedValue="none";await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             var off=await Chat(host,"chat-a");
             Check(!off.GetProperty("enabled").GetBoolean()&&!off.GetProperty("bluntMode").GetBoolean()&&

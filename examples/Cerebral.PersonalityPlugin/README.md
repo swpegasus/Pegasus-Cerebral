@@ -1,6 +1,6 @@
 # Personality Presets
 
-Personality Presets adds an optional communication style to a chat. This source contains a **desktop package 1.2.4** and a **Worker service package 1.2.3**, both identified as `pegasus.personality`. They have different roles and are not interchangeable.
+Personality Presets adds an optional communication style to a chat. This source contains a **desktop package 1.2.5** and a **Worker service package 1.2.3**, both identified as `pegasus.personality`. They have different roles and are not interchangeable.
 
 The desktop package provides Main's **Personality** selector, **A\*\*** candid-mode toggle, **Preview context**, and a shared-style editor. The service package stores choices, retains exact definition revisions, and supplies optional workflow context. It contributes no model tools and does not grant permissions.
 
@@ -12,22 +12,24 @@ For the desktop component, open **Plugins & tools > Desktop plugins**, choose **
 
 A compatible host must expose the composer-accessory mount, structured service commands and central settings/context facilities used by these packages. A desktop control appearing does not prove the selected chat workflow consumes its optional style.
 
-## Choose a style for a chat
+## Use `A**hole` mode in a chat
 
-In Main, use **Personality** beside the composer to choose **No personality**, a packaged style, or an available saved custom style. Selection and candid-mode changes save against the current chat's exact state; they do not submit a message.
+1. In **Main**, open the chat and find **Personality** beside the message composer.
+2. Choose a base style first. You can pick a packaged style or a saved custom style. This enables the `A**` button.
+3. Select `A**` to ask for candid, constructive feedback. The lead should challenge weak assumptions when there’s a reason, without agreeing automatically or arguing for effect. The mode changes tone only. Accuracy requirements and permissions stay the same.
+4. To keep the base style, turn `A**` off. To switch off both for future turns, choose **No personality**.
 
-- **A\*\*** adds constructive candid pushback: challenge weak assumptions and avoid automatic agreement/praise. It does not require insults or profanity, and does not change accuracy, authority or permissions.
-- **↻** reloads the chat's actual saved selection after an error, another edit, or a pending save.
-- **Preview context** shows the description and exact saved public style text. It resolves the saved revision/hash, not a newer definition with the same name.
-- **No personality** saves both base style and optional mode as off for future turns in that chat.
+Changes save for this chat without sending a message. The shared default in Configuration does not switch the mode on for chats. Work already accepted keeps its original selection.
 
-Saved, accepted and applied are different states. New accepted requests capture their style selection; accepted/in-flight work keeps its captured revision. The selected workflow and context budget may omit optional context. The plugin therefore reports **application not confirmed**, rather than claiming the model used it.
+**Who receives it?** The plugin offers the style only to the local lead in an owner’s conversation. It sends no style context to the Coordinator or delegated helpers. Even when you chat directly with a helper profile, that profile receives no personality context from this plugin.
+
+**Saved** confirms your choice. The workflow or its context budget may still omit the style. **Preview context** shows the exact saved revision of a public style, including any enabled modifier. Use **↻** to reload the saved choice after an error or another edit.
 
 See the [character/style library](docs/final-space-character-library.md) for the packaged choices and revision behavior.
 
 ## Create shared custom styles
 
-Open the package's **Personality** configuration panel. **New preset** starts a custom draft, **Start from a template** fills draft wording, **Save** explicitly stores it, and **Reload / discard** reloads saved values. Choose a chat's style from Main rather than assuming editing a shared default rewrites every chat.
+Open the package's **Personality** configuration panel. **New preset** starts a custom draft, **Start from a template** fills draft wording, **Save** stores it, and **Reload / discard** reloads saved values. Select the saved style in Main for each chat where you want it.
 
 The service contract allows eight current custom definitions, with bounded retained versions. A base definition is limited to **120 whitespace-separated words and 1,024 UTF-8 bytes**; the serialized optional provider response has its own **2,048-byte** limit. These are style-context limits, not model response-length settings. A desired output format or explicit request for brevity still matters.
 
