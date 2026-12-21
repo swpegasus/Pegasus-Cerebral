@@ -110,6 +110,12 @@ try {
     # Exercise the same read-only SCM check without running enrollment.
     $tokens = $null
     $errors = $null
+    $prepare = $setup.IndexOf('-PrepareDefaultData -ExpectedOwnerSid "$SetupOwnerSid" -DataDirectory "$StateDir"')
+    $firstReceipt = $setup.IndexOf('WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "starting"')
+    $projects = $setup.IndexOf('-PreflightOnly -ProjectsDirectory "$ProjectsDir"')
+    if ($prepare -lt 0 -or $firstReceipt -le $prepare -or $projects -le $firstReceipt) {
+        throw 'Resident data protection must precede the first receipt and include the resolved project location.'
+    }
     $helper = Join-Path $projectRoot 'setup\Register-CerebralUserWorker.ps1'
     $ast = [Management.Automation.Language.Parser]::ParseFile($helper, [ref]$tokens, [ref]$errors)
     $check = @($ast.EndBlock.Statements | Where-Object {

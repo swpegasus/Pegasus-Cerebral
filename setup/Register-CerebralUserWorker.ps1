@@ -1,13 +1,15 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Registration')]
 param(
-    [Parameter(Mandatory)][string]$WorkerPath,
-    [Parameter(Mandatory)][string]$InstallDirectory,
+    [Parameter(Mandatory,ParameterSetName='Registration')][string]$WorkerPath,
+    [Parameter(Mandatory,ParameterSetName='Registration')][string]$InstallDirectory,
     [string]$ExpectedOwnerSid,
     [Parameter(Mandatory)][string]$DataDirectory,
-    [Parameter(Mandatory)][string]$UserDataRoot,
-    [Parameter(Mandatory)][string]$ReceiptPath,
-    [switch]$PreflightOnly,
-    [switch]$VerifyOwnerOnly
+    [Parameter(Mandatory,ParameterSetName='Data')][switch]$PrepareDefaultData,
+    [Parameter(ParameterSetName='Registration')][string]$ProjectsDirectory,
+    [Parameter(Mandatory,ParameterSetName='Registration')][string]$UserDataRoot,
+    [Parameter(Mandatory,ParameterSetName='Registration')][string]$ReceiptPath,
+    [Parameter(ParameterSetName='Registration')][switch]$PreflightOnly,
+    [Parameter(ParameterSetName='Registration')][switch]$VerifyOwnerOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,16 +75,14 @@ function Assert-PlainAncestors([string]$Path) {
     }
 }
 
-function Initialize-ResidentConnection([string]$ProfileRoot) {
-    Assert-PlainAncestors $ProfileRoot
-    [IO.Directory]::CreateDirectory($ProfileRoot) | Out-Null
+function Assert-ResidentAccess([string]$ProfileRoot) {
     $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     $directory = [IO.DirectoryInfo]::new($ProfileRoot)
     $acl = if ($directory.PSObject.Methods.Name -contains 'GetAccessControl') {
         $directory.GetAccessControl()
     } else { [IO.FileSystemAclExtensions]::GetAccessControl($directory) }
     $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    if ($owner -notin @($sid,'S-1-5-18','S-1-5-32-544')) { throw 'The selected desktop profile has a foreign owner.' }
+    if ($owner -notin @($sid,'S-1-5-18','S-1-5-32-544')) { throw 'The selected resident folder has a foreign owner.' }
     $writes = [Security.AccessControl.FileSystemRights]::Write -bor [Security.AccessControl.FileSystemRights]::Delete -bor
         [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
         [Security.AccessControl.FileSystemRights]::TakeOwnership
@@ -92,9 +92,50 @@ function Initialize-ResidentConnection([string]$ProfileRoot) {
         if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and ($rule.FileSystemRights -band $writes) -ne 0 -and
             $rule.IdentityReference.Value -notin @($sid,'S-1-5-18','S-1-5-32-544','S-1-5-19') -and
             -not ($rule.IdentityReference.Value -eq 'S-1-3-0' -and ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0)) {
-            throw 'The desktop profile permits foreign writes. Review its permissions; Setup will not replace them.'
+            throw 'The resident folder permits foreign writes. Review its permissions; Setup will not replace them.'
         }
     }
+}
+
+function New-ResidentDataSecurity {
+    $private = [Security.AccessControl.DirectorySecurity]::new()
+    $private.SetAccessRuleProtection($true, $false)
+    foreach ($id in 'S-1-5-18','S-1-5-32-544') {
+        $private.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($id), 'FullControl',
+            'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+    return $private
+}
+
+function Initialize-ResidentDefault([string]$Selected, [ValidateSet('Cerebral','CerebralProjects')][string]$Leaf) {
+    $common = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
+    if (!$common) { throw 'Windows did not identify the machine data folder.' }
+    $parent = Join-Path $common 'Pegasus'
+    $target = Join-Path $parent $Leaf
+    # Custom locations retain the existing Worker admission rules.
+    if ($Selected.TrimEnd('\') -ine $target) { return }
+    Assert-PlainAncestors $target
+    if (![IO.Directory]::Exists($target)) {
+        # Keep the shared Pegasus folder on normal Windows inheritance. Supply
+        # the protected descriptor at creation, before the first setup receipt.
+        [void][IO.Directory]::CreateDirectory($parent)
+        Assert-PlainAncestors $target
+        $private = New-ResidentDataSecurity
+        $directory = [IO.DirectoryInfo]::new($target)
+        if ($PSVersionTable.PSEdition -eq 'Desktop') { $directory.Create($private) }
+        else { [IO.FileSystemAclExtensions]::Create($directory, $private) }
+    }
+    # Never repair or take ownership of a pre-existing directory. Also verify
+    # the result if another creator won the race. Worker enrollment adds the owner.
+    Assert-PlainAncestors $target
+    Assert-ResidentAccess $target
+}
+
+function Initialize-ResidentConnection([string]$ProfileRoot) {
+    Assert-PlainAncestors $ProfileRoot
+    [IO.Directory]::CreateDirectory($ProfileRoot) | Out-Null
+    Assert-ResidentAccess $ProfileRoot
     $path = Join-Path $ProfileRoot 'connection.json'
     Assert-PlainAncestors $path
     if ([IO.Directory]::Exists($path)) { throw 'The selected connection path is a directory.' }
@@ -133,6 +174,10 @@ try {
         # Native first-run passes the original ordinary owner before UAC. This
         # early check precedes prerequisites and never creates a receipt/file.
         @{ ok=$true; ownerVerified=$true; changesMachine=$false } | ConvertTo-Json -Compress
+        exit 0
+    }
+    if ($PSCmdlet.ParameterSetName -eq 'Data') {
+        Initialize-ResidentDefault $DataDirectory 'Cerebral'
         exit 0
     }
     $WorkerPath = [IO.Path]::GetFullPath($WorkerPath)
@@ -181,6 +226,7 @@ try {
         }
     } finally { foreach ($lease in $leases) { $lease.Dispose() } }
     if ($PreflightOnly) {
+        if ($ProjectsDirectory) { Initialize-ResidentDefault $ProjectsDirectory 'CerebralProjects' }
         Write-Receipt $true 'Desktop replacement preflight observed no active installed Cerebral process or root owner; no SCM change.' @{ preflightOnly=$true; serviceChanged=$false; started=$false }
         exit 0
     }
@@ -391,6 +437,10 @@ try {
 catch {
     if ($VerifyOwnerOnly) {
         @{ ok=$false; ownerVerified=$false; changesMachine=$false; errorType=$_.Exception.GetType().FullName } | ConvertTo-Json -Compress
+        exit 1
+    }
+    if ($PSCmdlet.ParameterSetName -eq 'Data') {
+        [Console]::Error.WriteLine('Check access to the default Cerebral data directory. No existing permissions were changed.')
         exit 1
     }
     Write-Receipt $false $_.Exception.Message @{

@@ -1836,6 +1836,16 @@ Section "-Pegasus Cerebral core" Main
     SetErrorLevel 1
     Abort "This is not a recognized Cerebral installation. Select the existing Cerebral installation or an empty program folder."
   root_layout_ready:
+  ${If} $Portable == 0
+    # ProgramData may grant ordinary users write access by inheritance.
+    # Establish the default data boundary before any diagnostic or package writes.
+    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -PrepareDefaultData -ExpectedOwnerSid "$SetupOwnerSid" -DataDirectory "$StateDir"'
+    Pop $0
+    ${If} $0 != 0
+      SetErrorLevel 1
+      Abort "Could not prepare the default Cerebral data folder. Review its permissions. Setup leaves existing access rules unchanged."
+    ${EndIf}
+  ${EndIf}
   StrCpy $EarlyGateDiagnosticsStarted 1
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "starting"
   WriteINIStr "$StateDir\installation-stage.ini" "Setup" "SkipCortexInstall" "$SkipCortexInstallRequested"
@@ -1919,7 +1929,7 @@ Section "-Pegasus Cerebral core" Main
     IfFileExists "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" +3 0
       SetErrorLevel 1
       Abort "The resident desktop setup helper is missing. Keep the complete signed Support folder beside Setup."
-    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -PreflightOnly -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$INSTDIR" -WorkerPath "$INSTDIR\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-resident-preflight.json"'
+    nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$KitSourceRoot\Support\Register-CerebralUserWorker.ps1" -PreflightOnly -ProjectsDirectory "$ProjectsDir" -ExpectedOwnerSid "$SetupOwnerSid" -InstallDirectory "$INSTDIR" -WorkerPath "$INSTDIR\Cerebral.Worker.exe" -DataDirectory "$StateDir" -UserDataRoot "$UserDataDir" -ReceiptPath "$StateDir\installation-resident-preflight.json"'
     Pop $0
     ${If} $0 != 0
       MessageBox MB_ICONSTOP "Close Cerebral and Configuration normally, and explicitly stop any legacy Cerebral service before Setup. No process or service was stopped; no core files were replaced." /SD IDOK

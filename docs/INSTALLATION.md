@@ -1,5 +1,16 @@
 # Pegasus Cerebral installation kit
 
+## Install on Windows x64
+
+1. Open [Cerebral releases](https://github.com/swpegasus/Pegasus-Cerebral/releases) and choose the Windows kit. For a multipart download, save every numbered part of the same release in one folder. Open the first part (`.001`) in [7-Zip](https://www.7-zip.org/download.html) and extract once. Keep the extracted `Kit` and `Plugins` folders together.
+2. Sign in with the Windows account that will run Cerebral. Open **Kit → Cerebral-Setup.exe** and approve the Windows prompt with that account. The desktop setup includes the local Worker. Use **Cerebral-Worker-Setup.exe** only for a separate Worker machine.
+3. Keep the recommended locations for a new installation. Setup checks the machine-wide .NET and Visual C++ components, then installs the required Cortex core if needed. Offline signature checks can take time. Leave Setup open while Windows completes them.
+4. Open **Cerebral Configuration** to review the model and plug-ins. To try direct feedback, activate Personality, choose a base style beside the Main chat composer and turn on **A\*\***. It applies to that chat. Delegated tasks keep their own instructions.
+
+Open **Kit → Prerequisites → Downloads.html** for the optional developer tools and their official download pages. The administrator service is optional. You can install it later in **Cortex → Settings & support → Administrator service**.
+
+For an existing installation, keep the registered data and project locations. Close the running applications normally before updating. Setup protects new default folders when it creates them. If an existing folder allows other users to change the Worker's data, pause and review those permissions with the machine administrator. Setup leaves existing permissions in place.
+
 ## Development and release evidence
 
 Current source uses an ordinary signed-in-user resident Worker for desktop operation. Headless and standalone service deployments remain supported separately. Source includes a Books-free installer branch and admission of installation-kit JSON manifest v2 in the data-only `installation-manifest.ps1` envelope with detached CMS `installation-manifest.p7s`. The release builder inspects both native entrypoints and their embedded resources before signing the inventory. These current-source notes do not announce a new downloadable installer or replace the evidence for a previously published release.
