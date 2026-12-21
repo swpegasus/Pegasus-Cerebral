@@ -2,7 +2,7 @@
 
 ## Install on Windows x64
 
-1. Open [Cerebral releases](https://github.com/swpegasus/Pegasus-Cerebral/releases) and choose the Windows kit. For a multipart download, save every numbered part of the same release in one folder. Open the first part (`.001`) in [7-Zip](https://www.7-zip.org/download.html) and extract once. Keep the extracted `Kit` and `Plugins` folders together.
+1. Download the [single Windows ZIP](https://cerebral.shaynewinter.com/downloads/artifacts/Pegasus-Cerebral-0.2.23-r2-Windows-x64.zip) and extract it once. If you use the [GitHub release](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221-r2) instead, put all 50 numbered parts in one folder, open only `.001` in [7-Zip](https://www.7-zip.org/download.html) and extract once. Keep the extracted `Kit` and `Plugins` folders together.
 2. Sign in with the Windows account that will run Cerebral. Open **Kit → Cerebral-Setup.exe** and approve the Windows prompt with that account. The desktop setup includes the local Worker. Use **Cerebral-Worker-Setup.exe** only for a separate Worker machine.
 3. Keep the recommended locations for a new installation. Setup checks the machine-wide .NET and Visual C++ components, then installs the required Cortex core if needed. Offline signature checks can take time. Leave Setup open while Windows completes them.
 4. Open **Cerebral Configuration** to review the model and plug-ins. To try direct feedback, activate Personality, choose a base style beside the Main chat composer and turn on **A\*\***. It applies to that chat. Delegated tasks keep their own instructions.
@@ -15,7 +15,7 @@ For an existing installation, keep the registered data and project locations. Cl
 
 A new default `CerebralProjects` workspace lets signed-in Windows users and local Workers create projects and edit their contents. Keep secrets and trusted executables outside this folder. Cerebral still checks each agent's allowed paths and tools. Windows folder access alone gives no access to the Worker connection, database or Cortex.
 
-Setup preserves existing shared permissions and keeps private custom workspaces private. Give a shared workspace its own path outside application data, profiles, models, tools and internal Shared storage. Use [revision 2](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221-r2) for shared projects. Keep all five parts from the same revision together. The original December 21 kit can reject a shared projects directory during an update.
+Setup preserves existing shared permissions and keeps private custom workspaces private. Give a shared workspace its own path outside application data, profiles, models, tools and internal Shared storage. Use [revision 2](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221-r2) for shared projects. Keep numbered parts from different revisions separate. The original December 21 kit can reject a shared projects directory during an update.
 
 If desktop and legacy service registrations coexist, Setup requires them to identify the same owner, Worker, installation and data location. Keep the legacy service stopped during the desktop update. A user-writable parent under Program Files can also prevent enrollment. Review program folder permissions with the machine administrator before upgrading.
 

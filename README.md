@@ -9,7 +9,7 @@ Local development and conversation platform with one durable Worker and two Wind
 [**Windows installation kit releases**](https://github.com/swpegasus/Pegasus-Cerebral/releases) ·
 [**Installation guide**](docs/INSTALLATION.md)
 
-The [signed Windows x64 kit](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221-r2) includes the Cortex companion in `Pegasus-Cortex-Setup`.
+[Download the signed Windows x64 kit](https://cerebral.shaynewinter.com/downloads/artifacts/Pegasus-Cerebral-0.2.23-r2-Windows-x64.zip) or get the [multipart GitHub release](https://github.com/swpegasus/Pegasus-Cerebral/releases/tag/v0.2.23-win-x64-20261221-r2). Both include the Cortex companion in `Pegasus-Cortex-Setup`.
 Cerebral Setup checks the machine-wide .NET 10 installation before it starts Cortex.
 Open `Prerequisites/Downloads.html` for the companion source, guides and prerequisite downloads.
 
