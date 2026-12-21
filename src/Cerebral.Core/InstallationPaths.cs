@@ -24,10 +24,9 @@ public static class InstallationPaths
         get
         {
             var program = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Pegasus", "Cerebral");
-            var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Pegasus", "Cerebral");
-            var drive = Path.GetPathRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
-            if (string.IsNullOrEmpty(drive)) drive = Path.GetPathRoot(Path.GetFullPath(program)) ?? Path.DirectorySeparatorChar.ToString();
-            return new(program, data, data, Path.Combine(data, "Users"), Path.Combine(drive, "CerebralProjects"),
+            var pegasus = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Pegasus");
+            var data = Path.Combine(pegasus, "Cerebral");
+            return new(program, data, data, Path.Combine(data, "Users"), Path.Combine(pegasus, "CerebralProjects"),
                 Path.Combine(data, "Models"), Path.Combine(data, "Tools"), Path.Combine(data, "Shared"));
         }
     }

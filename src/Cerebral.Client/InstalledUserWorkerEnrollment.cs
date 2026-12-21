@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
@@ -207,12 +206,8 @@ public static class InstalledUserWorkerEnrollment
 
     private static void RequireLegacyServiceStopped()
     {
-        try
-        {
-            if (InstalledWorkerWindows.ReadService().State != InstalledWorkerServiceState.Stopped)
-                throw new InvalidOperationException("The legacy Cerebral service is running. Stop it explicitly before resident setup; setup does not control SCM.");
-        }
-        catch (Win32Exception error) when (error.NativeErrorCode == 1060) { }
+        if (InstalledWorkerWindows.ReadServiceIfInstalled() is { State: not InstalledWorkerServiceState.Stopped })
+            throw new InvalidOperationException("The legacy Cerebral service is running. Stop it explicitly before resident setup; setup does not control SCM.");
     }
 
     private static void RequireCodeProtection(string executable)

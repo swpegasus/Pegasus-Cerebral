@@ -109,7 +109,7 @@ The Model packages page discovers adjacent `Models\*.CerebralLLM` packages and s
 
 When AI Dictation is selected, setup installs the CPU NeMo-Speech runtime under the configured portable-tools root and NVIDIA Parakeet under the configured models root. The runtime, model card, source, revision, license, and attribution travel with the feature payload. These paths are derived from the selected Cerebral roots rather than from the build machine.
 
-Installed mode keeps three independent, persisted local roots: program files (default `C:\Program Files\Pegasus\Cerebral`), writable application and plugin data (default `C:\ProgramData\Pegasus\Cerebral`), and agent workspaces (default `C:\CerebralProjects`). Models, portable plugin tools, shared files, user profiles, connectors and plugin data derive from the writable-data root by default, while the agent workspace remains independent. Each root may be changed to another fully qualified local path; the installer rejects overlap with replaceable program files, Cortex-owned locations, broad drive roots and UNC paths. Portable mode uses the selected portable destination for its contained roots and recognizes `installation.ini`; it does not depend on registry locations from another machine.
+Installed mode keeps three independent, persisted local roots: program files (default `C:\Program Files\Pegasus\Cerebral`), writable application and plugin data (default `C:\ProgramData\Pegasus\Cerebral`), and agent workspaces (default `C:\ProgramData\Pegasus\CerebralProjects`). Models, portable plugin tools, shared files, user profiles, connectors and plugin data derive from the writable-data root by default, while the agent workspace remains independent. Each root may be changed to another fully qualified local path; the installer rejects overlap with replaceable program files, Cortex-owned locations, broad drive roots and UNC paths. Portable mode uses the selected portable destination for its contained roots and recognizes `installation.ini`; it does not depend on registry locations from another machine.
 
 `Program\Cerebral.Worker.exe manage installation-paths` reports resolved base, program, retained data, bundled-tools and current-user-data roots plus the portable-mode flag. It does not create directories or settings, and it does not establish the selected operational database folder. Use the database-selection diagnostics below for that separate decision.
 
@@ -124,7 +124,7 @@ The source worksheet uses these standard locations; existing registered choices 
 | Replaceable program code | `%ProgramFiles%\Pegasus\Cerebral` |
 | Retained database/settings/logs base | `%ProgramData%\Pegasus\Cerebral` |
 | Per-owner user state | Owner-specific folders beneath `%ProgramData%\Pegasus\Cerebral\Users` |
-| Projects | `CerebralProjects` on the Windows system drive, normally `C:\CerebralProjects` |
+| Projects | `%ProgramData%\Pegasus\CerebralProjects` |
 | Models | `%ProgramData%\Pegasus\Cerebral\Models` |
 | Portable plugin tools | `%ProgramData%\Pegasus\Cerebral\Tools` |
 | Shared files | `%ProgramData%\Pegasus\Cerebral\Shared` |

@@ -25,12 +25,22 @@ public static class InstalledWorkerWindows
     private const uint QueryLimitedInformation = 0x1000;
 
     /// <summary>Reads only the fixed Cerebral SCM entry. Its command line is parsed, never executed.</summary>
-    public static InstalledWorkerServiceIdentity ReadService()
+    public static InstalledWorkerServiceIdentity ReadService() =>
+        ReadServiceIfInstalled() ?? throw new IOException("The installed Cerebral service could not be queried.", new Win32Exception(1060));
+
+    internal static InstalledWorkerServiceIdentity? ReadServiceIfInstalled()
     {
         using var manager = OpenSCManager(null, null, 0x0001);
         if (manager.IsInvalid) throw NativeFailure("The Windows service manager could not be queried.");
         using var service = OpenService(manager, InstalledWorkerBinding.ExpectedServiceName, 0x0001 | 0x0004);
-        if (service.IsInvalid) throw NativeFailure("The installed Cerebral service could not be queried.");
+        if (service.IsInvalid)
+        {
+            // Only OpenService can establish absence. A failed status or
+            // configuration read on an opened service must still stop setup.
+            var error = Marshal.GetLastWin32Error();
+            if (error == 1060) return null;
+            throw new IOException("The installed Cerebral service could not be queried.", new Win32Exception(error));
+        }
         if (!QueryServiceStatusEx(service, 0, out var status, (uint)Marshal.SizeOf<ServiceStatusProcess>(), out _))
             throw NativeFailure("The installed Cerebral service status could not be read.");
         if (status.ServiceType != 0x10)

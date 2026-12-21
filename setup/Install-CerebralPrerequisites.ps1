@@ -46,13 +46,35 @@ function Run([string]$File, [string[]]$Arguments, [int[]]$Success = @(0, 1641, 3
 }
 function Ready([string]$Id) {
     switch ($Id) {
-        'dotnet-sdk' { $exe=Join-Path $programFiles 'dotnet\dotnet.exe'; if(-not (Exists $exe)){return $false}; return (& $exe --list-sdks 2>$null) -match '^10\.' }
+        'dotnet-sdk' {
+            $exe = Join-Path $programFiles 'dotnet\dotnet.exe'
+            if (-not (Exists $exe)) { return $false }
+            # The protected installer omits PATHEXT. Windows PowerShell may
+            # otherwise open the executable without capturing its SDK list.
+            $start = [Diagnostics.ProcessStartInfo]::new($exe, '--list-sdks')
+            $start.UseShellExecute = $false
+            $start.CreateNoWindow = $true
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $process = [Diagnostics.Process]::Start($start)
+            try {
+                $output = $process.StandardOutput.ReadToEndAsync()
+                $errors = $process.StandardError.ReadToEndAsync()
+                $process.WaitForExit()
+                $null = $errors.GetAwaiter().GetResult()
+                $sdks = $output.GetAwaiter().GetResult()
+                return ($process.ExitCode -eq 0 -and $sdks -match '(?m)^10\.\d+\.\d+')
+            } finally { $process.Dispose() }
+        }
         'powershell' { return Exists (Join-Path $programFiles 'PowerShell\7\pwsh.exe') }
         'git' { return Exists (Join-Path $programFiles 'Git\cmd\git.exe') }
         'node' { return Exists (Join-Path $programFiles 'nodejs\node.exe') }
         'python' { return Exists (Join-Path $programFiles 'Python314\python.exe') }
         'sevenzip' { return Exists (Join-Path $programFiles '7-Zip\7z.exe') }
-        'vc-redist' { return (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -ErrorAction SilentlyContinue).Installed -eq 1 }
+        'vc-redist' {
+            $installed = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64' -Name Installed -ErrorAction SilentlyContinue
+            return $installed -eq 1
+        }
         'nsis' { return Exists (Join-Path $programFilesX86 'NSIS\makensis.exe') }
         'vs-buildtools' { return Exists (Join-Path $programFiles 'Microsoft Visual Studio\2026\BuildTools\MSBuild\Current\Bin\MSBuild.exe') }
         'wsl' { return (Exists (Join-Path $programFiles 'WSL\wsl.exe')) -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss') }

@@ -12,6 +12,20 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function Assert-ServiceInactive([ServiceProcess.ServiceController]$Service) {
+    # Windows PowerShell can turn a failed property read into null. Call
+    # the getter explicitly so only SCM's service-not-found code is allowed.
+    try { $status = $Service.get_Status() }
+    catch {
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1060) { return }
+        throw
+    }
+    if ($status -ne [ServiceProcess.ServiceControllerStatus]::Stopped) {
+        throw 'The existing Cerebral service must already be stopped. Desktop Setup will not stop or reconfigure it.'
+    }
+}
+
 function Write-Receipt([bool]$Ok, [string]$Message, [hashtable]$Details = @{}) {
     $receipt = [ordered]@{
         contract = 'pegasus.cerebral.resident-worker-install/1'
@@ -143,16 +157,7 @@ try {
     # Desktop installation never controls SCM. A prior headless/legacy service
     # must be deliberately stopped by its owner before this separate operation.
     $service = [ServiceProcess.ServiceController]::new('PegasusCerebral')
-    try {
-        try {
-            if ($service.Status -ne [ServiceProcess.ServiceControllerStatus]::Stopped) {
-                throw 'The existing Cerebral service must already be stopped. Desktop Setup will not stop or reconfigure it.'
-            }
-        }
-        catch [InvalidOperationException] {
-            if ($_.Exception.InnerException -isnot [ComponentModel.Win32Exception] -or $_.Exception.InnerException.NativeErrorCode -ne 1060) { throw }
-        }
-    } finally { $service.Dispose() }
+    try { Assert-ServiceInactive $service } finally { $service.Dispose() }
     $programRoot = $InstallDirectory
     foreach ($name in @('Cerebral.Orchestrator','Cerebral.Integrator','Cerebral.Worker')) {
         foreach ($candidate in [Diagnostics.Process]::GetProcessesByName($name)) {

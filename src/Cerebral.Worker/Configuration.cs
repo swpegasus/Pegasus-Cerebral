@@ -39,7 +39,7 @@ public sealed partial class Configuration(StateStore store)
                     Directory.CreateDirectory(value.ProjectsDirectory); changed = true;
                 }
                 // Early installed builds created the default agents before setup moved the project
-                // repository from the data tree to the configured root (normally C:\CerebralProjects).
+                // repository from the data tree to the configured root.
                 // Keep only that exact managed root in sync; custom/narrow roots remain owner-controlled.
                 ReplaceConfiguredProjectRoot(Path.Combine(store.DirectoryPath, "Projects"), value.ProjectsDirectory);
                 if (installedProjects is not null) EnsureRegisteredProjectsGrant(installedProjects);

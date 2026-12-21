@@ -3,7 +3,7 @@
 Object: Knowledge.Cerebral.Guide
 Container: Knowledge.Cerebral.Guide
 Module ID: pegasus.cerebral.guides
-Version: 1.7.0
+Version: 1.8.0
 Owner: Pegasus Cerebral
 Audience: Cerebral models, workflows, operators, and compatible agents
 Rendered budget: 3072 UTF-8 bytes
@@ -27,9 +27,9 @@ Keep a short reference-routing hint in active context: discover allowed Cortex s
 
 Discover three independent absolute local roots from registration or the product manifest, never build-machine paths:
 
-1. Program: replaceable `Applications/Worker`, `Applications/Desktop`, `Plugins`, and `Resources`; default `C:\Program Files\Pegasus\Cerebral`.
+1. Setup puts the Worker, Main and Configuration executables in the program root, normally `C:\Program Files\Pegasus\Cerebral`.
 2. Data: mutable databases, settings, logs, models, and profiles; default `C:\ProgramData\Pegasus\Cerebral`.
-3. Workspace: agent project folders; default `C:\CerebralProjects`.
+3. New projects default to `C:\ProgramData\Pegasus\CerebralProjects`. Updates retain the registered workspace.
 
 Roots are independently configurable. Keep private runtime dependencies product-local; share only compatible contracts or portable tools.
 

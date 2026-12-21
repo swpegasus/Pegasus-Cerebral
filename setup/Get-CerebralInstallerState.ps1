@@ -6,6 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$programFiles = [Environment]::GetFolderPath('ProgramFiles')
 
 function Read-Ini([string]$Path) {
     $result = [ordered]@{}
@@ -179,15 +180,15 @@ function Installed-Component([string]$Id) {
             return [pscustomobject]@{ Present = -not [string]::IsNullOrWhiteSpace($value); Version = $value }
         }
         'dotnet-sdk' {
-            $sdkRoot = Join-Path $env:ProgramFiles 'dotnet\sdk'
+            $sdkRoot = Join-Path $programFiles 'dotnet\sdk'
             $value = if (Test-Path -LiteralPath $sdkRoot) { Get-ChildItem -LiteralPath $sdkRoot -Directory -ErrorAction SilentlyContinue | Sort-Object { [version](($_.Name -split '-')[0]) } -Descending | Select-Object -First 1 -ExpandProperty Name } else { $null }
             return [pscustomobject]@{ Present = -not [string]::IsNullOrWhiteSpace($value); Version = $value }
         }
-        'powershell' { $value = Find-ExecutableVersion @('pwsh.exe') @((Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'git' { $value = Find-ExecutableVersion @('git.exe') @((Join-Path $env:ProgramFiles 'Git\cmd\git.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'node' { $value = Find-ExecutableVersion @('node.exe') @((Join-Path $env:ProgramFiles 'nodejs\node.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
+        'powershell' { $value = Find-ExecutableVersion @('pwsh.exe') @((Join-Path $programFiles 'PowerShell\7\pwsh.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
+        'git' { $value = Find-ExecutableVersion @('git.exe') @((Join-Path $programFiles 'Git\cmd\git.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
+        'node' { $value = Find-ExecutableVersion @('node.exe') @((Join-Path $programFiles 'nodejs\node.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
         'python' { $value = Find-ExecutableVersion @('python.exe','python3.exe') @(); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
-        'sevenzip' { $value = Find-ExecutableVersion @('7z.exe') @((Join-Path $env:ProgramFiles '7-Zip\7z.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
+        'sevenzip' { $value = Find-ExecutableVersion @('7z.exe') @((Join-Path $programFiles '7-Zip\7z.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
         'nsis' { $value = Find-UninstallVersion @('Nullsoft Install System*','NSIS*'); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
         'vs-buildtools' { $value = Find-UninstallVersion @('Visual Studio Build Tools*','Microsoft Visual Studio*Build Tools*'); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
         'wsl' { $value = Find-ExecutableVersion @('wsl.exe') @((Join-Path $env:SystemRoot 'System32\wsl.exe')); return [pscustomobject]@{ Present = [bool]$value; Version = $value } }
@@ -208,6 +209,17 @@ function Installed-Component([string]$Id) {
 
 $lines = [Collections.Generic.List[string]]::new()
 $lines.Add('[componentStates]')
+# Only developer tools have optional package defaults. Do not use prerequisite
+# metadata to choose trust, owner enrollment, or required runtime components.
+if ($kit.Contains('prerequisites')) {
+    $prerequisites = $kit['prerequisites']
+    foreach ($key in $prerequisites.Keys) {
+        if ($key -cnotmatch '^item[0-9]+\.metadata$') { continue }
+        if ($prerequisites[$key] -cmatch '^id=(powershell|git|node|python|sevenzip|nsis|vs-buildtools|wsl)\|version=[^|]+\|required=False\|selectedByDefault=False$') {
+            $lines.Add("$($Matches[1]).selectedByDefault=0")
+        }
+    }
+}
 foreach ($sectionName in @($kit.Keys | Where-Object { $_ -like 'component.*' } | Sort-Object)) {
     $id = $sectionName.Substring('component.'.Length)
     $packaged = [string]$kit[$sectionName]['version']

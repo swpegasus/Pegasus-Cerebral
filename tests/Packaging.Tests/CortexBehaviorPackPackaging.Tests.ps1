@@ -47,7 +47,7 @@ function New-TestPack([string]$Directory, [string]$PackId, [string]$Prefix, [int
 try {
     $sourceInventory = @(Get-CerebralBehaviorPackInventory -Root (Join-Path $projectRoot 'setup\BehaviorPacks'))
     Assert-True ($sourceInventory.Count -eq 2) 'The installer-owned source behavior-pack library is incomplete.'
-    Assert-True (($sourceInventory | Where-Object PackId -CEQ 'pegasus-cerebral-guides-v1').PackRevision -eq 7) 'The Cerebral guide library revision is stale.'
+    Assert-True (($sourceInventory | Where-Object PackId -CEQ 'pegasus-cerebral-guides-v1').PackRevision -eq 9) 'The Cerebral guide library revision is stale.'
     Assert-True (($sourceInventory | Where-Object PackId -CEQ 'windows-operational-knowledge-v1').PackRevision -ge 1) 'The Windows guide library revision is invalid.'
 
     New-TestPack 'cerebral-guides' 'pegasus-cerebral-guides-v1' 'Knowledge.Cerebral.Guide' 8

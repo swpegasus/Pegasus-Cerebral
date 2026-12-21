@@ -1,7 +1,7 @@
 {
   "schema": "pegasus.cortex.behavior-pack/2.0",
   "packId": "pegasus-cerebral-guides-v1",
-  "packRevision": 8,
+  "packRevision": 9,
   "description": "Portable Pegasus Cerebral operating contracts for bounded discovery and exact reads, including its independently configured program, data, and workspace roots. User/project history, machine state, and secrets are excluded.",
   "includesTasks": false,
   "includesMachineHistory": false,
@@ -16,14 +16,14 @@
         "cerebral",
         "container:Knowledge.Cerebral.Guide",
         "guide",
-        "guide-version:1.7.0",
+        "guide-version:1.8.0",
         "generalized",
         "module:pegasus.cerebral.guides",
         "object-hierarchy"
       ],
       "source": "agent",
       "contentPath": "records/guide.record.md",
-      "sourceRelativePath": "knowledge-shared-cerebral-guide-v8"
+      "sourceRelativePath": "knowledge-shared-cerebral-guide-v9"
     },
     {
       "recordId": "Knowledge.Cerebral.Guide.ToolRouting",

@@ -772,10 +772,10 @@ public static class ManagementCommands
 
     private static string DefaultInstalledProjectsDirectory()
     {
-        var systemRoot = Path.GetPathRoot(Environment.SystemDirectory);
-        if (string.IsNullOrWhiteSpace(systemRoot))
-            throw new InvalidOperationException("Windows did not provide a local system-drive root for the default Cerebral workspace.");
-        return Path.Combine(systemRoot, "CerebralProjects");
+        var projects = InstallationPaths.SetupDefaults.ProjectsDirectory;
+        if (!Path.IsPathFullyQualified(projects))
+            throw new InvalidOperationException("Windows did not provide a local ProgramData folder for the default Cerebral workspace.");
+        return projects;
     }
 
     private static string ValidateInstallerMutableDirectory(string value, string install, InstalledCortexLocation cortex, string label)

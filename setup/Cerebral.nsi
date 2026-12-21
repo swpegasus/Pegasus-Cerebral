@@ -176,6 +176,7 @@ Var NativePowerShell
 Var InstallationSourceCache
 Var CorePayloadDirectory
 Var CoreWorkerPath
+Var PreflightWorkerPath
 Var InstallerLayoutTimerStarted
 Var InstallerMinimumWidth
 Var InstallerMinimumHeight
@@ -569,9 +570,9 @@ FunctionEnd
 
 Function ResolveProjectPath
   ${If} $ProjectsDir == ""
-    nsExec::ExecToStack /TIMEOUT=30000 '"$CoreWorkerPath" manage project-path --data "$StateDir" --directory "$INSTDIR"'
+    nsExec::ExecToStack /TIMEOUT=30000 '"$PreflightWorkerPath" manage project-path --data "$StateDir" --directory "$INSTDIR"'
   ${Else}
-    nsExec::ExecToStack /TIMEOUT=30000 '"$CoreWorkerPath" manage project-path --data "$StateDir" --directory "$INSTDIR" --projects "$ProjectsDir"'
+    nsExec::ExecToStack /TIMEOUT=30000 '"$PreflightWorkerPath" manage project-path --data "$StateDir" --directory "$INSTDIR" --projects "$ProjectsDir"'
   ${EndIf}
   Pop $0
   Pop $1
@@ -732,11 +733,11 @@ FunctionEnd
 
 Function CheckCortexPrerequisite
   ${If} $CortexCheckDirectory == ""
-    nsExec::ExecToStack /TIMEOUT=30000 '"$CoreWorkerPath" manage cortex-prerequisite'
+    nsExec::ExecToStack /TIMEOUT=30000 '"$PreflightWorkerPath" manage cortex-prerequisite'
   ${ElseIf} $CortexCheckDataDirectory == ""
-    nsExec::ExecToStack /TIMEOUT=30000 '"$CoreWorkerPath" manage cortex-prerequisite --directory "$CortexCheckDirectory"'
+    nsExec::ExecToStack /TIMEOUT=30000 '"$PreflightWorkerPath" manage cortex-prerequisite --directory "$CortexCheckDirectory"'
   ${Else}
-    nsExec::ExecToStack /TIMEOUT=30000 '"$CoreWorkerPath" manage cortex-prerequisite --directory "$CortexCheckDirectory" --data-directory "$CortexCheckDataDirectory"'
+    nsExec::ExecToStack /TIMEOUT=30000 '"$PreflightWorkerPath" manage cortex-prerequisite --directory "$CortexCheckDirectory" --data-directory "$CortexCheckDataDirectory"'
   ${EndIf}
   Pop $0
   Pop $1
@@ -812,6 +813,13 @@ Function .onInit
   core_payload_ready:
   IfFileExists "$CoreWorkerPath" +4 0
     MessageBox MB_ICONSTOP "The adjacent Cerebral core payload is missing. Keep the Core folder beside Cerebral-Setup.exe." /SD IDOK
+    SetErrorLevel 1603
+    Quit
+  # These read-only checks precede .NET installation. Use the signed,
+  # self-contained x64 Worker. Enrollment still targets the desktop Worker.
+  StrCpy $PreflightWorkerPath "$KitSourceRoot\Workers\win-x64\Cerebral.Worker.exe"
+  IfFileExists "$PreflightWorkerPath" +4 0
+    MessageBox MB_ICONSTOP "The x64 setup helper is missing. Keep the Workers folder beside Cerebral-Setup.exe." /SD IDOK
     SetErrorLevel 1603
     Quit
   StrCpy $CortexCheckDirectory ""
@@ -981,12 +989,9 @@ Function .onInit
       StrCpy $StateDir "$BaseDir"
       StrCpy $ModelsDir "$BaseDir\Models"
       StrCpy $ToolsDir "$BaseDir\Tools"
-      # Projects are a distinct agent workspace, parallel to the familiar
-      # C:\CodexProjects layout and independent of replaceable program/data files.
-      # NSIS has no $SYSDRIVE variable. Derive the local Windows drive root
-      # from $WINDIR so the default remains portable across drive letters.
-      StrCpy $ProjectsDir "$WINDIR" 3
-      StrCpy $ProjectsDir "$ProjectsDir\CerebralProjects"
+      # Keep new workspaces separate from program and service data. A folder
+      # created directly on the drive can inherit write access for other users.
+      StrCpy $ProjectsDir "$APPDATA\Pegasus\CerebralProjects"
       StrCpy $SharedDir "$BaseDir\Shared"
       StrCpy $UserDataDir "$BaseDir\Users"
     ${EndIf}
@@ -1341,6 +1346,11 @@ FunctionEnd
 
 !macro SetPrerequisiteInitial SectionId PrerequisiteId
   ReadINIStr $0 "$INSTDIR\installation.ini" "Components" "Prerequisite.${PrerequisiteId}"
+  # A recorded choice always wins. Older kits retain their section defaults.
+  ${If} $0 == ""
+  ${AndIf} $InstallerStateFile != ""
+    ReadINIStr $0 "$InstallerStateFile" "componentStates" "${PrerequisiteId}.selectedByDefault"
+  ${EndIf}
   SectionGetFlags ${SectionId} $1
   ${If} $0 == "0"
     IntOp $1 $1 & 0xFFFFFFFE
@@ -2016,8 +2026,23 @@ Section "-Pegasus Cerebral core" Main
       Abort "The resident project/model/tool/shared paths were not confirmed. Inspect the original setup outcome; files are preserved and no service was started."
     ${EndIf}
     WriteINIStr "$StateDir\installation-stage.ini" "Setup" "Stage" "resident-paths-configured"
+    # Once the data and installation roots are registered, project-path reads
+    # the machine selection. Publish the validated selection before readback.
+    ClearErrors
+    WriteRegStr HKLM "Software\Pegasus\Cerebral" "ProjectsDir" "$ProjectsDir"
+    ${If} ${Errors}
+      SetErrorLevel 1
+      Abort "Could not register the confirmed project folder. Existing files were preserved."
+    ${EndIf}
+    Push $ProjectsDir
     StrCpy $ProjectsDir ""
     Call ResolveProjectPath
+    Pop $0
+    ${If} $0 != $ProjectsDir
+      SetErrorLevel 1
+      Abort "Windows returned a different project folder. Existing files were preserved."
+    ${EndIf}
+    WriteINIStr "$INSTDIR\installation.ini" "Cerebral" "ProjectsDir" "$ProjectsDir"
     # Runtime connection/model admission belongs to ordinary owner Configuration,
     # never an elevated installer or a silently created Windows service.
     !insertmacro SaveModelChoice $ModelPackage0 $ModelSelected0
@@ -2039,7 +2064,6 @@ Section "-Pegasus Cerebral core" Main
     WriteRegStr HKLM "Software\Pegasus\Cerebral" "BaseDir" "$BaseDir"
     WriteRegStr HKLM "Software\Pegasus\Cerebral" "InstallDir" "$INSTDIR"
     WriteRegStr HKLM "Software\Pegasus\Cerebral" "DataDir" "$StateDir"
-    WriteRegStr HKLM "Software\Pegasus\Cerebral" "ProjectsDir" "$ProjectsDir"
     ReadRegStr $0 HKLM "Software\Pegasus\Cerebral" "ModelsDir"
     ${If} $0 == ""
       WriteRegStr HKLM "Software\Pegasus\Cerebral" "ModelsDir" "$ModelsDir"
