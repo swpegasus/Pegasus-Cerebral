@@ -14,6 +14,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+function New-ResidentServiceController {
+    # A -NoProfile Windows PowerShell 5.1 session may not have loaded this
+    # framework assembly yet. Constructing the controller does not start it.
+    Add-Type -AssemblyName System.ServiceProcess -ErrorAction Stop
+    return [System.ServiceProcess.ServiceController]::new('PegasusCerebral')
+}
+
 function Assert-ServiceInactive([ServiceProcess.ServiceController]$Service) {
     # Windows PowerShell can turn a failed property read into null. Call
     # the getter explicitly so only SCM's service-not-found code is allowed.
@@ -201,7 +208,7 @@ try {
 
     # Desktop installation never controls SCM. A prior headless/legacy service
     # must be deliberately stopped by its owner before this separate operation.
-    $service = [ServiceProcess.ServiceController]::new('PegasusCerebral')
+    $service = New-ResidentServiceController
     try { Assert-ServiceInactive $service } finally { $service.Dispose() }
     $programRoot = $InstallDirectory
     foreach ($name in @('Cerebral.Orchestrator','Cerebral.Integrator','Cerebral.Worker')) {

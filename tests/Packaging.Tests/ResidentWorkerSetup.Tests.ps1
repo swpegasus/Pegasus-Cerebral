@@ -3,6 +3,17 @@ $source = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\setup\Register-
 $tokens = $null; $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($source, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw 'Resident setup source has parser errors.' }
+# Exercise the production factory before any service cmdlet can preload the
+# framework assembly. Reading ServiceName on this controller needs no SCM call.
+$factory = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'New-ResidentServiceController' }, $true))
+if ($factory.Count -ne 1) { throw 'Resident service controller factory is missing or ambiguous.' }
+. ([ScriptBlock]::Create($factory[0].Extent.Text))
+$service = New-ResidentServiceController
+try {
+    if ($service -isnot [System.ServiceProcess.ServiceController] -or $service.ServiceName -cne 'PegasusCerebral') {
+        throw 'The desktop preflight did not select the expected legacy service.'
+    }
+} finally { $service.Dispose() }
 # Admit only the selected production functions. Do not dot-source the installer:
 # that would execute identity, registry, SCM-query and Worker dispatch code.
 foreach ($name in @('Assert-PlainAncestors','Assert-ResidentAccess','New-ResidentDataSecurity','Initialize-ResidentConnection')) {
